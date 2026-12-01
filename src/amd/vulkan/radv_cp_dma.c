@@ -129,7 +129,10 @@ radv_emit_cp_dma(struct radv_cmd_buffer *cmd_buffer, uint64_t dst_va, uint64_t s
     * should precede it.
     */
    if (flags & CP_DMA_SYNC) {
-      if (cmd_buffer->qf == RADV_QUEUE_GENERAL) {
+      /* PFP only reads index/indirect buffers; avoid stalling PFP on CP DMA clears
+       * (such as GFX6 HTILE/CMASK metadata and query pool clears).
+       */
+      if (cmd_buffer->qf == RADV_QUEUE_GENERAL && !(flags & CP_DMA_CLEAR)) {
          ac_emit_cp_pfp_sync_me(cs->b, cond_render->enabled);
       }
 
@@ -314,7 +317,8 @@ radv_cp_dma_copy_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uin
 
       radv_cp_dma_prepare(cmd_buffer, byte_count, size + skipped_size + realign_size, &dma_flags);
 
-      dma_flags &= ~CP_DMA_SYNC;
+      if (gfx_level >= GFX7)
+         dma_flags &= ~CP_DMA_SYNC;
 
       radv_emit_cp_dma(cmd_buffer, main_dest_va, main_src_va, byte_count, dma_flags);
 
