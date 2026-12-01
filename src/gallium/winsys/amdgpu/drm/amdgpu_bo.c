@@ -1644,7 +1644,8 @@ static struct pb_buffer_lean *amdgpu_bo_from_handle(struct radeon_winsys *rws,
    r = amdgpu_bo_va_op_common(aws, NULL, kms_handle, false, &bo->vm_timeline_point, 0,
                               result.alloc_size, va, AMDGPU_VM_PAGE_READABLE |
                                  AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE |
-                                 (is_prime_linear_buffer ? AMDGPU_VM_MTYPE_UC : 0),
+                                 (is_prime_linear_buffer && aws->info.gfx_level >= GFX9 ?
+                                  AMDGPU_VM_MTYPE_UC : 0),
                               AMDGPU_VA_OP_MAP);
    if (r)
       goto error;

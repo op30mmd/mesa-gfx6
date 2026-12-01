@@ -723,7 +723,7 @@ static bool amdgpu_ib_new_buffer(struct amdgpu_winsys *aws,
     */
    enum radeon_bo_domain domain = RADEON_DOMAIN_GTT;
    unsigned flags = RADEON_FLAG_NO_INTERPROCESS_SHARING |
-                    RADEON_FLAG_GL2_BYPASS;
+                    (aws->info.gfx_level >= GFX9 ? RADEON_FLAG_GL2_BYPASS : 0);
 
    pb = amdgpu_bo_create(aws, buffer_size,
                          aws->info.gart_page_size,
