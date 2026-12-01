@@ -1613,9 +1613,15 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
    }
    device->private_sdma_queue = VK_NULL_HANDLE;
 
-   device->shader_use_invisible_vram = (instance->perftest_flags & RADV_PERFTEST_DMA_SHADERS) &&
-                                       /* SDMA buffer copy is only implemented for GFX7+. */
-                                       pdev->info.gfx_level >= GFX7;
+   /* Keep shader binaries out of small (<= 256 MiB) CPU-visible BARs on
+    * dedicated GPUs with SDMA so they do not compete with staging/dynamic BOs.
+    */
+   const bool small_bar_dma_shaders = pdev->info.has_dedicated_vram && !pdev->info.all_vram_visible &&
+                                      pdev->info.vram_vis_size_kb <= (256 << 10) &&
+                                      pdev->info.ip[AMD_IP_SDMA].num_queues > 0;
+   device->shader_use_invisible_vram = ((instance->perftest_flags & RADV_PERFTEST_DMA_SHADERS) || small_bar_dma_shaders) &&
+                                       /* SDMA buffer copy is implemented for GFX6+. */
+                                       pdev->info.gfx_level >= GFX6;
    result = radv_init_shader_upload_queue(device);
    if (result != VK_SUCCESS)
       goto fail;
