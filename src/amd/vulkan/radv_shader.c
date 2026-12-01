@@ -81,6 +81,117 @@ radv_get_nir_options(struct radv_compiler_info *compiler_info)
       get_nir_options_for_stage(compiler_info, stage);
 }
 
+static bool
+radv_instr_needs_helper_lanes(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_tex) {
+      return nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr));
+   }
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddx_fine:
+   case nir_intrinsic_ddy_fine:
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy_coarse:
+   case nir_intrinsic_is_helper_invocation:
+   case nir_intrinsic_load_helper_invocation:
+      return true;
+   default:
+      break;
+   }
+
+   if (nir_intrinsic_has_semantic(intrin, NIR_INTRINSIC_SUBGROUP))
+      return true;
+
+   if (nir_intrinsic_has_access(intrin) && (nir_intrinsic_access(intrin) & ACCESS_INCLUDE_HELPERS))
+      return true;
+
+   return false;
+}
+
+static bool
+radv_block_in_loop(const nir_block *block)
+{
+   for (const nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+   }
+   return false;
+}
+
+static void
+radv_lower_safe_demote_to_terminate(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_metadata_require(impl, nir_metadata_block_index);
+
+   const unsigned num_blocks = impl->num_blocks + 1;
+   bool *block_has_helper_user = rzalloc_array(NULL, bool, num_blocks);
+   bool *helper_out = rzalloc_array(NULL, bool, num_blocks);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (radv_instr_needs_helper_lanes(instr)) {
+            block_has_helper_user[block->index] = true;
+            break;
+         }
+      }
+   }
+
+   bool changed;
+   do {
+      changed = false;
+      nir_foreach_block_reverse(block, impl) {
+         bool out = false;
+         for (unsigned i = 0; i < 2; i++) {
+            nir_block *succ = block->successors[i];
+            if (succ && succ != impl->end_block &&
+                (block_has_helper_user[succ->index] || helper_out[succ->index])) {
+               out = true;
+               break;
+            }
+         }
+         if (out && !helper_out[block->index]) {
+            helper_out[block->index] = true;
+            changed = true;
+         }
+      }
+   } while (changed);
+
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      bool reachable = helper_out[block->index];
+      const bool in_loop = radv_block_in_loop(block);
+
+      nir_foreach_instr_reverse(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic && !in_loop && !reachable) {
+            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic == nir_intrinsic_demote) {
+               intrin->intrinsic = nir_intrinsic_terminate;
+               progress = true;
+            } else if (intrin->intrinsic == nir_intrinsic_demote_if) {
+               intrin->intrinsic = nir_intrinsic_terminate_if;
+               progress = true;
+            }
+         }
+         if (radv_instr_needs_helper_lanes(instr))
+            reachable = true;
+      }
+   }
+
+   ralloc_free(block_has_helper_user);
+   ralloc_free(helper_out);
+
+   if (progress)
+      nir_progress(true, impl, nir_metadata_all);
+}
+
 static uint8_t
 vectorize_vec2_16bit(const nir_instr *instr, const void *_)
 {
@@ -786,8 +897,11 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
 
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, nir_opt_shrink_stores, !compiler_info->key.disable_shrink_image_store);
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_discard)
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_discard) {
+      if (!nir->info.maximally_reconverges && !compiler_info->key.lower_terminate_to_discard)
+         radv_lower_safe_demote_to_terminate(nir);
       NIR_PASS(_, nir, nir_lower_discard_if, nir_move_terminate_out_of_loops);
+   }
 
    const nir_opt_access_options opt_access_options = {
       .is_vulkan = true,
