@@ -507,8 +507,10 @@ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
       if (pdev->info.all_vram_visible && pdev->drirc.debug.hide_rebar_on_dgpu) {
          const uint32_t carveout_size = 256 * 1024 * 1024; /* 256 MiB for virtual carveout */
 
-         vram_size = visible_vram_size - carveout_size;
-         visible_vram_size = carveout_size;
+         if (visible_vram_size > carveout_size && (visible_vram_size - carveout_size) * 9 >= carveout_size) {
+            vram_size = visible_vram_size - carveout_size;
+            visible_vram_size = carveout_size;
+         }
       }
    }
 
@@ -3391,7 +3393,8 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
          memoryBudget->heapUsage[gtt_heap_idx] = gtt_internal_usage;
       }
    } else {
-      if (pdev->info.all_vram_visible && pdev->drirc.debug.hide_rebar_on_dgpu) {
+      if (pdev->info.all_vram_visible && pdev->drirc.debug.hide_rebar_on_dgpu &&
+          (pdev->heaps & RADV_HEAP_VRAM)) {
          /* When resizable BAR is explicitly hidden to workaround game bugs, clamp the VRAM visible
           * system usage to the heap size because AMDGPU reports the same usage for both
           * visible/invisible VRAM, and substract that from the VRAM usage.
@@ -3442,7 +3445,15 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
             switch (type) {
             case RADV_HEAP_VRAM:
                internal_usage = heap_info.allocated_vram;
-               system_usage = heap_info.vram_usage;
+               /* AMDGPU reports total VRAM usage (visible + non-visible) for
+                * AMDGPU_GEM_DOMAIN_VRAM with flags=0. Subtract visible VRAM
+                * usage when RADV_HEAP_VRAM_VIS is exposed as a separate heap
+                * so BAR allocations are not counted against both heaps.
+                */
+               if (pdev->heaps & RADV_HEAP_VRAM_VIS)
+                  system_usage = heap_info.vram_usage - MIN2(heap_info.vram_usage, heap_info.vram_vis_usage);
+               else
+                  system_usage = heap_info.vram_usage;
                break;
             case RADV_HEAP_VRAM_VIS:
                internal_usage = heap_info.allocated_vram_vis;
@@ -3472,7 +3483,24 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
 
    /* The heapBudget value must be less than or equal to VkMemoryHeap::size for each heap. */
    for (uint32_t i = 0; i < memory_properties->memoryHeapCount; i++) {
-      memoryBudget->heapBudget[i] = MIN2(memory_properties->memoryHeaps[i].size, memoryBudget->heapBudget[i]);
+      const uint64_t size = memory_properties->memoryHeaps[i].size;
+      memoryBudget->heapBudget[i] = MIN2(size, memoryBudget->heapBudget[i]);
+
+      /* Leave device-local heaps slightly short of full so DXVK evicts in
+       * userspace before kernel TTM is forced to migrate active BOs during CS
+       * ioctls. Keep the reserve between 16 MB (for 256 MB BAR) and 32 MB,
+       * and clamp monotonically to a single-page floor when budget > 0 so a
+       * shrinking free space never jumps upward or falsely zeros budget.
+       */
+      if (memory_properties->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+         const uint64_t heap_reserve = MIN2(CLAMP(size / 20, 16ull << 20, 32ull << 20), size / 4);
+         const uint64_t min_budget = MIN2(memoryBudget->heapBudget[i], pdev->info.gart_page_size);
+
+         if (memoryBudget->heapBudget[i] > heap_reserve + min_budget)
+            memoryBudget->heapBudget[i] -= heap_reserve;
+         else
+            memoryBudget->heapBudget[i] = min_budget;
+      }
    }
 
    oland_dbg_budget(memoryBudget, pdev->memory_properties.memoryHeapCount, pdev->info.gfx_level);
