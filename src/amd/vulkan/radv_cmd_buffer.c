@@ -15254,7 +15254,8 @@ radv_emit_dispatch_packets(struct radv_cmd_buffer *cmd_buffer, const struct radv
          radeon_emit(S_00B824_NUM_THREAD_FULL(cs_block_size[2]) | S_00B824_NUM_THREAD_PARTIAL(remainder[2]));
          radeon_end();
 
-         dispatch_initiator |= S_00B800_PARTIAL_TG_EN(1);
+         if (remainder[0] != cs_block_size[0] || remainder[1] != cs_block_size[1] || remainder[2] != cs_block_size[2])
+            dispatch_initiator |= S_00B800_PARTIAL_TG_EN(1);
       }
 
       if (grid_size_offset) {
