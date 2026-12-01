@@ -807,10 +807,21 @@ static void
 radv_image_alloc_single_sample_cmask(const struct radv_device *device, const struct radv_image *image,
                                      struct radeon_surf *surf)
 {
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
    if (!surf->cmask_size || surf->cmask_offset || surf->bpe > 8 || image->vk.mip_levels > 1 ||
        image->vk.extent.depth > 1 || radv_image_has_dcc(image) || !radv_image_use_fast_clear_for_image_early(image) ||
        !image->exclusive || (image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR) ||
        (image->vk.usage & VK_IMAGE_USAGE_2_HOST_TRANSFER_BIT_KHR))
+      return;
+
+   /* On 6-CU GFX6 (no TC-compat CMASK), skip CMASK for sampled, input-attachment,
+    * or transfer-source single-sample color RTs so layout transitions never emit
+    * FAST_CLEAR_ELIMINATE meta draws, WAIT_MEM_64 predication, or CB_META stalls.
+    */
+   if (pdev->info.gfx_level == GFX6 && pdev->info.num_cu <= 6 &&
+       (image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR | VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR |
+                           VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR)))
       return;
 
    assert(image->vk.samples == 1);
@@ -940,6 +951,13 @@ radv_image_can_fast_clear(const struct radv_device *device, const struct radv_im
    } else {
       if (!radv_image_has_htile(image))
          return false;
+
+      if (pdev->info.gfx_level == GFX6 && pdev->info.num_cu <= 6) {
+         if (image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR |
+                                VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR |
+                                VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR))
+            return false;
+      }
    }
 
    /* Do not fast clears 3D images. */
@@ -1549,6 +1567,12 @@ radv_layout_is_htile_compressed(const struct radv_device *device, const struct r
 
    /* Don't compress exclusive images used on transfer queues when SDMA doesn't support HTILE. */
    if (queue_mask == BITFIELD_BIT(RADV_QUEUE_TRANSFER) && !pdev->info.sdma_supports_compression)
+      return false;
+
+   if (pdev->info.gfx_level == GFX6 && pdev->info.num_cu <= 6 && image->vk.samples == 1 &&
+       (image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR |
+                           VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR |
+                           VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR)))
       return false;
 
    switch (layout) {
