@@ -208,8 +208,10 @@ radv_sdma_get_surf(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *
 void
 radv_sdma_emit_nop(const struct radv_device *device, struct radv_cmd_stream *cs)
 {
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
    radeon_check_space(device->ws, cs->b, 1);
-   ac_emit_sdma_nop(cs->b);
+   ac_emit_sdma_nop(cs->b, pdev->info.sdma_ip_version);
 }
 
 void

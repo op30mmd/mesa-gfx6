@@ -14,11 +14,14 @@
 #include "util/u_math.h"
 
 void
-ac_emit_sdma_nop(struct ac_cmdbuf *cs)
+ac_emit_sdma_nop(struct ac_cmdbuf *cs, enum sdma_version sdma_ip_version)
 {
    /* SDMA NOP acts as a fence command and causes the SDMA engine to wait for pending copy operations. */
    ac_cmdbuf_begin(cs);
-   ac_cmdbuf_emit(SDMA_PACKET(SDMA_OPCODE_NOP, 0, 0));
+   if (sdma_ip_version == SDMA_1_0)
+      ac_cmdbuf_emit(SI_DMA_PACKET(SI_DMA_PACKET_NOP, 0, 0));
+   else
+      ac_cmdbuf_emit(SDMA_PACKET(SDMA_OPCODE_NOP, 0, 0));
    ac_cmdbuf_end();
 }
 
@@ -71,6 +74,25 @@ uint64_t
 ac_emit_sdma_constant_fill(struct ac_cmdbuf *cs, enum sdma_version sdma_ip_version,
                            uint64_t va, uint64_t size, uint32_t value)
 {
+   if (sdma_ip_version == SDMA_1_0) {
+      const uint64_t max_fill_size = 0x3ffffc; /* 0xfffff dwords */
+      const uint64_t bytes_written = MIN2(size & ~0x3ull, max_fill_size);
+      const uint32_t count = bytes_written / 4;
+
+      if (!count)
+         return size;
+
+      ac_cmdbuf_begin(cs);
+      ac_cmdbuf_emit(SI_DMA_PACKET(SI_DMA_PACKET_CONSTANT_FILL, 0, count));
+      ac_cmdbuf_emit(va);
+      ac_cmdbuf_emit(value);
+      /* SI DMA CONSTANT_FILL stores bits 39:32 of dst VA in bits [23:16]. */
+      ac_cmdbuf_emit(((va >> 32) & 0xff) << 16);
+      ac_cmdbuf_end();
+
+      return bytes_written;
+   }
+
    const uint32_t fill_size = 2; /* This means that count is in DWORDS. */
 
    assert(sdma_ip_version >= SDMA_2_4);
@@ -94,6 +116,32 @@ ac_emit_sdma_copy_linear(struct ac_cmdbuf *cs, enum sdma_version sdma_ip_version
                          uint64_t src_va, uint64_t dst_va, uint64_t size,
                          bool tmz)
 {
+   if (sdma_ip_version == SDMA_1_0) {
+      bool dword_aligned = (src_va & 0x3) == 0 && (dst_va & 0x3) == 0 && (size & 0x3) == 0;
+      uint32_t align = ~0u;
+
+      if ((src_va & 0x3) == 0 && (dst_va & 0x3) == 0 && size > 4 && (size & 0x3) != 0) {
+         align = ~0x3u;
+         dword_aligned = true;
+      }
+
+      uint32_t max_size = dword_aligned ? SI_DMA_COPY_MAX_DWORD_ALIGNED_SIZE : SI_DMA_COPY_MAX_BYTE_ALIGNED_SIZE;
+      uint64_t bytes_written = dword_aligned && size >= 4 ? MIN2(size & align, max_size) : MIN2(size, max_size);
+      uint32_t count = dword_aligned ? (bytes_written / 4) : bytes_written;
+      uint32_t sub_cmd = dword_aligned ? SI_DMA_COPY_DWORD_ALIGNED : SI_DMA_COPY_BYTE_ALIGNED;
+
+      ac_cmdbuf_begin(cs);
+      ac_cmdbuf_emit(SI_DMA_PACKET(SI_DMA_PACKET_COPY, sub_cmd, count));
+      /* SI DMA_PACKET_COPY order is dst_lo, src_lo, dst_hi, src_hi. */
+      ac_cmdbuf_emit(dst_va);
+      ac_cmdbuf_emit(src_va);
+      ac_cmdbuf_emit((dst_va >> 32) & 0xff);
+      ac_cmdbuf_emit((src_va >> 32) & 0xff);
+      ac_cmdbuf_end();
+
+      return bytes_written;
+   }
+
    const unsigned max_size_per_packet =
       sdma_ip_version >= SDMA_5_2 ? SDMA_V5_2_COPY_MAX_BYTES : SDMA_V2_0_COPY_MAX_BYTES;
    uint32_t align = ~0u;
