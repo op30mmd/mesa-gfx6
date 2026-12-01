@@ -162,6 +162,15 @@ radv_amdgpu_cs_ib_to_info(struct radv_amdgpu_cs *cs, struct radv_amdgpu_ib ib)
       .ib_mc_address = ib.va,
       .size = ib.cdw,
    };
+
+   /*
+    * Match Gallium on GFX6: keep shader L1/K$/I$ intact across queue submits
+    * (the GFX6 postamble and kernel TC_ACTION_ENA handle L2/CB/DB coherency).
+    */
+   if (cs->ws->info.gfx_level == GFX6 &&
+       (cs->hw_ip == AMDGPU_HW_IP_GFX || cs->hw_ip == AMDGPU_HW_IP_COMPUTE))
+      info.flags |= AMDGPU_IB_FLAG_TC_WB_NOT_INVALIDATE;
+
    return info;
 }
 
