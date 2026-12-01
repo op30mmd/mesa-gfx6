@@ -1813,8 +1813,7 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
        */
       r = ac_drm_query_sw_info(dev, amdgpu_sw_info_address_prt_wa_control_bit, &info->address_prt_wa_control_bit);
       if (r) {
-         fprintf(stderr, "amdgpu: amdgpu_query_sw_info(amdgpu_sw_info_address_prt_wa_control_bit) failed.\n");
-         return AC_QUERY_GPU_INFO_FAIL;
+         info->address_prt_wa_control_bit = 0;
       }
    }
 
