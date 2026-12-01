@@ -15,9 +15,74 @@
 #include "radv_buffer.h"
 #include "radv_entrypoints.h"
 #include "radv_image.h"
+#include "radv_physical_device.h"
 
 #include "vk_debug_utils.h"
 #include "vk_log.h"
+#include "util/u_atomic.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+static uint64_t
+oland_dbg_read_meminfo(const struct radv_physical_device *pdev, const char *name)
+{
+   char path[160];
+   char buf[64];
+   int fd, n;
+
+   snprintf(path, sizeof(path),
+            "/sys/bus/pci/devices/%04x:%02x:%02x.%u/%s",
+            pdev->bus_info.domain, pdev->bus_info.bus,
+            pdev->bus_info.dev, pdev->bus_info.func, name);
+   fd = open(path, O_RDONLY);
+   if (fd < 0)
+      return 0;
+
+   n = read(fd, buf, sizeof(buf) - 1);
+   close(fd);
+
+   if (n <= 0)
+      return 0;
+
+   buf[n] = '\0';
+   return strtoull(buf, NULL, 10);
+}
+
+static const char *
+oland_dbg_domain_str(uint32_t domain)
+{
+   if ((domain & RADEON_DOMAIN_VRAM_GTT) == RADEON_DOMAIN_VRAM_GTT)
+      return "VRAM_GTT";
+   if (domain & RADEON_DOMAIN_VRAM)
+      return "VRAM";
+   if (domain & RADEON_DOMAIN_GTT)
+      return "GTT";
+   return "OTHER";
+}
+
+/* Emitted only on allocation failure, so it stays cheap during normal play. */
+static void
+oland_dbg_oom(const struct radv_physical_device *pdev, uint64_t alloc_size, uint32_t heap_index,
+              uint32_t domain, VkResult result)
+{
+   static uint64_t count;
+
+   uint64_t cur_count = p_atomic_inc_return(&count);
+   uint64_t vram = oland_dbg_read_meminfo(pdev, "mem_info_vram_used");
+   uint64_t gtt = oland_dbg_read_meminfo(pdev, "mem_info_gtt_used");
+   uint64_t total = oland_dbg_read_meminfo(pdev, "mem_info_vram_total");
+
+   fprintf(stderr,
+           "oland-oom: #%llu alloc=%llu heap=%u domain=%s result=%d "
+           "vram_used=%llu/%llu (%.1f%%) gtt_used=%llu\n",
+           (unsigned long long)cur_count, (unsigned long long)alloc_size,
+           heap_index, oland_dbg_domain_str(domain), (int)result,
+           (unsigned long long)vram, (unsigned long long)total,
+           total ? 100.0 * vram / total : 0.0, (unsigned long long)gtt);
+   fflush(stderr);
+}
 
 void
 radv_free_memory(struct radv_device *device, const VkAllocationCallbacks *pAllocator, struct radv_device_memory *mem)
@@ -182,6 +247,7 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
          if (device->allocated_memory_size[heap_index] + alloc_size > total_size) {
             mtx_unlock(&device->overallocation_mutex);
             result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            oland_dbg_oom(pdev, alloc_size, heap_index, domain, result);
             goto fail;
          }
          device->allocated_memory_size[heap_index] += alloc_size;
@@ -192,6 +258,7 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
                               replay_address, is_internal, &mem->bo);
 
       if (result != VK_SUCCESS) {
+         oland_dbg_oom(pdev, alloc_size, heap_index, domain, result);
          if (device->overallocation_disallowed) {
             mtx_lock(&device->overallocation_mutex);
             device->allocated_memory_size[heap_index] -= alloc_size;

@@ -19,6 +19,18 @@
 
 #include "ac_nir_meta.h"
 #include "vk_command_pool.h"
+#include <stdio.h>
+
+static inline bool
+oland_dbg_meta_dma_enabled(void)
+{
+   static int enabled = -1;
+
+   if (unlikely(enabled < 0))
+      enabled = debug_get_bool_option("RADV_OLAND_DBG_DMA", false) ? 1 : 0;
+
+   return unlikely(enabled > 0);
+}
 
 struct radv_fill_or_copy_memory_key {
    enum radv_meta_object_key_type type;
@@ -323,6 +335,9 @@ radv_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pCop
       const VkBufferCopy2 *region = &pCopyBufferInfo->pRegions[r];
       const uint64_t src_va = vk_buffer_address(&src_buffer->vk, region->srcOffset);
       const uint64_t dst_va = vk_buffer_address(&dst_buffer->vk, region->dstOffset);
+
+      if (unlikely(region->size >= 128 * 1024) && oland_dbg_meta_dma_enabled())
+         fprintf(stderr, "oland-dbg: copy_buffer size=%llu src_buf=%llu+%llu dst_buf=%llu+%llu\n", (unsigned long long)region->size, (unsigned long long)src_buffer->vk.size, (unsigned long long)region->srcOffset, (unsigned long long)dst_buffer->vk.size, (unsigned long long)region->dstOffset);
 
       radv_copy_memory(cmd_buffer, src_va, dst_va, region->size, src_copy_flags, dst_copy_flags);
    }

@@ -16,6 +16,18 @@
 #include "radv_shader.h"
 #include "radv_tracepoints.h"
 #include "sid.h"
+#include <stdio.h>
+
+static inline bool
+oland_dbg_dma_enabled(void)
+{
+   static int enabled = -1;
+
+   if (unlikely(enabled < 0))
+      enabled = debug_get_bool_option("RADV_OLAND_DBG_DMA", false) ? 1 : 0;
+
+   return unlikely(enabled > 0);
+}
 
 /* Set this if you want the 3D engine to wait until CP DMA is done.
  * It should be set on the last CP DMA packet. */
@@ -277,6 +289,9 @@ radv_cp_dma_copy_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uin
    main_src_va = src_va + skipped_size;
    main_dest_va = dest_va + skipped_size;
 
+   if (unlikely(size + skipped_size >= 128 * 1024) && oland_dbg_dma_enabled())
+      fprintf(stderr, "oland-dbg: cp_dma_copy src=0x%llx dst=0x%llx size=%llu\n", (unsigned long long)src_va, (unsigned long long)dest_va, (unsigned long long)(size + skipped_size));
+
    radv_utrace_begin_cp_dma_copy_memory(cmd_buffer, size);
 
    while (size) {
@@ -329,6 +344,9 @@ radv_cp_dma_fill_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t va, uint64_
 
    if (!size)
       return;
+
+   if (unlikely(size >= 128 * 1024) && oland_dbg_dma_enabled())
+      fprintf(stderr, "oland-dbg: cp_dma_fill va=0x%llx size=%llu value=0x%x\n", (unsigned long long)va, (unsigned long long)size, value);
 
    if (!(pdev->info.cp_dma_use_L2 && pdev->info.gfx_level >= GFX9)) {
       /* Invalidate L2 in case "va" was previously written through L2. */

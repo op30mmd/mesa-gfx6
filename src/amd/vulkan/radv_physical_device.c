@@ -9,6 +9,7 @@
  */
 
 #include <fcntl.h>
+#include <stdio.h>
 #include "util/os_file.h"
 #include "util/os_misc.h"
 #include "vulkan/vulkan_core.h"
@@ -24,6 +25,7 @@
 #include "tools/radv_debug.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
+#include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "radv_android.h"
 #include "radv_device.h"
@@ -42,6 +44,29 @@ typedef void *drmDevicePtr;
 #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
 #endif
 #include "git_sha1.h"
+
+/* DXVK skips its entire memory-budget path when heapBudget[i] is 0
+ * (dxvk_memory.cpp: updateMemoryHeapBudgets), silently ignoring
+ * dxvk.maxMemoryBudget. Log what we hand out so that case is visible. */
+static void oland_dbg_budget(const VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget,
+                             uint32_t heapCount, int gfx_level)
+{
+   static uint64_t count;
+
+   if (unlikely(!debug_get_bool_option("RADV_OLAND_DBG_BUDGET", false)))
+      return;
+
+   uint64_t cur = p_atomic_inc_return(&count);
+   if (cur % 30 != 1)
+      return;
+
+   fprintf(stderr, "oland-budget: gfx%d query#%llu\n", gfx_level, (unsigned long long)cur);
+   for (uint32_t i = 0; i < heapCount && i < VK_MAX_MEMORY_HEAPS; i++)
+      fprintf(stderr, "   heap[%u] budget=%.1f MB usage=%.1f MB%s\n",
+              i, budget->heapBudget[i] / 1048576.0, budget->heapUsage[i] / 1048576.0,
+              budget->heapBudget[i] ? "" : "  <-- ZERO: DXVK ignores maxMemoryBudget");
+   fflush(stderr);
+}
 
 #if AMD_LLVM_AVAILABLE
 #include <llvm-c/TargetMachine.h>
@@ -3449,6 +3474,8 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
    for (uint32_t i = 0; i < memory_properties->memoryHeapCount; i++) {
       memoryBudget->heapBudget[i] = MIN2(memory_properties->memoryHeaps[i].size, memoryBudget->heapBudget[i]);
    }
+
+   oland_dbg_budget(memoryBudget, pdev->memory_properties.memoryHeapCount, pdev->info.gfx_level);
 
    /* The heapBudget and heapUsage values must be zero for array elements
     * greater than or equal to
