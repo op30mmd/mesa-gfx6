@@ -4555,6 +4555,7 @@ static void si_set_vertex_buffers(struct pipe_context *ctx, unsigned count,
                                   const struct pipe_vertex_buffer *buffers)
 {
    struct si_context *sctx = (struct si_context *)ctx;
+   uint32_t old_unaligned = sctx->vertex_buffer_unaligned;
    uint32_t unaligned = 0;
    unsigned i;
 
@@ -4595,7 +4596,7 @@ static void si_set_vertex_buffers(struct pipe_context *ctx, unsigned count,
     * whether buffers are at least dword-aligned, since that should always
     * be the case in well-behaved applications anyway.
     */
-   if (sctx->vertex_elements->vb_alignment_check_mask & unaligned)
+   if (sctx->vertex_elements->vb_alignment_check_mask & (old_unaligned ^ unaligned))
       si_vs_key_update_inputs(sctx);
 }
 
