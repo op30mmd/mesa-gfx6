@@ -445,6 +445,29 @@ ac_clear_copy_should_use_compute(const ac_cs_clear_copy_buffer_options *options,
     * CP DMA copies are also slow but less.
     */
    case GFX6:
+      if (options->info->num_cu <= 6) {
+         /* The thresholds below are calibrated for a 32 CU part with a 384 bit
+          * bus. On a 6 CU part a compute dispatch costs more than the transfer
+          * itself for anything but a large streaming copy, because it has to
+          * save state, bind a pipeline and flush the CS and VMEM caches, while
+          * CP DMA neither uses nor keeps L2 coherent and is stuck with an
+          * extra sync. Keep CP DMA for small buffers and metadata, and let
+          * large GTT staging uploads use compute.
+          */
+         if (is_copy) {
+            if (!info->dst_is_vram || !info->src_is_vram) {
+               if (info->dst_offset % 4 || info->src_offset % 4 || info->size < 256 * 1024)
+                  return false;
+            } else if (info->size <= 64 * 1024) {
+               return false;
+            }
+         } else {
+            if (info->dst_is_vram && info->size <= 4096)
+               return false;
+         }
+         break;
+      }
+
       /* Optimal for Tahiti. */
       if (is_copy) {
          if (!info->dst_is_vram || !info->src_is_vram ||
