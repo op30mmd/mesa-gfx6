@@ -4201,7 +4201,7 @@ void si_update_tess_io_layout_state(struct si_context *sctx)
    struct si_shader *ls_current;
    struct si_shader_selector *tcs = sctx->shader.tcs.cso;
    bool tess_uses_primid = sctx->ia_multi_vgt_param_key.u.tess_uses_prim_id;
-   bool has_primid_instancing_bug = sctx->gfx_level == GFX6 && sctx->screen->info.max_se == 1;
+   bool has_primid_instancing_bug = sctx->screen->info.compiler_info.has_primid_instancing_bug;
    unsigned tes_sh_base = sctx->shader_pointers.sh_base[MESA_SHADER_TESS_EVAL];
    uint8_t num_tcs_input_cp = sctx->patch_vertices;
 
