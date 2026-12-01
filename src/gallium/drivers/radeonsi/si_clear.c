@@ -646,6 +646,15 @@ static void si_fast_clear(struct si_context *sctx, unsigned *buffers,
          if (sctx->family == CHIP_STONEY)
             continue;
 
+         /* On 6-CU GFX6 (no TC-compatible CMASK), avoid allocating CMASK and
+          * emitting fast clears on sampled single-sample color targets to skip
+          * full-screen fast-clear eliminate passes and CB_META flushes.
+          */
+         if (sctx->gfx_level == GFX6 && sctx->screen->info.num_cu <= 6 &&
+             tex->buffer.b.b.nr_samples <= 1 &&
+             (tex->buffer.b.b.bind & PIPE_BIND_SAMPLER_VIEW))
+            continue;
+
          /* Disable fast clear if tex is encrypted */
          if (tex->buffer.flags & RADEON_FLAG_ENCRYPTED)
             continue;
