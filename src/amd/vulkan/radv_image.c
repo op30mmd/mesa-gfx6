@@ -840,19 +840,26 @@ radv_image_alloc_values(const struct radv_device *device, struct radv_image *ima
    if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return;
 
-   if (radv_image_has_cmask(image) || (radv_image_has_dcc(image) && !image->support_comp_to_single)) {
-      image->fce_pred_offset = image->size;
-      image->size += 8 * image->vk.mip_levels;
+   /* The fast clear predicate and the clear values only exist to support fast
+    * clears. Images that can't be fast cleared never get a fast clear
+    * eliminate, never read the clear color/depth/stencil registers and never
+    * need the metadata initialized, so don't allocate the storage for them.
+    */
+   if (radv_image_can_fast_clear(device, image)) {
+      if (radv_image_has_cmask(image) || (radv_image_has_dcc(image) && !image->support_comp_to_single)) {
+         image->fce_pred_offset = image->size;
+         image->size += 8 * image->vk.mip_levels;
+      }
+
+      if ((radv_image_has_dcc(image) && !image->support_comp_to_single) || radv_image_has_cmask(image) ||
+          radv_image_has_htile(image)) {
+         image->clear_value_offset = image->size;
+         image->size += 8 * image->vk.mip_levels;
+      }
    }
 
    if (radv_image_use_dcc_predication(device, image)) {
       image->dcc_pred_offset = image->size;
-      image->size += 8 * image->vk.mip_levels;
-   }
-
-   if ((radv_image_has_dcc(image) && !image->support_comp_to_single) || radv_image_has_cmask(image) ||
-       radv_image_has_htile(image)) {
-      image->clear_value_offset = image->size;
       image->size += 8 * image->vk.mip_levels;
    }
 
@@ -1628,6 +1635,13 @@ radv_layout_can_fast_clear(const struct radv_device *device, const struct radv_i
                            VkImageLayout layout, unsigned queue_mask)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   /* Images that can never be fast cleared never get fast-clear eliminate or
+    * FMASK expand metadata updates, so reporting them as fast clearable here
+    * only makes the caller emit useless meta passes.
+    */
+   if (!radv_image_can_fast_clear(device, image))
+      return false;
 
    if (radv_dcc_enabled(image, level) && !radv_layout_dcc_compressed(device, image, level, layout, queue_mask))
       return false;

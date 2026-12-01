@@ -5776,7 +5776,8 @@ radv_load_color_clear_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_i
    struct radv_cmd_stream *cs = cmd_buffer->cs;
    struct radv_image *image = iview->image;
 
-   if (!radv_image_has_cmask(image) && !radv_dcc_enabled(image, iview->vk.base_mip_level))
+   if ((!radv_image_has_cmask(image) && !radv_dcc_enabled(image, iview->vk.base_mip_level)) ||
+       !radv_image_can_fast_clear(device, image))
       return;
 
    if (iview->image->support_comp_to_single)
@@ -6040,9 +6041,9 @@ radv_emit_framebuffer_state(struct radv_cmd_buffer *cmd_buffer)
          radv_gfx6_emit_fb_ds_state(cmd_buffer, &render->ds_att.ds, iview, depth_compressed, stencil_compressed);
       }
 
-      if (depth_compressed || stencil_compressed) {
+      if ((depth_compressed || stencil_compressed) && radv_image_can_fast_clear(device, image)) {
          /* Only load the depth/stencil fast clear values when
-          * compressed rendering is enabled.
+          * compressed rendering and fast clears are enabled.
           */
          radv_load_ds_clear_metadata(cmd_buffer, iview);
       }
@@ -15874,7 +15875,7 @@ radv_init_depth_image_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_i
       flush_bits |= radv_init_htile(cmd_buffer, image, range);
 
       /* Skip redundant operations when the image is already zero-initialized. */
-      if (src_layout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
+      if (src_layout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT && radv_image_has_clear_value(image)) {
          VkClearDepthStencilValue value = {0};
 
          radv_set_ds_clear_metadata(cmd_buffer, image, range, value, range->aspectMask);
@@ -16058,7 +16059,8 @@ radv_init_color_image_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_i
       need_dcc_init = true;
    }
 
-   if (radv_image_has_cmask(image) || radv_dcc_enabled(image, range->baseMipLevel)) {
+   if ((radv_image_has_cmask(image) || radv_dcc_enabled(image, range->baseMipLevel)) &&
+       radv_image_can_fast_clear(device, image)) {
       need_metadata_init = true;
    }
 

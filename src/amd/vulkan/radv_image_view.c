@@ -417,8 +417,10 @@ radv_initialise_color_surface(struct radv_device *device, struct radv_color_buff
       .base_level = iview->vk.base_mip_level,
       .num_samples = iview->image->vk.samples,
       .fmask_enabled = radv_image_has_fmask(iview->image),
-      .cmask_enabled = radv_image_has_cmask(iview->image),
-      .fast_clear_enabled = !(RADV_DEBUG(instance, NO_FAST_CLEARS)),
+      .cmask_enabled = radv_image_has_fmask(iview->image) ||
+                       (radv_image_has_cmask(iview->image) && radv_image_can_fast_clear(device, iview->image)),
+      .fast_clear_enabled = !RADV_DEBUG(instance, NO_FAST_CLEARS) &&
+                            radv_image_can_fast_clear(device, iview->image),
       .tc_compat_cmask_enabled = radv_image_is_tc_compat_cmask(iview->image),
       .dcc_enabled = radv_dcc_enabled(iview->image, iview->vk.base_mip_level) &&
                      (pdev->info.gfx_level >= GFX11 || !iview->disable_dcc_mrt),
@@ -462,6 +464,8 @@ radv_initialise_ds_surface(const struct radv_device *device, struct radv_ds_buff
       .stencil_only = stencil_only,
       .z_read_only = !(ds_aspects & VK_IMAGE_ASPECT_DEPTH_BIT),
       .stencil_read_only = !(ds_aspects & VK_IMAGE_ASPECT_STENCIL_BIT),
+      .allow_expclear = pdev->info.gfx_level <= GFX11_7 && iview->image->vk.samples <= 1 &&
+                        radv_image_can_fast_clear(device, iview->image),
       .htile_enabled = radv_htile_enabled(iview->image, level),
       .htile_stencil_disabled = radv_image_tile_stencil_disabled(device, iview->image),
       .vrs_enabled = radv_image_has_vrs_htile(device, iview->image),
