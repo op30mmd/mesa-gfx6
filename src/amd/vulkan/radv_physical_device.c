@@ -146,11 +146,17 @@ radv_video_encode_queue_enabled(const struct radv_physical_device *pdev)
 bool
 radv_compute_queue_enabled(const struct radv_physical_device *pdev)
 {
-   /* Compute queues may hang on GFX6, need further investigation before enabling them. */
-   if (pdev->info.gfx_level == GFX6)
-      return false;
-
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+
+   /* On GFX6, hardware lacks a separate MEC (Micro Engine Compute) coprocessor.
+    * The single CP MicroEngine is shared between graphics (RB0) and compute (RB1/RB2),
+    * which causes pipeline stalls, cache flushing hazards, and interlock deadlocks
+    * under concurrent queue submissions. Mirror RadeonSI and the Windows driver
+    * (KMD_ForceUseComputeShadersOn3D) by disabling the dedicated async compute queue
+    * family and serializing all compute workloads over the unified graphics pipeline.
+    */
+   if (pdev->info.gfx_level == GFX6 && pdev->info.has_graphics)
+      return false;
 
    return pdev->info.ip[AMD_IP_COMPUTE].num_queues > 0 &&
           (!(instance->queue_disable_flags & RADV_QUEUE_DISABLE_COMPUTE) || !pdev->info.has_graphics);

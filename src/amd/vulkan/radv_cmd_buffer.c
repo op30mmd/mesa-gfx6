@@ -1826,7 +1826,7 @@ radv_gang_cache_flush(struct radv_cmd_buffer *cmd_buffer)
    enum ac_rgp_flush_bits rgp_flush_bits = 0;
 
    radv_cs_emit_cache_flush(device->ws, ace_cs, pdev->info.gfx_level, NULL, 0, flush_bits, &rgp_flush_bits,
-                            AC_PWS_ACQUIRE_POINT_PFP, 0);
+                            AC_PWS_ACQUIRE_POINT_ME, 0);
 
    cmd_buffer->gang.flush_bits = 0;
 }
@@ -2129,7 +2129,7 @@ radv_cmd_buffer_after_draw(struct radv_cmd_buffer *cmd_buffer, enum ac_barrier_f
           radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK)) {
          /* Force wait for compute engines to be idle on the internal cmdbuf. */
          radv_cs_emit_cache_flush(device->ws, cmd_buffer->gang.cs, pdev->info.gfx_level, NULL, 0, AC_BARRIER_SYNC_CS,
-                                  &rgp_flush_bits, AC_PWS_ACQUIRE_POINT_PFP, 0);
+                                  &rgp_flush_bits, AC_PWS_ACQUIRE_POINT_ME, 0);
       }
    }
 
@@ -15030,7 +15030,7 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
       }
    }
 
-   if (!radv_cmd_buffer_uses_mec(cmd_buffer)) {
+   if (!radv_cmd_buffer_uses_mec(cmd_buffer) && cmd_buffer->qf == RADV_QUEUE_GENERAL) {
       radeon_check_space(device->ws, cs->b, 2);
 
       ac_emit_cp_pfp_sync_me(cs->b, cmd_buffer->state.cond_render.enabled);

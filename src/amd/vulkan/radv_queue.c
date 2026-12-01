@@ -1090,7 +1090,8 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
                flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS;
          }
 
-         radv_cs_emit_cache_flush(ws, cs, gfx_level, NULL, 0, flush_bits, &rgp_flush_bits, AC_PWS_ACQUIRE_POINT_PFP, 0);
+         radv_cs_emit_cache_flush(ws, cs, gfx_level, NULL, 0, flush_bits, &rgp_flush_bits,
+                                  (queue->qf == RADV_QUEUE_GENERAL || gfx_level == GFX6) ? AC_PWS_ACQUIRE_POINT_PFP : AC_PWS_ACQUIRE_POINT_ME, 0);
       }
 
       /* Emit task rings after the initial cache flush and wait
@@ -2127,7 +2128,8 @@ radv_queue_family_to_ring(const struct radv_physical_device *pdev, enum radv_que
    case RADV_QUEUE_GENERAL:
       return AMD_IP_GFX;
    case RADV_QUEUE_COMPUTE:
-      return AMD_IP_COMPUTE;
+      /* On GFX6, unify compute onto the graphics ring to prevent interlock deadlocks. */
+      return (pdev->info.gfx_level == GFX6 && pdev->info.has_graphics) ? AMD_IP_GFX : AMD_IP_COMPUTE;
    case RADV_QUEUE_TRANSFER:
       return AMD_IP_SDMA;
    case RADV_QUEUE_VIDEO_DEC:
