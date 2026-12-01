@@ -441,6 +441,32 @@ radv_amdgpu_init_null_prt_bo(struct radv_amdgpu_winsys *ws)
    return result;
 }
 
+static uint64_t
+radv_amdgpu_get_optimal_vm_alignment(struct radv_amdgpu_winsys *ws, uint64_t size, unsigned alignment,
+                                     enum radeon_bo_flag flags)
+{
+   uint64_t vm_alignment = alignment;
+
+   /* Increase the VM alignment for faster address translation. */
+   if (size >= ws->info.pte_fragment_size)
+      vm_alignment = MAX2(vm_alignment, ws->info.pte_fragment_size);
+
+   /* Align VA to the largest power-of-two factor covered by size so hardware
+    * TLBs coalesce sub-2M blocks into larger PTE fragments too; cap at
+    * pte_fragment_size on pre-GFX9 and skip 32-bit VA space to avoid bloat.
+    */
+   if (ws->info.gfx_level >= GFX9 || (!(flags & RADEON_FLAG_32BIT) && size >= (64u << 10))) {
+      unsigned msb = util_last_bit64(size); /* 0 = no bit is set */
+      uint64_t msb_alignment = msb ? 1ull << (msb - 1) : 0;
+
+      if (ws->info.gfx_level < GFX9)
+         msb_alignment = MIN2(msb_alignment, ws->info.pte_fragment_size);
+
+      vm_alignment = MAX2(vm_alignment, msb_alignment);
+   }
+   return vm_alignment;
+}
+
 static VkResult
 radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned alignment,
                                      enum radeon_bo_flag flags, uint64_t replay_address,
@@ -462,9 +488,7 @@ radv_amdgpu_winsys_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, u
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   unsigned virt_alignment = alignment;
-   if (size >= ws->info.pte_fragment_size)
-      virt_alignment = MAX2(virt_alignment, ws->info.pte_fragment_size);
+   uint64_t virt_alignment = radv_amdgpu_get_optimal_vm_alignment(ws, size, alignment, flags);
 
    assert(!replay_address || (flags & RADEON_FLAG_REPLAYABLE));
 
@@ -545,9 +569,7 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned 
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   unsigned virt_alignment = alignment;
-   if (size >= ws->info.pte_fragment_size)
-      virt_alignment = MAX2(virt_alignment, ws->info.pte_fragment_size);
+   uint64_t virt_alignment = radv_amdgpu_get_optimal_vm_alignment(ws, size, alignment, flags);
 
    assert(!replay_address || (flags & RADEON_FLAG_REPLAYABLE));
 
@@ -761,27 +783,6 @@ radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *
    bo->cpu_map = NULL;
 }
 
-static uint64_t
-radv_amdgpu_get_optimal_vm_alignment(struct radv_amdgpu_winsys *ws, uint64_t size, unsigned alignment)
-{
-   uint64_t vm_alignment = alignment;
-
-   /* Increase the VM alignment for faster address translation. */
-   if (size >= ws->info.pte_fragment_size)
-      vm_alignment = MAX2(vm_alignment, ws->info.pte_fragment_size);
-
-   /* Gfx9: Increase the VM alignment to the most significant bit set
-    * in the size for faster address translation.
-    */
-   if (ws->info.gfx_level >= GFX9) {
-      unsigned msb = util_last_bit64(size); /* 0 = no bit is set */
-      uint64_t msb_alignment = msb ? 1ull << (msb - 1) : 0;
-
-      vm_alignment = MAX2(vm_alignment, msb_alignment);
-   }
-   return vm_alignment;
-}
-
 static VkResult
 radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_t size, unsigned priority,
                                struct radeon_winsys_bo **out_bo)
@@ -812,7 +813,7 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
    /* Using the optimal VM alignment also fixes GPU hangs for buffers that
     * are imported.
     */
-   vm_alignment = radv_amdgpu_get_optimal_vm_alignment(ws, size, ws->info.gart_page_size);
+   vm_alignment = radv_amdgpu_get_optimal_vm_alignment(ws, size, ws->info.gart_page_size, 0);
 
    if (ac_drm_va_range_alloc(ws->dev, amdgpu_gpu_va_range_general, size, vm_alignment, 0, &va, &va_handle,
                              AMDGPU_VA_RANGE_HIGH)) {
@@ -904,7 +905,8 @@ radv_amdgpu_winsys_bo_from_fd(struct radeon_winsys *_ws, int fd, unsigned priori
       *alloc_size = info.alloc_size;
    }
 
-   r = ac_drm_va_range_alloc(ws->dev, amdgpu_gpu_va_range_general, result.alloc_size, 1 << 20, 0, &va, &va_handle,
+   const uint64_t vm_alignment = radv_amdgpu_get_optimal_vm_alignment(ws, result.alloc_size, 1u << 20, 0);
+   r = ac_drm_va_range_alloc(ws->dev, amdgpu_gpu_va_range_general, result.alloc_size, vm_alignment, 0, &va, &va_handle,
                              AMDGPU_VA_RANGE_HIGH);
    if (r) {
       vk_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
