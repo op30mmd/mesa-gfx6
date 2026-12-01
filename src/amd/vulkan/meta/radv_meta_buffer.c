@@ -207,7 +207,27 @@ radv_fill_memory_internal(struct radv_cmd_buffer *cmd_buffer, const struct radv_
                    radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                                          VK_ACCESS_2_SHADER_WRITE_BIT, 0, image, NULL);
    } else if (size) {
+      const struct radv_physical_device *pdev = radv_device_physical(device);
+
       radv_cp_dma_fill_memory(cmd_buffer, dst_va, size, value);
+
+      if (image) {
+         if (pdev->info.gfx_level == GFX6 && !pdev->info.cp_dma_use_L2) {
+            /* On GFX6, CP DMA metadata clears write directly to memory (bypassing L2 and CB/DB
+             * data caches) and wait for DMA idle in ME, so only invalidate the target metadata
+             * cache instead of flushing all CB/DB pixel caches and L2.
+             */
+            if (vk_format_is_depth_or_stencil(image->vk.format)) {
+               if (radv_htile_enabled(image, 0))
+                  flush_bits |= AC_BARRIER_SYNC_AND_INV_DB_META;
+            } else if (radv_image_has_CB_metadata(image)) {
+               flush_bits |= AC_BARRIER_SYNC_AND_INV_CB_META;
+            }
+         } else {
+            flush_bits = radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                               VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, image, NULL);
+         }
+      }
    }
 
    return flush_bits;
