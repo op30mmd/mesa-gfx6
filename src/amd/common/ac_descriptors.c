@@ -1200,7 +1200,8 @@ ac_set_mutable_ds_surface_fields(const struct radeon_info *info, const struct ac
    }
 
    bool z_allow_expclear = info->gfx_level <= GFX11_7 &&
-                           G_028038_ALLOW_EXPCLEAR(ds->db_z_info);
+                           (info->gfx_level >= GFX9 ? G_028038_ALLOW_EXPCLEAR(ds->db_z_info)
+                                                    : G_028040_ALLOW_EXPCLEAR(ds->db_z_info));
 
    const uint32_t max_zplanes =
       ac_get_decompress_on_z_planes(info, state->format, log_num_samples,
