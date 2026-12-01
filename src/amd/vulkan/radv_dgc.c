@@ -3570,8 +3570,8 @@ radv_CreateIndirectExecutionSetEXT(VkDevice _device, const VkIndirectExecutionSe
    stride += (pdev->info.gfx_level >= GFX10 ? 19 : 16) * 4;
 
    result = radv_bo_create(device, &set->base, num_entries * stride, 8, RADEON_DOMAIN_VRAM,
-                           RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_READ_ONLY, RADV_BO_PRIORITY_DESCRIPTOR, 0,
-                           false, &set->bo);
+                           RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_READ_ONLY,
+                           RADV_BO_PRIORITY_DESCRIPTOR, 0, false, &set->bo);
    if (result != VK_SUCCESS) {
       radv_destroy_indirect_execution_set(device, pAllocator, set);
       return vk_error(device, result);
