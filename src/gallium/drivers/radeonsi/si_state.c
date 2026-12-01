@@ -4437,7 +4437,7 @@ static void *si_create_vertex_elements(struct pipe_context *ctx, unsigned count,
       bool opencode = sscreen->options.vs_fetch_always_opencode;
 
       if (check_alignment && ((elements[i].src_offset & ((1 << log_hw_load_size) - 1)) != 0 ||
-                              elements[i].src_stride & 3))
+                              (elements[i].src_stride & ((1 << log_hw_load_size) - 1)) != 0))
          opencode = true;
 
       if (always_fix || check_alignment || opencode)
