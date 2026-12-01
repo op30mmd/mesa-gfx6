@@ -631,7 +631,7 @@ static void si_emit_dispatch_packets(struct si_context *sctx, const struct pipe_
                                   * Not available in gfx940.
                                   */
                                  S_00B800_ORDER_MODE(!sctx->cs_shader_state.program->sel.info.uses_atomic_ordered_add &&
-                                                     sctx->gfx_level >= GFX7 &&
+                                                     sctx->gfx_level >= GFX6 &&
                                                      (sctx->family < CHIP_GFX940 || sctx->screen->info.has_graphics)) |
                                  S_00B800_CS_W32_EN(sctx->cs_shader_state.program->shader.wave_size == 32);
 
