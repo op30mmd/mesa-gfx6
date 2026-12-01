@@ -2560,7 +2560,7 @@ radv_emit_sample_locations_state(struct radv_cmd_buffer *cmd_buffer)
    radeon_emit(centroid_priority);
    radeon_emit(centroid_priority >> 32);
 
-   if (pdev->info.gfx_level >= GFX7 && pdev->info.gfx_level < GFX12) {
+   if (pdev->info.gfx_level < GFX12) {
       uint32_t pa_su_prim_filter_cntl = S_02882C_XMAX_RIGHT_EXCLUSION(d->sample_location.xmax_right_exclusion) |
                                         S_02882C_YMAX_BOTTOM_EXCLUSION(d->sample_location.ymax_bottom_exclusion);
 
