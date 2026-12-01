@@ -2705,3 +2705,72 @@ summary(teflon_summary, section: 'Teflon (TensorFlow Lite delegate)', bool_yn: t
 
 torx_summary = {'Enabled': with_torx}
 summary(torx_summary, section: 'Torx (PyTorch backend)', bool_yn: true, list_sep: ' ')
+
+prog_dpkg_deb = find_program('dpkg-deb', required : false)
+if prog_dpkg_deb.found()
+  deb_arch = host_machine.cpu_family() == 'x86' ? 'i386' : 'amd64'
+  deb_pkg_dir = deb_arch == 'i386' ? 'pkg32' : 'pkg'
+  fs = import('fs')
+  if fs.is_dir(meson.project_source_root() / deb_pkg_dir)
+    deb_control = files(deb_pkg_dir / 'DEBIAN' / 'control', deb_pkg_dir / 'DEBIAN' / 'postinst')
+
+    deb_deps = []
+    if is_variable('libvulkan_radeon')
+      deb_deps += libvulkan_radeon
+    endif
+    if is_variable('radeon_icd')
+      deb_deps += radeon_icd
+    endif
+    if is_variable('libgallium_dri')
+      deb_deps += libgallium_dri
+    endif
+    if is_variable('dril_dri')
+      deb_deps += dril_dri
+    endif
+    if is_variable('libgl')
+      deb_deps += libgl
+    endif
+    if is_variable('libegl')
+      deb_deps += libegl
+    endif
+    if is_variable('libgbm')
+      deb_deps += libgbm
+    endif
+    if is_variable('dri_gbm')
+      deb_deps += dri_gbm
+    endif
+    if is_variable('libvulkan_intel')
+      deb_deps += libvulkan_intel
+    endif
+    if is_variable('intel_icd')
+      deb_deps += intel_icd
+    endif
+    if is_variable('libvulkan_intel_hasvk')
+      deb_deps += libvulkan_intel_hasvk
+    endif
+    if is_variable('intel_hasvk_icd')
+      deb_deps += intel_hasvk_icd
+    endif
+    if is_variable('libvulkan_lvp')
+      deb_deps += libvulkan_lvp
+    endif
+    if is_variable('lvp_icd')
+      deb_deps += lvp_icd
+    endif
+
+    custom_target(
+      'deb_package',
+      build_by_default : true,
+      input : deb_control,
+      output : 'deb_package.stamp',
+      depends : deb_deps,
+      command : [
+        prog_python, package_deb_py,
+        '--build-dir', meson.current_build_dir(),
+        '--source-dir', meson.project_source_root(),
+        '--arch', deb_arch,
+        '--stamp', '@OUTPUT@',
+      ],
+    )
+  endif
+endif

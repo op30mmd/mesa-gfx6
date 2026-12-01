@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 git_sha1_gen_py = files('git_sha1_gen.py')
+package_deb_py = files('package_deb.py')
 gen_vs_module_defs_py = files('gen_vs_module_defs.py')
 gen_vs_module_defs_normal_command = [
   prog_python, gen_vs_module_defs_py,
