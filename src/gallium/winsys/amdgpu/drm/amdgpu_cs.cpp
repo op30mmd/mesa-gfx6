@@ -770,11 +770,6 @@ static bool amdgpu_get_new_ib(struct amdgpu_winsys *aws,
                                    IB_MAX_SUBMIT_BYTES));
    }
 
-   /* Decay the IB buffer size over time, so that memory usage decreases after
-    * a temporary peak.
-    */
-   main_ib->max_ib_bytes = main_ib->max_ib_bytes - main_ib->max_ib_bytes / 32;
-
    rcs->prev_dw = 0;
    rcs->num_prev = 0;
    rcs->current.cdw = 0;
@@ -786,6 +781,15 @@ static bool amdgpu_get_new_ib(struct amdgpu_winsys *aws,
       if (!amdgpu_ib_new_buffer(aws, main_ib, acs))
          return false;
    }
+
+   /* Decay the IB buffer size over time, so that memory usage decreases after
+    * a temporary peak.
+    *
+    * This has to happen after amdgpu_ib_new_buffer() above: that sizes the
+    * buffer from max_ib_bytes, and ib_size was computed from the undecayed
+    * value, so decaying first could hand back a buffer smaller than ib_size.
+    */
+   main_ib->max_ib_bytes = main_ib->max_ib_bytes - main_ib->max_ib_bytes / 32;
 
    chunk_ib->va_start = main_ib->gpu_address + main_ib->used_ib_space;
    chunk_ib->ib_bytes = 0;
