@@ -354,6 +354,11 @@ radv_use_htile_for_image(const struct radv_device *device, const struct radv_ima
        !(gfx_level == GFX10_3 && device->vk.enabled_features.attachmentFragmentShadingRate))
       return false;
 
+   if (gfx_level == GFX6 && pdev->info.num_cu <= 6 &&
+       (image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR | VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR)) &&
+       image->vk.extent.width <= 256 && image->vk.extent.height <= 256)
+      return false;
+
    return (image->vk.mip_levels == 1 || use_htile_for_mips) && !image->vk.external_handle_types;
 }
 
