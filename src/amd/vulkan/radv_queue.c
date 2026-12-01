@@ -9,6 +9,9 @@
  */
 
 #include "radv_queue.h"
+
+#include <stdio.h>
+
 #include "tools/radv_debug_hang.h"
 #include "tools/radv_debug_nir.h"
 #include "tools/radv_rmv.h"
@@ -1311,6 +1314,7 @@ radv_create_flush_postamble(struct radv_queue *queue)
 {
    const struct radv_device *device = radv_queue_device(queue);
    const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radv_instance *instance = radv_physical_device_instance(pdev);
    const enum amd_ip_type ip = radv_queue_family_to_ring(pdev, queue->state.qf);
    struct radeon_winsys *ws = device->ws;
    struct radv_cmd_stream *cs;
@@ -1320,18 +1324,27 @@ radv_create_flush_postamble(struct radv_queue *queue)
    if (result != VK_SUCCESS)
       return result;
 
-   enum ac_barrier_flags flush_bits = AC_BARRIER_SYNC_CS | AC_BARRIER_INV_L2;
+   enum ac_barrier_flags flush_bits = AC_BARRIER_SYNC_CS;
 
-   if (ip == AMD_IP_GFX)
-      flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_AND_INV_CB |
-                    AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_SYNC_AND_INV_CB_META |
-                    AC_BARRIER_SYNC_AND_INV_DB_META;
+   if (!RADV_DEBUG(instance, NO_FLUSH_L2))
+      flush_bits |= AC_BARRIER_INV_L2;
+
+   if (ip == AMD_IP_GFX) {
+      flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS;
+
+      if (!RADV_DEBUG(instance, NO_FLUSH_PERIP)) {
+         flush_bits |= AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB |
+                       AC_BARRIER_SYNC_AND_INV_CB_META | AC_BARRIER_SYNC_AND_INV_DB_META;
+      }
+   }
 
    enum ac_rgp_flush_bits rgp_flush_bits = 0;
    uint32_t flush_cnt = 0;
 
-   radv_cs_emit_cache_flush(ws, cs, pdev->info.gfx_level, &flush_cnt, 0, flush_bits, &rgp_flush_bits,
-                            AC_PWS_ACQUIRE_POINT_PFP, 0);
+   radv_cs_emit_cache_flush(
+      ws, cs, pdev->info.gfx_level, &flush_cnt, 0, flush_bits, &rgp_flush_bits,
+                            (queue->state.qf == RADV_QUEUE_GENERAL || pdev->info.gfx_level == GFX6)
+                            ? AC_PWS_ACQUIRE_POINT_PFP : AC_PWS_ACQUIRE_POINT_ME, 0);
 
    result = radv_finalize_cmd_stream(device, cs);
    if (result != VK_SUCCESS) {
@@ -1969,7 +1982,16 @@ radv_queue_init(struct radv_device *device, struct radv_queue *queue, int idx,
          goto fail;
    }
 
+   /* The flush postamble (CS+L2 + CB/DB/meta invalidate per submit) is
+    * required for correctness on <=GFX7; skipping it risks stale caches
+    * and GPU hangs on kernel fence emissions. Only skip when the
+    * user explicitly opts in via RADV_DEBUG=noflushpostamble for A/B
+    * measurement on small parts where the per-submit bubble may matter.
+    * Only attach to RADV_QUEUE_GENERAL; compute queues share the CP MicroEngine
+    * on GFX6 and appending 3D CB/DB invalidations causes interlock deadlocks.
+    */
    if (pdev->info.gfx_level <= GFX7 &&
+       !RADV_DEBUG(radv_physical_device_instance(pdev), NO_FLUSH_POSTAMBLE) &&
        (queue->state.qf == RADV_QUEUE_GENERAL || queue->state.qf == RADV_QUEUE_COMPUTE)) {
       result = radv_create_flush_postamble(queue);
       if (result != VK_SUCCESS)

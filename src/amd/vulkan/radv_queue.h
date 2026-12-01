@@ -68,7 +68,7 @@ struct radv_queue_state {
    struct radv_cmd_stream *continue_preamble_cs;
    struct radv_cmd_stream *gang_wait_preamble_cs;
    struct radv_cmd_stream *gang_wait_postamble_cs;
-   struct radv_cmd_stream *flush_postamble_cs; /* GFX6 only */
+   struct radv_cmd_stream *flush_postamble_cs; /* <= GFX7 */
 
    /* the uses_shadow_regs here will be set only for general queue */
    bool uses_shadow_regs;
