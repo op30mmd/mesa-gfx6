@@ -349,7 +349,7 @@ search_backwards_internal(State& state, GlobalState& global_state, BlockState bl
       for (int pred_idx = state.old_instructions.size() - 1; pred_idx >= 0; pred_idx--) {
          aco_ptr<Instruction>& instr = state.old_instructions[pred_idx];
          if (!instr)
-            break; /* Instruction has been moved to block->instructions. */
+            continue; /* Instruction has been moved to block->instructions. */
          if (instr_cb(global_state, block_state, instr))
             return;
       }
