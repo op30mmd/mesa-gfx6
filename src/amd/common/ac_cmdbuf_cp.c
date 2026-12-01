@@ -460,7 +460,7 @@ ac_emit_cp_acquire_mem(struct ac_cmdbuf *cs, enum amd_gfx_level gfx_level,
       if (ip_type == AMD_IP_GFX && context_roll)
          *context_roll = true;
 
-      if (engine == V_581A_PREFETCH_PARSER && !is_mec) {
+      if (engine == V_581A_PREFETCH_PARSER && ip_type == AMD_IP_GFX) {
          ac_emit_cp_pfp_sync_me(cs, false);
 
          if (flush_bits)

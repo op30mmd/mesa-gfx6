@@ -507,7 +507,8 @@ ac_gfx6_emit_barrier(struct ac_cmdbuf *cs, enum amd_gfx_level gfx_level,
     *
     * GFX6-GFX7 don't support L2 write-back.
     */
-   unsigned engine = flags & AC_BARRIER_PFP_SYNC_ME ? V_581A_PREFETCH_PARSER : V_581A_MICRO_ENGINE;
+   unsigned engine = (flags & AC_BARRIER_PFP_SYNC_ME && ip_type == AMD_IP_GFX) ?
+                     V_581A_PREFETCH_PARSER : V_581A_MICRO_ENGINE;
 
    if (flags & AC_BARRIER_INV_L2 || (gfx_level <= GFX7 && flags & AC_BARRIER_WB_L2)) {
       /* Invalidate L1 & L2. WB must be set on GFX8+ when TC_ACTION is set. */
@@ -563,7 +564,7 @@ ac_gfx6_emit_barrier(struct ac_cmdbuf *cs, enum amd_gfx_level gfx_level,
       /* This might be needed even without any cache flags, such as when doing
        * buffer stores to an index buffer.
        */
-      if (flags & AC_BARRIER_PFP_SYNC_ME && !is_mec) {
+      if (flags & AC_BARRIER_PFP_SYNC_ME && ip_type == AMD_IP_GFX) {
          ac_emit_cp_pfp_sync_me(cs, false);
          *rgp_flush_bits |= AC_RGP_FLUSH_PFP_SYNC_ME;
       }
