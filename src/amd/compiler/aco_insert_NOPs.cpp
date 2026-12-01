@@ -22,6 +22,7 @@ struct State {
    Program* program;
    Block* block;
    std::vector<aco_ptr<Instruction>> old_instructions;
+   unsigned current_idx = 0;
 };
 
 struct NOP_ctx_gfx6 {
@@ -321,7 +322,7 @@ struct NOP_ctx_gfx11 {
 };
 
 int
-get_wait_states(aco_ptr<Instruction>& instr)
+get_wait_states(const Instruction* instr)
 {
    if (instr->opcode == aco_opcode::s_nop)
       return instr->salu().imm + 1;
@@ -329,6 +330,12 @@ get_wait_states(aco_ptr<Instruction>& instr)
       return 3; /* lowered to 3 instructions in the assembler */
    else
       return 1;
+}
+
+int
+get_wait_states(const aco_ptr<Instruction>& instr)
+{
+   return get_wait_states(instr.get());
 }
 
 bool
@@ -512,6 +519,250 @@ handle_smem_clause_hazards(Program* program, NOP_ctx_gfx6& ctx, aco_ptr<Instruct
    }
 }
 
+static bool
+is_barrier_or_cf(const Instruction* instr)
+{
+   if (instr->isSOPP() || instr->isEXP() || instr->isPseudo())
+      return true;
+
+   switch (instr->opcode) {
+   case aco_opcode::s_setpc_b64:
+   case aco_opcode::s_swappc_b64:
+   case aco_opcode::s_rfe_b64:
+   case aco_opcode::s_rfe_restore_b64:
+   case aco_opcode::s_cbranch_g_fork:
+   case aco_opcode::s_cbranch_i_fork:
+   case aco_opcode::s_cbranch_join:
+   case aco_opcode::s_call_b64:
+   case aco_opcode::s_barrier_signal:
+   case aco_opcode::s_barrier_signal_isfirst:
+   case aco_opcode::s_get_barrier_state:
+   case aco_opcode::s_barrier_init:
+   case aco_opcode::s_barrier_join:
+   case aco_opcode::s_wakeup_barrier:
+   case aco_opcode::s_sendmsg:
+   case aco_opcode::s_sendmsg_rtn_b32:
+   case aco_opcode::s_sendmsg_rtn_b64:
+   case aco_opcode::s_ttracedata:
+   case aco_opcode::s_waitcnt:
+   case aco_opcode::s_waitcnt_vscnt:
+   case aco_opcode::s_waitcnt_vmcnt:
+   case aco_opcode::s_waitcnt_expcnt:
+   case aco_opcode::s_waitcnt_lgkmcnt:
+   case aco_opcode::s_waitcnt_depctr:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+can_fill_delay_slot(const Instruction* instr)
+{
+   if (is_barrier_or_cf(instr))
+      return false;
+
+   if (!instr->isVALU() && !instr->isSALU())
+      return false;
+
+   if (instr->isDPP() || instr->isSDWA())
+      return false;
+
+   if (instr->isVALU()) {
+      if (instr->opcode == aco_opcode::v_readlane_b32 ||
+          instr->opcode == aco_opcode::v_readlane_b32_e64 ||
+          instr->opcode == aco_opcode::v_writelane_b32 ||
+          instr->opcode == aco_opcode::v_writelane_b32_e64 ||
+          instr->opcode == aco_opcode::v_readfirstlane_b32 ||
+          instr->opcode == aco_opcode::v_div_fmas_f32 ||
+          instr->opcode == aco_opcode::v_div_fmas_f64)
+         return false;
+
+      /* Only allow VALU instructions with no SGPR definitions (VCC/EXEC/SGPR). */
+      for (const Definition& def : instr->definitions) {
+         if (def.regClass().type() == RegType::sgpr)
+            return false;
+      }
+   }
+
+   if (instr->isSALU()) {
+      if (instr->opcode == aco_opcode::s_setreg_b32 ||
+          instr->opcode == aco_opcode::s_setreg_imm32_b32 ||
+          instr->opcode == aco_opcode::s_getreg_b32 ||
+          instr->opcode == aco_opcode::s_movrels_b32 ||
+          instr->opcode == aco_opcode::s_movrels_b64 ||
+          instr->opcode == aco_opcode::s_movreld_b32 ||
+          instr->opcode == aco_opcode::s_movreld_b64)
+         return false;
+   }
+
+   /* Exclude any instruction writing to m0, exec, exec_hi, vcc, vcc_hi */
+   for (const Definition& def : instr->definitions) {
+      PhysReg r = def.physReg();
+      if (r == m0 || r == exec || r == exec_hi || r == vcc || r == vcc_hi)
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+has_context_hazard(const NOP_ctx_gfx6& ctx, const Instruction* cand)
+{
+   if (cand->isVALU()) {
+      if (ctx.set_vskip_mode_then_vector > 0)
+         return true;
+      for (const Definition& def : cand->definitions) {
+         if (def.regClass().type() != RegType::sgpr) {
+            for (unsigned i = 0; i < def.size(); i++) {
+               unsigned idx = (def.physReg() & 0xff) + i;
+               if (idx < 256 && ctx.vmem_store_then_wr_data.test(idx))
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+has_dep_conflict(const Instruction* cand, const Instruction* other)
+{
+   /* Check RAW: cand reads what other defines */
+   for (const Operand& op : cand->operands) {
+      if (op.isConstant() || op.isUndefined())
+         continue;
+      for (const Definition& def : other->definitions) {
+         if (regs_intersect(op.physReg(), op.size(), def.physReg(), def.size()))
+            return true;
+      }
+   }
+
+   /* Check WAR: cand defines what other reads */
+   for (const Definition& def : cand->definitions) {
+      for (const Operand& op : other->operands) {
+         if (op.isConstant() || op.isUndefined())
+            continue;
+         if (regs_intersect(def.physReg(), def.size(), op.physReg(), op.size()))
+            return true;
+      }
+   }
+
+   /* Check WAW: cand defines what other defines */
+   for (const Definition& cand_def : cand->definitions) {
+      for (const Definition& other_def : other->definitions) {
+         if (regs_intersect(cand_def.physReg(), cand_def.size(), other_def.physReg(), other_def.size()))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static void
+fill_delay_slots(State& state, NOP_ctx_gfx6& ctx, aco_ptr<Instruction>& instr,
+                 std::vector<aco_ptr<Instruction>>& new_instructions, int& NOPs)
+{
+   if (NOPs <= 0)
+      return;
+
+   std::vector<const Instruction*> unmoved_between;
+   std::vector<const Instruction*> moved_candidates;
+   unmoved_between.push_back(instr.get());
+
+   unsigned max_window = 16;
+   unsigned end_idx = MIN2((unsigned)state.old_instructions.size(), state.current_idx + 1 + max_window);
+
+   for (unsigned cand_idx = state.current_idx + 1; cand_idx < end_idx && NOPs > 0; cand_idx++) {
+      aco_ptr<Instruction>& cand = state.old_instructions[cand_idx];
+      if (!cand)
+         continue;
+
+      if (is_barrier_or_cf(cand.get()))
+         break;
+
+      if (!can_fill_delay_slot(cand.get()) || has_context_hazard(ctx, cand.get())) {
+         unmoved_between.push_back(cand.get());
+         continue;
+      }
+
+      bool conflict = false;
+      for (const Instruction* other : unmoved_between) {
+         if (has_dep_conflict(cand.get(), other) || (cand->isVALU() && other->writes_exec())) {
+            conflict = true;
+            break;
+         }
+      }
+
+      if (!conflict) {
+         for (const Instruction* other : moved_candidates) {
+            if (has_dep_conflict(cand.get(), other)) {
+               conflict = true;
+               break;
+            }
+         }
+      }
+
+      /* Check RAW dependencies against preceding instructions in new_instructions.
+       * new_instructions already ends with moved_candidates, so count from 0.
+       */
+      if (!conflict) {
+         int wait_states_back = 0;
+
+         for (int i = (int)new_instructions.size() - 1; i >= 0 && wait_states_back < 5; i--) {
+            const aco_ptr<Instruction>& pred = new_instructions[i];
+            if (!pred)
+               continue;
+
+            bool raw_hazard = (cand->isVALU() && pred->writes_exec());
+            if (!raw_hazard) {
+               for (const Operand& op : cand->operands) {
+                  if (op.isConstant() || op.isUndefined())
+                     continue;
+                  for (const Definition& def : pred->definitions) {
+                     if (regs_intersect(op.physReg(), op.size(), def.physReg(), def.size())) {
+                        raw_hazard = true;
+                        break;
+                     }
+                  }
+                  if (raw_hazard)
+                     break;
+               }
+            }
+
+            if (raw_hazard) {
+               conflict = true;
+               break;
+            }
+
+            wait_states_back += get_wait_states(pred);
+         }
+      }
+
+      if (conflict) {
+         unmoved_between.push_back(cand.get());
+         continue;
+      }
+
+      /* Candidate is independent and hazard-free. Schedule it into the delay slot! */
+      int wait_states = get_wait_states(cand);
+      NOPs = MAX2(0, NOPs - wait_states);
+      ctx.add_wait_states(wait_states);
+
+      if (ctx.smem_clause || ctx.smem_write) {
+         ctx.smem_clause = false;
+         ctx.smem_write = false;
+         if (state.program->dev.xnack_enabled) {
+            BITSET_ZERO(ctx.smem_clause_read_write);
+            BITSET_ZERO(ctx.smem_clause_write);
+         }
+      }
+
+      moved_candidates.push_back(cand.get());
+      new_instructions.emplace_back(std::move(cand));
+   }
+}
+
 /* TODO: we don't handle accessing VCC using the actual SGPR instead of using the alias */
 void
 handle_instruction_gfx6(State& state, NOP_ctx_gfx6& ctx, aco_ptr<Instruction>& instr,
@@ -616,9 +867,12 @@ handle_instruction_gfx6(State& state, NOP_ctx_gfx6& ctx, aco_ptr<Instruction>& i
       }
    }
 
+   if (NOPs) {
+      fill_delay_slots(state, ctx, instr, new_instructions, NOPs);
+   }
+
    ctx.add_wait_states(NOPs + get_wait_states(instr));
 
-   // TODO: try to schedule the NOP-causing instruction up to reduce the number of stall cycles
    if (NOPs) {
       /* create NOP */
       aco_ptr<Instruction> nop{create_instruction(aco_opcode::s_nop, Format::SOPP, 0, 0)};
@@ -1914,7 +2168,11 @@ handle_block(Program* program, Ctx& ctx, Block& block)
    block.instructions.reserve(state.old_instructions.size());
 
    bool found_end = false;
-   for (aco_ptr<Instruction>& instr : state.old_instructions) {
+   for (unsigned i = 0; i < state.old_instructions.size(); i++) {
+      aco_ptr<Instruction>& instr = state.old_instructions[i];
+      if (!instr)
+         continue;
+      state.current_idx = i;
       Handle(state, ctx, instr, block.instructions);
 
       /* Resolve all possible hazards (we don't know what s_setpc_b64 jumps to). */
