@@ -7978,8 +7978,12 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 
       if (image && !(image->vk.usage & VK_IMAGE_USAGE_2_STORAGE_BIT_KHR)) {
          if (vk_format_is_depth_or_stencil(image->vk.format)) {
             flush_bits |= AC_BARRIER_SYNC_AND_INV_DB;
+            if (pdev->info.gfx_level < GFX10 && has_DB_meta)
+               flush_bits |= AC_BARRIER_SYNC_AND_INV_DB_META;
          } else {
             flush_bits |= AC_BARRIER_SYNC_AND_INV_CB;
+            if (has_CB_meta)
+               flush_bits |= AC_BARRIER_SYNC_AND_INV_CB_META;
          }
       }
 
@@ -7995,7 +7999,7 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 
 
    if (src_flags & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) {
       flush_bits |= AC_BARRIER_SYNC_AND_INV_CB;
-      if (!image_is_coherent)
+      if (!image_is_coherent && pdev->info.gfx_level >= GFX9)
          flush_bits |= AC_BARRIER_INV_L2;
       if (has_CB_meta)
          flush_bits |= AC_BARRIER_SYNC_AND_INV_CB_META;
@@ -8003,7 +8007,7 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 
 
    if (src_flags & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) {
       flush_bits |= AC_BARRIER_SYNC_AND_INV_DB;
-      if (!image_is_coherent)
+      if (!image_is_coherent && pdev->info.gfx_level >= GFX9)
          flush_bits |= AC_BARRIER_INV_L2;
       if (pdev->info.gfx_level < GFX10 && has_DB_meta)
          flush_bits |= AC_BARRIER_SYNC_AND_INV_DB_META;
@@ -8092,7 +8096,9 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 
          has_DB_meta = false;
    }
 
-   flush_L2_metadata = (has_CB_meta || has_DB_meta) && pdev->info.gfx_level < GFX12;
+   /* GFX6-7 do not cache CB/DB metadata in L2. */
+   flush_L2_metadata = (has_CB_meta || has_DB_meta) &&
+                       pdev->info.gfx_level >= GFX8 && pdev->info.gfx_level < GFX12;
 
    /* All the L2 invalidations below are not the CB/DB. So if there are no incoherent images
     * in the L2 cache in CB/DB mode then they are already usable from all the other L2 clients. */
