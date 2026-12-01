@@ -153,14 +153,22 @@ static void *pre_upload_binary(struct si_screen *sscreen, struct si_shader *shad
    }
 
    if (dma_upload) {
-      /* First upload into a staging buffer. */
+      /* First upload into a staging buffer. Pad up to SI_CPDMA_ALIGNMENT so
+       * CP DMA on GFX6-8 avoids dummy engine-realignment copies into scratch.
+       */
+      unsigned dma_size = align(binary_size, SI_CPDMA_ALIGNMENT);
       *upload_ctx = si_get_aux_context(sscreen, &sscreen->aux_context.shader_upload);
 
       void *ret;
-      u_upload_alloc_ref((*upload_ctx)->b.stream_uploader, 0, binary_size, 256,
+      u_upload_alloc_ref((*upload_ctx)->b.stream_uploader, 0, dma_size, 256,
                      staging_offset, staging, &ret);
-      if (!ret)
+      if (!ret) {
          si_put_aux_context_flush(&sscreen->aux_context.shader_upload);
+         return NULL;
+      }
+
+      if (dma_size > binary_size)
+         memset((char *)ret + binary_size, 0, dma_size - binary_size);
 
       return ret;
    } else {
@@ -196,7 +204,7 @@ static void post_upload_binary(struct si_screen *sscreen, struct si_shader *shad
        * them available.
        */
       si_cp_dma_copy_buffer(upload_ctx, &shader->bo->b.b, staging, 0, staging_offset,
-                            binary_size);
+                            align(binary_size, SI_CPDMA_ALIGNMENT));
       si_barrier_after_simple_buffer_op(upload_ctx, 0, &shader->bo->b.b, staging);
       si_set_barrier_flags(upload_ctx, AC_BARRIER_INV_ICACHE | AC_BARRIER_INV_L2);
 
