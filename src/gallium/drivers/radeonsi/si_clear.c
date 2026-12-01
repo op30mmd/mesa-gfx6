@@ -533,7 +533,9 @@ static void si_fast_clear(struct si_context *sctx, unsigned *buffers,
        *
        * This helps on both dGPUs and APUs, even small APUs like Mullins.
        */
-      bool fb_too_small = (uint64_t)num_pixels * num_layers <= 512 * 512 &&
+      unsigned min_fast_clear_pixels =
+         sctx->screen->info.num_rb < 4 ? (256 * 256 * sctx->screen->info.num_rb) / 2 : 512 * 512;
+      bool fb_too_small = (uint64_t)num_pixels * num_layers <= min_fast_clear_pixels &&
                           !(sctx->screen->debug_flags & DBG(FORCE_FAST_CLEAR));
       bool too_small = tex->buffer.b.b.nr_samples <= 1 && fb_too_small;
       bool eliminate_needed = false;
