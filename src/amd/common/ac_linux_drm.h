@@ -34,6 +34,7 @@
 #define AMDGPU_IDS_FLAGS_PREEMPTION 0x2
 #define AMDGPU_IDS_FLAGS_TMZ 0x4
 #define AMDGPU_IDS_FLAGS_CONFORMANT_TRUNC_COORD 0x8
+#define AMDGPU_IDS_FLAGS_GANG_SUBMIT 0x10
 #define AMDGPU_INFO_FW_VCE 0x1
 #define AMDGPU_INFO_FW_UVD 0x2
 #define AMDGPU_INFO_FW_GFX_ME 0x04
@@ -163,6 +164,7 @@ struct drm_amdgpu_info_device {
    uint64_t high_va_max;
    /* gfx10 pa_sc_tile_steering_override */
    uint32_t pa_sc_tile_steering_override;
+   uint32_t pad;
    /* disabled TCCs */
    uint64_t tcc_disabled_mask;
    uint64_t min_engine_clock;
@@ -187,7 +189,6 @@ struct drm_amdgpu_info_device {
    uint32_t csa_alignment;
    /* Userq IP mask (1 << AMDGPU_HW_IP_*) */
    uint32_t userq_ip_mask;
-   uint32_t pad;
 };
 struct drm_amdgpu_info_hw_ip {
    uint32_t hw_ip_version_major;
@@ -196,6 +197,7 @@ struct drm_amdgpu_info_hw_ip {
    uint32_t ib_size_alignment;
    uint32_t available_rings;
    uint32_t ip_discovery_version;
+   uint32_t userq_num_slots;
 };
 
 struct drm_amdgpu_info_uq_metadata_gfx {

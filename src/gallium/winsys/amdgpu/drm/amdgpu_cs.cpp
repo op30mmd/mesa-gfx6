@@ -1714,12 +1714,11 @@ static int amdgpu_cs_submit_ib_userq(struct amdgpu_userq *userq,
    struct drm_amdgpu_userq_signal userq_signal_data = {
       .queue_id = userq->userq_handle,
       .syncobj_handles = (uintptr_t)syncobj_signal_list,
-      .num_syncobj_handles = num_syncobj_to_signal,
+      .num_syncobj_handles = (uint16_t)num_syncobj_to_signal,
       .bo_read_handles = (uintptr_t)shared_buf_kms_handles_read,
       .bo_write_handles = (uintptr_t)shared_buf_kms_handles_write,
       .num_bo_read_handles = num_shared_buf_read,
       .num_bo_write_handles = num_shared_buf_write,
-      .syncobj_points = (uintptr_t)syncobj_signal_points,
    };
 
 #if DETECT_CC_GCC && (DETECT_ARCH_X86 || DETECT_ARCH_X86_64)
