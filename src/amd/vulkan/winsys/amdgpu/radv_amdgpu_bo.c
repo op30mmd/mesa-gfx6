@@ -365,6 +365,23 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
 }
 
 static void
+radv_amdgpu_update_alloc_tracker(struct radv_amdgpu_winsys *ws, const struct radv_amdgpu_winsys_bo *bo, bool add)
+{
+   uint64_t delta = align64(bo->base.size, ws->info.gart_page_size);
+   if (!add)
+      delta = -delta;
+
+   if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
+      if (bo->base.vram_no_cpu_access)
+         p_atomic_add(&ws->alloc_tracker->allocated_vram, delta);
+      else
+         p_atomic_add(&ws->alloc_tracker->allocated_vram_vis, delta);
+   } else if (bo->base.initial_domain & RADEON_DOMAIN_GTT) {
+      p_atomic_add(&ws->alloc_tracker->allocated_gtt, delta);
+   }
+}
+
+static void
 radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
 {
    struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
@@ -387,16 +404,7 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
    radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, va_size, bo->base.va, 0, 0, AMDGPU_VA_OP_UNMAP);
    ac_drm_bo_free(ws->dev, bo->bo);
 
-   if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
-      if (bo->base.vram_no_cpu_access) {
-         p_atomic_add(&ws->alloc_tracker->allocated_vram, -align64(bo->base.size, ws->info.gart_page_size));
-      } else {
-         p_atomic_add(&ws->alloc_tracker->allocated_vram_vis, -align64(bo->base.size, ws->info.gart_page_size));
-      }
-   }
-
-   if (bo->base.initial_domain & RADEON_DOMAIN_GTT)
-      p_atomic_add(&ws->alloc_tracker->allocated_gtt, -align64(bo->base.size, ws->info.gart_page_size));
+   radv_amdgpu_update_alloc_tracker(ws, bo, false);
 
    ac_drm_va_range_free(bo->va_handle);
    FREE(bo);
@@ -665,24 +673,7 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned 
    bo->base.obj_id = (uintptr_t)(buf_handle.abo);
    bo->flags = flags;
 
-   if (initial_domain & RADEON_DOMAIN_VRAM) {
-      /* Buffers allocated in VRAM with the NO_CPU_ACCESS flag
-       * aren't mappable and they are counted as part of the VRAM
-       * counter.
-       *
-       * Otherwise, buffers with the CPU_ACCESS flag or without any
-       * of both (imported buffers) are counted as part of the VRAM
-       * visible counter because they can be mapped.
-       */
-      if (bo->base.vram_no_cpu_access) {
-         p_atomic_add(&ws->alloc_tracker->allocated_vram, align64(bo->base.size, ws->info.gart_page_size));
-      } else {
-         p_atomic_add(&ws->alloc_tracker->allocated_vram_vis, align64(bo->base.size, ws->info.gart_page_size));
-      }
-   }
-
-   if (initial_domain & RADEON_DOMAIN_GTT)
-      p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
+   radv_amdgpu_update_alloc_tracker(ws, bo, true);
 
    if (ws->debug_all_bos)
       radv_amdgpu_global_bo_list_add(ws, bo);
@@ -850,7 +841,7 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
    bo->cpu_map = NULL;
    bo->base.obj_id = (uintptr_t)(buf_handle.abo);
 
-   p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
+   radv_amdgpu_update_alloc_tracker(ws, bo, true);
 
    if (ws->debug_all_bos)
       radv_amdgpu_global_bo_list_add(ws, bo);
@@ -929,9 +920,12 @@ radv_amdgpu_winsys_bo_from_fd(struct radeon_winsys *_ws, int fd, unsigned priori
    if (info.preferred_heap & AMDGPU_GEM_DOMAIN_VRAM) {
       bo->base.vram_no_cpu_access = !!(info.alloc_flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS);
       initial |= RADEON_DOMAIN_VRAM;
-   }
-   if (info.preferred_heap & AMDGPU_GEM_DOMAIN_GTT)
+   } else if (info.preferred_heap & AMDGPU_GEM_DOMAIN_GTT) {
+      /* Buffers created with GTT fallback have both VRAM and GTT in preferred_heap;
+       * only count GTT when VRAM is not preferred so we don't double-count.
+       */
       initial |= RADEON_DOMAIN_GTT;
+   }
 
    bo->bo = result.bo;
    bo->bo_handle = kms_handle;
@@ -944,16 +938,7 @@ radv_amdgpu_winsys_bo_from_fd(struct radeon_winsys *_ws, int fd, unsigned priori
    bo->cpu_map = NULL;
    bo->base.obj_id = (uintptr_t)(result.bo.abo);
 
-   if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
-      if (bo->base.vram_no_cpu_access) {
-         p_atomic_add(&ws->alloc_tracker->allocated_vram, align64(bo->base.size, ws->info.gart_page_size));
-      } else {
-         p_atomic_add(&ws->alloc_tracker->allocated_vram_vis, align64(bo->base.size, ws->info.gart_page_size));
-      }
-   }
-
-   if (bo->base.initial_domain & RADEON_DOMAIN_GTT)
-      p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
+   radv_amdgpu_update_alloc_tracker(ws, bo, true);
 
    if (ws->debug_all_bos)
       radv_amdgpu_global_bo_list_add(ws, bo);
