@@ -463,18 +463,20 @@ void si_begin_new_gfx_cs(struct si_context *ctx, bool first_cs)
     */
    si_pm4_reset_emitted(ctx);
 
-   if (ctx->queued.named.ls)
-      ctx->prefetch_L2_mask |= SI_PREFETCH_LS;
-   if (ctx->queued.named.hs)
-      ctx->prefetch_L2_mask |= SI_PREFETCH_HS;
-   if (ctx->queued.named.es)
-      ctx->prefetch_L2_mask |= SI_PREFETCH_ES;
-   if (ctx->queued.named.gs)
-      ctx->prefetch_L2_mask |= SI_PREFETCH_GS;
-   if (ctx->queued.named.vs)
-      ctx->prefetch_L2_mask |= SI_PREFETCH_VS;
-   if (ctx->queued.named.ps)
-      ctx->prefetch_L2_mask |= SI_PREFETCH_PS;
+   if (ctx->gfx_level >= GFX7) {
+      if (ctx->queued.named.ls)
+         ctx->prefetch_L2_mask |= SI_PREFETCH_LS;
+      if (ctx->queued.named.hs)
+         ctx->prefetch_L2_mask |= SI_PREFETCH_HS;
+      if (ctx->queued.named.es)
+         ctx->prefetch_L2_mask |= SI_PREFETCH_ES;
+      if (ctx->queued.named.gs)
+         ctx->prefetch_L2_mask |= SI_PREFETCH_GS;
+      if (ctx->queued.named.vs)
+         ctx->prefetch_L2_mask |= SI_PREFETCH_VS;
+      if (ctx->queued.named.ps)
+         ctx->prefetch_L2_mask |= SI_PREFETCH_PS;
+   }
 
    /* CLEAR_STATE disables all colorbuffers, so only enable bound ones. */
    bool has_clear_state = ctx->screen->info.has_clear_state;
