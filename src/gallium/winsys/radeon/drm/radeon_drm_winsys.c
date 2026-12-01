@@ -432,6 +432,7 @@ static bool do_winsys_init(struct radeon_drm_winsys *ws)
    ws->info.gart_size_kb = DIV_ROUND_UP(gem_info.gart_size, 1024);
    ws->info.vram_size_kb = DIV_ROUND_UP(gem_info.vram_size, 1024);
    ws->info.vram_vis_size_kb = DIV_ROUND_UP(gem_info.vram_visible, 1024);
+   ws->info.all_vram_visible = ws->info.vram_size_kb * 0.9 < ws->info.vram_vis_size_kb;
 
    /* Radeon allocates all buffers contiguously, which makes large allocations
     * unlikely to succeed. */
