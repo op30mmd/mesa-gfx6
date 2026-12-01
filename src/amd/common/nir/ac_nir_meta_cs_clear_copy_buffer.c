@@ -552,9 +552,11 @@ ac_clear_copy_calc_dwords_per_thread(const ac_cs_clear_copy_buffer_options *opti
 
    switch (options->info->gfx_level) {
    case GFX6:
-      /* Optimal for Tahiti. */
+      /* Optimal for Tahiti; on 6-CU/64-bit-bus GFX6, keep 2 dwords/thread for all copies
+       * to avoid 16B/lane VMEM bursts thrashing the 64 KB L2 cache.
+       */
       if (is_copy) {
-         if (info->dst_is_vram && info->src_is_vram)
+         if ((info->dst_is_vram && info->src_is_vram) || options->info->num_cu <= 6)
             dwords_per_thread = 2;
       } else {
          if (info->dst_is_vram && clear_value_size != 12)
