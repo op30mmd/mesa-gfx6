@@ -22,8 +22,8 @@ enum radeon_generation {
    DRV_SI
 };
 
-#define RADEON_SLAB_MIN_SIZE_LOG2 9
-#define RADEON_SLAB_MAX_SIZE_LOG2 14
+#define RADEON_SLAB_MIN_SIZE_LOG2 8
+#define RADEON_SLAB_MAX_SIZE_LOG2 17
 
 struct radeon_vm_heap {
    mtx_t mutex;

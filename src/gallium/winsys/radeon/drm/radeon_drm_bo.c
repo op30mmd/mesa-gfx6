@@ -808,8 +808,9 @@ struct pb_slab *radeon_bo_slab_alloc(void *priv, unsigned heap,
    if (!slab)
       return NULL;
 
+   unsigned slab_size = MAX2(64 * 1024, 4 * entry_size);
    slab->buffer = radeon_bo(radeon_winsys_bo_create(&ws->base,
-                                                    64 * 1024, 64 * 1024,
+                                                    slab_size, slab_size,
                                                     domains, flags));
    if (!slab->buffer)
       goto fail;

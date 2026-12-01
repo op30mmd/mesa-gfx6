@@ -552,7 +552,7 @@ static void radeon_bo_slab_fence(struct radeon_winsys *rws, struct radeon_bo *bo
 
    /* Check available space for the new fence */
    if (bo->u.slab.num_fences >= bo->u.slab.max_fences) {
-      unsigned new_max_fences = bo->u.slab.max_fences + 1;
+      unsigned new_max_fences = MAX2(4, bo->u.slab.max_fences * 2);
       struct radeon_bo **new_fences = REALLOC(bo->u.slab.fences,
                                               bo->u.slab.max_fences * sizeof(*new_fences),
                                               new_max_fences * sizeof(*new_fences));
