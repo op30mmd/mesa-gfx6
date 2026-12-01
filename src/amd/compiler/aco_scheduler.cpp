@@ -1423,13 +1423,17 @@ schedule_program(Program* program)
    ctx.mv.depends_on.resize(program->peekAllocationId());
 
    const int wave_factor = program->gfx_level >= GFX10 ? 2 : 1;
-   const int wave_minimum = std::max<int>(program->min_waves, 4 * wave_factor);
+   const bool is_small_gfx6 = program->gfx_level == GFX6 && !program->dev.has_gfx6_mrt_export_bug;
+   const int wave_minimum = std::max<int>(program->min_waves, (is_small_gfx6 ? 5 : 4) * wave_factor);
    const float reg_file_multiple = program->dev.physical_vgprs / (256.0 * wave_factor);
 
    /* If we already have less waves than the minimum, don't reduce them further.
     * Otherwise, sacrifice some waves and use more VGPRs, in order to improve scheduling.
+    * On 6-CU, 64-bit-bus GFX6 (Oland/Hainan), preserve >= 5 waves/SIMD with 8-VGPR
+    * scheduling headroom so schedule_VMEM() can overlap texture/depth loads instead of
+    * hitting move_fail_pressure in lighting, particle, and foliage shaders.
     */
-   int vgpr_demand = std::max<int>(24, usage.vgpr) + 12 * reg_file_multiple;
+   int vgpr_demand = std::max<int>(24, usage.vgpr) + (is_small_gfx6 ? 8 : 12) * reg_file_multiple;
    int target_waves = std::max(wave_minimum, program->dev.physical_vgprs / vgpr_demand);
    target_waves = max_suitable_waves(program, std::min<int>(program->num_waves, target_waves));
    assert(target_waves >= program->min_waves);
