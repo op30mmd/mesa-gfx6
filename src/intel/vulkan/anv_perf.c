@@ -45,9 +45,6 @@ anv_physical_device_init_perf(struct anv_physical_device *device, int fd)
                            false /* pipeline statistics */,
                            true /* register snapshots */);
 
-   if (!perf->n_queries)
-      goto err;
-
    /* We need DRM_I915_PERF_PROP_HOLD_PREEMPTION support, only available in
     * perf revision 2.
     */
@@ -466,6 +463,7 @@ VkResult anv_InitializePerformanceApiINTEL(
    if (!intel_perf_init_metrics_library(device->physical->perf, device->fd)) {
       /* Do not use Metrics Library if it fails to initialize */
       device->physical->perf->use_metrics_library = false;
+      return VK_ERROR_INITIALIZATION_FAILED;
    }
 
    /* Not much to do here */

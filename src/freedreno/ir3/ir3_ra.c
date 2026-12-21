@@ -2547,6 +2547,7 @@ calc_target_full_pressure(struct ir3_shader_variant *v, unsigned pressure,
     * half-regs to vec4.
     */
    unsigned reg_count = DIV_ROUND_UP(pressure, 2 * 4);
+   assert(limit % (2 * 4) == 0);
 
    bool double_threadsize = ir3_should_double_threadsize(v, reg_count);
 
@@ -2554,13 +2555,13 @@ calc_target_full_pressure(struct ir3_shader_variant *v, unsigned pressure,
    unsigned reg_independent_max_waves =
       ir3_get_reg_independent_max_waves(v, double_threadsize);
    unsigned reg_dependent_max_waves = ir3_get_reg_dependent_max_waves(
-      v->compiler, reg_count, double_threadsize);
+      v->compiler, v->type, reg_count, double_threadsize);
    unsigned target_waves =
       MIN2(reg_independent_max_waves, reg_dependent_max_waves);
 
    while (target <= limit / (2 * 4) &&
           ir3_should_double_threadsize(v, target) == double_threadsize &&
-          ir3_get_reg_dependent_max_waves(v->compiler, target,
+          ir3_get_reg_dependent_max_waves(v->compiler, v->type, target,
                                           double_threadsize) >= target_waves)
       target++;
 
@@ -2715,6 +2716,12 @@ calc_min_limit_pressure(struct ir3_shader_variant *v,
    /* Account for the base register, which needs to be available everywhere. */
    limit->full += 2;
 
+   /* The full register footprint is allocated in vec4 units, so round up to
+    * that.  Otherwise, without merged regs the file size chosen by
+    * calc_target_full_pressure() rounds down below what we spilled to.
+    */
+   limit->full = ALIGN_POT(limit->full, 2 * 4);
+
    ralloc_free(ctx);
 }
 
@@ -2751,7 +2758,7 @@ calc_cs_barrier_reg_budget(struct ir3_shader_variant *v,
       (wave_pairs_per_wg * (double_threadsize ? 2 : 1));
    assert(vec4_regs_per_thread > 0);
 
-   return vec4_regs_per_thread * 4 * 2;
+   return vec4_regs_per_thread * RA_FULL_VEC4_SIZE;
 }
 
 struct ir3_pressure
@@ -2776,7 +2783,8 @@ ir3_ra_get_reg_file_limits(struct ir3_shader_variant *v)
     */
    if (v->shader_options.real_wavesize == IR3_DOUBLE_ONLY) {
       limit_pressure.full =
-         MIN2(limit_pressure.full, v->compiler->reg_size_vec4 / 2 * 16);
+         MIN2(limit_pressure.full,
+              v->compiler->reg_size_vec4 / 2 * RA_FULL_VEC4_SIZE);
    }
 
    assert(limit_pressure.full <= RA_FULL_SIZE);
@@ -2848,7 +2856,7 @@ ir3_ra(struct ir3_shader_variant *v)
    }
 
    /* Both banks come out of one file, in half-units. */
-   unsigned phys_file_size = v->compiler->reg_size_vec4 * 4 * 2;
+   unsigned phys_file_size = v->compiler->reg_size_vec4 * RA_FULL_VEC4_SIZE;
 
    if (!v->mergedregs && mesa_shader_stage_is_compute(v->type) &&
        v->shader->nir->info.uses_control_barrier)
@@ -2873,10 +2881,6 @@ ir3_ra(struct ir3_shader_variant *v)
    bool spilled = false;
    if (max_pressure.full > limit_pressure.full ||
        max_pressure.half > limit_pressure.half) {
-      if (!v->compiler->has_pvtmem) {
-         d("max pressure exceeded!");
-         goto fail;
-      }
       /* the spiller cannot get below one instruction's own footprint */
       struct ir3_pressure min_pressure;
       calc_min_limit_pressure(v, live, &min_pressure);
@@ -2909,6 +2913,7 @@ ir3_ra(struct ir3_shader_variant *v)
 
    ctx->full.size = calc_target_full_pressure(v, max_pressure.full, full_limit);
    assert(ctx->full.size <= full_limit);
+   assert(ctx->full.size >= max_pressure.full);
    d("full size: %u", ctx->full.size);
 
    if (!v->mergedregs)

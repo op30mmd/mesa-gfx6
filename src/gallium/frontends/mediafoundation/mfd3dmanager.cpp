@@ -20,8 +20,6 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
-#pragma once
-
 #include "mfd3dmanager.h"
 #include <algorithm>
 #include <iterator>
@@ -414,7 +412,7 @@ CMFD3DManager::xOnSetD3DManager( ULONG_PTR ulParam )
                    done );
 
    m_pVlScreen->pscreen->interop_query_device_info( m_pVlScreen->pscreen,
-                                                    sizeof( d3d12_interop_device_info1 ),
+                                                    sizeof( m_ScreenInteropInfo ),
                                                     &m_ScreenInteropInfo );
    assert( m_ScreenInteropInfo.set_context_queue_priority_manager != NULL );
 

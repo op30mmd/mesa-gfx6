@@ -204,6 +204,19 @@ enum
    SI_SGPR_VS_VB_DESCRIPTOR_FIRST = 12,
 };
 
+union si_vbo_args {
+   struct {
+      struct ac_arg descriptors[1];
+   } gfx6;
+   struct {
+      struct ac_arg descriptors[5];
+   } gfx9;
+   struct {
+      struct ac_arg formats;
+      struct ac_arg descriptors[4];
+   } gfx13;
+};
+
 /* LLVM function parameter indices */
 enum
 {
@@ -634,7 +647,7 @@ struct si_shader_key_ge {
       uint16_t vs_fetch_opencode;
       union si_vs_fix_fetch vs_fix_fetch[SI_MAX_ATTRIBS];
 
-      union {
+      struct {
          /* When PS needs PrimID and GS is disabled. */
          unsigned vs_export_prim_id : 1;    /* VS and TES only */
          unsigned gs_tri_strip_adj_fix : 1; /* GS only */
@@ -757,7 +770,7 @@ struct si_shader_binary {
 
    char *llvm_ir_string;
 
-   const char *disasm_string;
+   char *disasm_string;
    size_t disasm_size;
 
    const unsigned *symbols;

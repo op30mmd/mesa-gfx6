@@ -10,6 +10,7 @@
  * \brief USC internal shader generation.
  */
 
+#include "hwdef/rogue_hw_defs.h"
 #include "hwdef/rogue_hw_utils.h"
 #include "nir/nir.h"
 #include "nir/nir_builder.h"
@@ -134,14 +135,14 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
             }
          }
 
-         /* We can burst up to 1024 dwords at a time. */
-         unsigned num_loads = DIV_ROUND_UP(data_size, 1024);
+         unsigned num_loads = DIV_ROUND_UP(data_size, ROGUE_MAX_REG_BURST_LEN);
          unsigned scale = rogue_usc_indexed_pixel_output_index_scale(dev_info);
          for (unsigned l = 0; l < num_loads; ++l) {
-            unsigned offset = l * 1024;
+            unsigned offset = l * ROGUE_MAX_REG_BURST_LEN;
             unsigned idx_offset = offset / scale;
             bool last_load = l == (num_loads - 1);
-            unsigned range = last_load ? data_size - offset : 1024;
+            unsigned range = last_load ? data_size - offset
+                                       : ROGUE_MAX_REG_BURST_LEN;
 
             nir_flush_tile_buffer_pco(
                &b,
@@ -150,7 +151,7 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
                .base = idx_offset,
                .range = range);
 
-            tile_buffer_addr += 1024 * sizeof(uint32_t);
+            tile_buffer_addr += ROGUE_MAX_REG_BURST_LEN * sizeof(uint32_t);
          }
       }
 
@@ -164,6 +165,18 @@ pco_shader *pvr_usc_eot(pco_ctx *ctx,
          unsigned state_off = u * ROGUE_NUM_PBESTATE_STATE_WORDS;
          state0 = nir_imm_int(&b, props->state_words[state_off]);
          state1 = nir_imm_int(&b, props->state_words[state_off + 1]);
+      }
+
+      if (props->rta_element_stride[u]) {
+         nir_def *state =
+            nir_umad64_32(&b,
+                          nir_imm_int(&b, props->rta_element_stride[u]),
+                          nir_load_layer_id(&b),
+                          state0,
+                          state1);
+
+         state0 = nir_channel(&b, state, 0);
+         state1 = nir_channel(&b, state, 1);
       }
 
       last_emit = nir_emitpix_pco(&b, state0, state1);
@@ -396,10 +409,10 @@ static nir_def *pack_int_value(nir_builder *b,
    if (bits != bits_16) {
       src = nir_format_pack_uint(b, src, bits, src_num_components);
    } else {
-      src =
-         nir_vec2(b,
-                  nir_format_pack_uint(b, nir_channels(b, src, 0x3), bits, 2),
-                  nir_format_pack_uint(b, nir_channels(b, src, 0xc), bits, 2));
+      src = nir_vec2(
+         b,
+         nir_format_pack_uint(b, nir_channels(b, src, 0b0011), bits, 2),
+         nir_format_pack_uint(b, nir_channels(b, src, 0b1100), bits, 2));
    }
 
    if (!pick_component)
@@ -487,16 +500,16 @@ pvr_uscgen_tq_frag_pack(nir_builder *b,
 
    case PVR_TRANSFER_PBE_PIXEL_SRC_F16F16:
       return nir_vec2(b,
-                      nir_pack_half_2x16(b, nir_channels(b, src, 0x3)),
-                      nir_pack_half_2x16(b, nir_channels(b, src, 0xc)));
+                      nir_pack_half_2x16(b, nir_channels(b, src, 0b0011)),
+                      nir_pack_half_2x16(b, nir_channels(b, src, 0b1100)));
    case PVR_TRANSFER_PBE_PIXEL_SRC_U16NORM:
       return nir_vec2(b,
-                      nir_pack_unorm_2x16(b, nir_channels(b, src, 0x3)),
-                      nir_pack_unorm_2x16(b, nir_channels(b, src, 0xc)));
+                      nir_pack_unorm_2x16(b, nir_channels(b, src, 0b0011)),
+                      nir_pack_unorm_2x16(b, nir_channels(b, src, 0b1100)));
    case PVR_TRANSFER_PBE_PIXEL_SRC_S16NORM:
       return nir_vec2(b,
-                      nir_pack_snorm_2x16(b, nir_channels(b, src, 0x3)),
-                      nir_pack_snorm_2x16(b, nir_channels(b, src, 0xc)));
+                      nir_pack_snorm_2x16(b, nir_channels(b, src, 0b0011)),
+                      nir_pack_snorm_2x16(b, nir_channels(b, src, 0b1100)));
    case PVR_TRANSFER_PBE_PIXEL_SRC_F16_U8:
       return nir_pack_unorm_4x8(b, src);
 
@@ -1218,6 +1231,25 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          assert(var);
          unsigned chans = glsl_get_vector_elements(var->type);
 
+         /* If this is for a rta then need to load the rta index and override
+          * the texture address to the required layer.
+          */
+         nir_def *addr_override = NULL;
+         if (load_op->clears_loads_state.rta_load_clear) {
+            nir_def *array_index = nir_load_layer_id(&b);
+            nir_def *array_stride =
+               nir_channel(&b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
+
+            nir_def *array_offset = nir_imul(&b, array_index, array_stride);
+
+            nir_def *base_addr = usclib_tex_state_address(&b, tex_state);
+            nir_def *base_addr_lo = nir_channel(&b, base_addr, 0);
+            nir_def *base_addr_hi = nir_channel(&b, base_addr, 1);
+
+            addr_override =
+               nir_uadd64_32(&b, base_addr_lo, base_addr_hi, array_offset);
+         }
+
          pco_smp_params params = {
             .tex_state = tex_state,
             .smp_state = smp_state,
@@ -1230,6 +1262,9 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
             .sampler_dim = msaa ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
 
             .ms_index = msaa ? nir_load_sample_id(&b) : NULL,
+
+            .addr_lo = addr_override ? nir_channel(&b, addr_override, 0) : NULL,
+            .addr_hi = addr_override ? nir_channel(&b, addr_override, 1) : NULL,
          };
 
          if (load_op->clears_loads_state.rt_2d_view_3d_mask & BITFIELD_BIT(rt_idx)) {
@@ -1343,28 +1378,6 @@ pco_shader *pvr_uscgen_clear_attach(pco_ctx *ctx,
          nir_frag_store_pco(&b, data, u + props->offset);
       }
    }
-
-   nir_jump(&b, nir_jump_return);
-
-   return build_shader(ctx, b.shader, &data);
-}
-
-pco_shader *
-pvr_usc_zero_init_wg_mem(pco_ctx *ctx, unsigned start, unsigned count)
-{
-   pco_data data = {
-      .cs.shmem.start = start,
-      .cs.shmem.count = count,
-      .common.uses.usclib = true,
-   };
-
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  pco_nir_options(),
-                                                  "zero_init_wg_mem(%u, %u)",
-                                                  start,
-                                                  count);
-
-   usclib_zero_init_wg_mem(&b, nir_imm_int(&b, count));
 
    nir_jump(&b, nir_jump_return);
 

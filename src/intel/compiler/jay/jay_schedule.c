@@ -46,6 +46,9 @@
 #include "jay_opcodes.h"
 #include "jay_private.h"
 
+/* Aggression is stored in units of 1/AGGRESSION_SCALE. */
+#define AGGRESSION_SCALE 8
+
 /* Bitfield describing a scheduler policy */
 enum sched_mode {
    BACKWARD = 0x1, /* Forward if unset */
@@ -90,11 +93,17 @@ struct sched_ctx {
 
    /* For pressure-informed latency scheduling, a parameter controlling how
     * aggressive we are. Higher reduces latency more while costing more
-    * pressure.
+    * pressure. Fixed-point, see AGGRESSION_SCALE.
     */
    unsigned aggression;
+   /* Register headroom for the pressure-versus-latency rule. */
+   unsigned headroom;
+   /* Select the headroom rule instead of fixed-point aggression. */
+   bool use_headroom;
 
    /* Pooled allocations used for DAG construction */
+   struct util_dynarray helper_reads;
+
    union {
       struct {
          uint32_t *def;
@@ -129,12 +138,46 @@ add_edge(struct sched_ctx *ctx, uint32_t edge, uint32_t first_node, bool strong)
 }
 
 static void
+add_reader(struct sched_ctx *ctx,
+           uint32_t writer,
+           struct util_dynarray *readers,
+           uint32_t first_node)
+{
+   /* Read-after-write */
+   add_edge(ctx, writer, first_node, true);
+
+   /* Track for write-after-read but do not add a dependency, we
+    * want to reorder readers freely.
+    */
+   util_dynarray_append(readers, ctx->dag.node);
+}
+
+static void
+add_writer(struct sched_ctx *ctx,
+           uint32_t *writer,
+           struct util_dynarray *readers,
+           uint32_t first_node)
+{
+   /* Write-after-write */
+   add_edge(ctx, *writer, first_node, true);
+   *writer = ctx->dag.node;
+
+   /* Write-after-read, this is a weak edge */
+   util_dynarray_foreach(readers, uint32_t, it) {
+      add_edge(ctx, *it, first_node, false);
+   }
+
+   util_dynarray_clear(readers);
+}
+
+static void
 populate_dag(struct sched_ctx *ctx, jay_block *block)
 {
    uint32_t first_node = ctx->dag.node;
 
    /* TODO: Reorder memory instructions */
    uint32_t sidefx = 0, address = 0;
+   uint32_t helper = 0;
 
    jay_foreach_inst_in_block(block, I) {
       if (jay_op_starts_block(I->op)) {
@@ -155,43 +198,29 @@ populate_dag(struct sched_ctx *ctx, jay_block *block)
       } else {
          jay_def dsts[3] = { I->dst, I->cond_flag };
 
-         /* MUL_32 is a macro implicitly clobbering acc0/acc1. TODO: Duplicate.
-          */
+         /* MUL_32 is a macro implicitly clobbering integer acc0 */
          if (I->op == JAY_OPCODE_MUL_32) {
-            unsigned n = ctx->func->shader->dispatch_width < 32 ? 2 : 1;
-            dsts[2] = jay_bare_regs(ACCUM, 0, n);
+            dsts[2] = jay_bare_reg(ACCUM, 32, 0);
          }
 
          for (unsigned d = 0; d < ARRAY_SIZE(dsts); ++d) {
-            struct jay_range key = jay_def_to_range(ctx->func, I, dsts[d]);
-            for (unsigned i = 0; i < key.width; ++i) {
-               /* Write-after-write */
-               add_edge(ctx, ctx->postra.writer[key.base + i], first_node,
-                        true);
-               ctx->postra.writer[key.base + i] = ctx->dag.node;
+            struct jay_footprint fp =
+               jay_def_to_footprint(ctx->func, I, dsts[d], I->type);
 
-               /* Write-after-read, this is a weak edge */
-               util_dynarray_foreach(&ctx->postra.readers[key.base + i],
-                                     uint32_t, it) {
-                  add_edge(ctx, *it, first_node, false);
-               }
-
-               util_dynarray_clear(&ctx->postra.readers[key.base + i]);
+            jay_foreach_in_footprint(fp, key) {
+               add_writer(ctx, &ctx->postra.writer[key],
+                          &ctx->postra.readers[key], first_node);
             }
          }
 
          jay_foreach_src(I, s) {
-            struct jay_range key = jay_def_to_range(ctx->func, I, I->src[s]);
-            for (unsigned i = 0; i < key.width; ++i) {
-               /* Read-after-write */
-               add_edge(ctx, ctx->postra.writer[key.base + i], first_node,
-                        true);
+            struct jay_footprint fp =
+               jay_def_to_footprint(ctx->func, I, I->src[s],
+                                    jay_src_type(I, s));
 
-               /* Track for write-after-read but do not add a dependency, we
-                * want to reorder readers freely.
-                */
-               util_dynarray_append(&ctx->postra.readers[key.base + i],
-                                    ctx->dag.node);
+            jay_foreach_in_footprint(fp, key) {
+               add_reader(ctx, ctx->postra.writer[key],
+                          &ctx->postra.readers[key], first_node);
             }
          }
       }
@@ -213,17 +242,34 @@ populate_dag(struct sched_ctx *ctx, jay_block *block)
       if ((I->op == JAY_OPCODE_SEND && !jay_send_pure(I)) ||
           I->op == JAY_OPCODE_SCHEDULE_BARRIER ||
           I->op == JAY_OPCODE_CHECK_TDR ||
-          I->op == JAY_OPCODE_DEMOTE ||
-          I->op == JAY_OPCODE_IS_HELPER ||
-          (I->op == JAY_OPCODE_SEND &&
-           ctx->func->shader->helpers_tracked &&
-           jay_send_skip_helpers(I)) ||
           (I->op == JAY_OPCODE_MOV &&
            I->src[0].file == J_ARF &&
            jay_base_index(I->src[0]) == GEN_ARF_TIMESTAMP)) {
 
          jay_dag_add_edge(&ctx->dag, sidefx, true);
          sidefx = ctx->dag.node;
+      }
+
+      /* The "is helper?" flag is a hidden register, track as if post-RA */
+      if (I->op == JAY_OPCODE_IS_HELPER ||
+          (I->op == JAY_OPCODE_SEND &&
+           ctx->func->shader->helpers_tracked &&
+           jay_send_skip_helpers(I))) {
+
+         add_reader(ctx, helper, &ctx->helper_reads, first_node);
+      } else if (I->op == JAY_OPCODE_DEMOTE) {
+         add_writer(ctx, &helper, &ctx->helper_reads, first_node);
+      }
+
+      /* Make EOT depend on everything before it, but keep it in the DAG so
+       * latency and register demands are computed correctly for its sources.
+       * We should assume anything that could have been moved past the EOT
+       * has already been DCE'd at this point by NIR.
+       */
+      if (I->op == JAY_OPCODE_SEND && jay_send_eot(I)) {
+         for (uint32_t i = first_node; i < ctx->dag.node; ++i) {
+            jay_dag_add_edge(&ctx->dag, i, true);
+         }
       }
 
       ctx->insts[ctx->dag.node] = I;
@@ -246,6 +292,17 @@ weighted_demand(struct sched_ctx *ctx, signed *demands)
           (demands[UGPR] + demands[FLAG]);
 }
 
+static bool
+near_register_limit(struct sched_ctx *s, unsigned headroom)
+{
+   jay_shader *shader = s->func->shader;
+
+   return s->demand[GPR] >= s->demand_limit[GPR] - (2 * (int32_t) headroom) ||
+          s->demand[UGPR] >=
+             s->demand_limit[UGPR] -
+                (int32_t) (headroom * 2 * jay_ugpr_per_gpr(shader));
+}
+
 /*
  * Calculate the change in register pressure from scheduling a given
  * instuction. Based on jay_calculate_register_demands, but without the use of
@@ -258,7 +315,7 @@ adjust_demand_before(struct sched_ctx *ctx, jay_inst *I, signed *demand)
 
    /* Make destinations live */
    jay_foreach_dst(I, dst) {
-      demand[dst.file] -= jay_num_values(dst);
+      demand[dst.file] -= jay_num_regs(dst);
    }
 }
 
@@ -272,13 +329,15 @@ adjust_demand_after(struct sched_ctx *ctx, jay_inst *I, signed *demand)
     */
    jay_foreach_dst_index(I, dst, index) {
       assert(dst.file < JAY_NUM_SSA_FILES);
-      demand[dst.file] += !u_sparse_bitset_test(&ctx->live, index);
+      demand[dst.file] +=
+         !u_sparse_bitset_test(&ctx->live, index) * jay_size_regs(dst.size);
    }
 
    /* Late-kill sources. TODO: Is there a better way to deduplicate? */
    jay_foreach_src_index(I, s, c, index) {
       if (!BITSET_TEST(ctx->seen, index)) {
-         demand[I->src[s].file] += !u_sparse_bitset_test(&ctx->live, index);
+         demand[I->src[s].file] += !u_sparse_bitset_test(&ctx->live, index) *
+                                   jay_size_regs(I->src[s].size);
       }
 
       BITSET_SET(ctx->seen, index);
@@ -314,8 +373,16 @@ choose_inst(struct sched_ctx *s, enum sched_mode mode)
    unsigned pressure_weight = (mode & PRESSURE) ? 1 : 0;
 
    if (s->phase > EARLY && (mode & PRESSURE)) {
-      latency_weight = s->aggression;
+      if ((mode & LATENCY) && s->use_headroom) {
+         pressure_weight = near_register_limit(s, s->headroom);
+         latency_weight = !pressure_weight;
+      } else {
+         latency_weight = s->aggression;
+         pressure_weight = AGGRESSION_SCALE;
+      }
    }
+
+   latency_weight *= 2;
 
    int32_t min_score = INT32_MAX;
    int32_t best = -1;
@@ -323,7 +390,7 @@ choose_inst(struct sched_ctx *s, enum sched_mode mode)
    util_dynarray_foreach(&s->it.heads, uint32_t, head) {
       jay_inst *I = s->insts[*head];
       int32_t score = 0;
-      if (pressure_weight) {
+      if (mode & PRESSURE) {
          assert(s->phase < POSTRA);
 
          /* To minimize pressure, consider the effect on liveness. */
@@ -361,9 +428,18 @@ choose_inst(struct sched_ctx *s, enum sched_mode mode)
                   (ready_cycle(s, mode & BACKWARD, *head) - s->cycle);
       }
 
-      if (score <= min_score) {
+      if (score < min_score) {
          best = *head;
          min_score = score;
+      } else if (score == min_score) {
+         if (s->phase != EARLY) {
+            if ((mode & BACKWARD && *head > best) ||
+                (!(mode & BACKWARD) && *head < best)) {
+               best = *head;
+            }
+         } else {
+            best = *head;
+         }
       }
    }
 
@@ -568,7 +644,7 @@ pass(jay_function *f)
    }
 
    if (sctx.phase >= POSTRA) {
-      uint32_t keys = jay_range_base(f->shader, ~0);
+      uint32_t keys = jay_footprint_base(f->shader, ~0);
       sctx.postra.writer = linear_zalloc_array(linctx, uint32_t, keys);
       sctx.postra.readers =
          linear_zalloc_array(linctx, struct util_dynarray, keys);
@@ -583,6 +659,8 @@ pass(jay_function *f)
       sctx.seen = BITSET_LINEAR_ZALLOC(linctx, f->ssa_alloc);
       sctx.prera.def = linear_zalloc_array(linctx, uint32_t, f->ssa_alloc);
    }
+
+   util_dynarray_init(&sctx.helper_reads, memctx);
 
    sctx.insts = linear_alloc_array(linctx, jay_inst *, nr_inst);
    sctx.cycle_ready = linear_zalloc_array(linctx, uint32_t, nr_inst);
@@ -599,19 +677,20 @@ pass(jay_function *f)
 
    if (sctx.phase == POSTSPILL) {
       jay_foreach_ssa_file(file) {
-         sctx.demand_limit[file] = f->shader->num_regs[file];
+         unsigned factor = file == FLAG ? jay_phys_flag_per_virt(f->shader) : 2;
+         sctx.demand_limit[file] = f->shader->num_regs[file] * factor;
       }
 
       for (unsigned i = 0; i < f->shader->partition.nr_blocks[UGPR]; ++i) {
          if (f->shader->partition.blocks[UGPR][i].type == JAY_BLOCK_SPILL) {
             sctx.demand_limit[UGPR] -=
-               f->shader->partition.blocks[UGPR][i].len_gpr;
+               f->shader->partition.blocks[UGPR][i].len_gpr * 2;
          }
       }
 
       /* XXX: common code */
       if (f->shader->helpers_tracked)
-         sctx.demand_limit[FLAG]--;
+         sctx.demand_limit[FLAG] -= jay_phys_flag_per_virt(f->shader);
    }
 
    jay_foreach_block(f, block) {
@@ -627,8 +706,9 @@ pass(jay_function *f)
             block->demand_max[UGPR] + block->demand_max[FLAG];
          unsigned demand_gpr = block->demand_max[GPR];
 
-         unsigned sched_at = f->shader->devinfo->ver >= 30 ? 64 : 120;
-         unsigned prioritize_at = f->shader->devinfo->ver >= 30 ? 90 : 120;
+         unsigned sched_at = (f->shader->devinfo->ver >= 30 ? 64 : 120) * 2;
+         unsigned prioritize_at =
+            (f->shader->devinfo->ver >= 30 ? 90 : 120) * 2;
 
          unsigned demand =
             (demand_gpr * jay_ugpr_per_gpr(f->shader)) + demand_ugpr;
@@ -644,16 +724,28 @@ pass(jay_function *f)
          enum sched_result bw =
             schedule_block(block, &sctx, memctx, BACKWARD | LATENCY);
 
-         /* If we're falling over on pressure, try to schedule progressively
-          * less aggressively in the hopes of getting /something/ successful.
-          */
+         /* Compare pressure-aware aggression and headroom schedules. */
          if (fwd != SUCCESS && bw == FAIL_PRESSURE) {
-            sctx.aggression = 20;
+            /* 20 down to 2 in steps of 2, then 1.5, 1, 1/2, 1/4, 1/8 */
+            static const uint8_t ladder[] = { 160, 144, 128, 112, 96,
+                                              80,  64,  48,  32,  16,
+                                              12,  8,   4,   2,   1 };
+            static const unsigned headrooms[] = { 0, 1, 2, 4, 8 };
 
-            while (sctx.aggression > 0 && bw == FAIL_PRESSURE) {
+            sctx.use_headroom = false;
+            for (unsigned i = 0; i < ARRAY_SIZE(ladder) && bw != SUCCESS; i++) {
+               sctx.aggression = ladder[i];
                bw = schedule_block(block, &sctx, memctx,
                                    BACKWARD | PRESSURE | LATENCY);
-               sctx.aggression -= 2;
+            }
+
+            if (sctx.aggression <= AGGRESSION_SCALE) {
+               sctx.use_headroom = true;
+               for (unsigned i = 0; i < ARRAY_SIZE(headrooms); i++) {
+                  sctx.headroom = headrooms[i];
+                  schedule_block(block, &sctx, memctx,
+                                 BACKWARD | PRESSURE | LATENCY);
+               }
             }
          }
       } else {

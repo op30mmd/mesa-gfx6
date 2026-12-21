@@ -34,9 +34,6 @@ struct radeon_info;
  * around each command needed. The primary user of this is RGP.
  */
 struct ac_sqtt {
-   /* Only used by RadeonSI */
-   void *start_cs[2];
-   void *stop_cs[2];
    /* VkBuffer or struct si_resource */
    void *bo;
    uint64_t buffer_va;
@@ -44,8 +41,6 @@ struct ac_sqtt {
    /* Per-SE, aligned size */
    uint32_t buffer_size;
    bool capture_cancelled;
-   int start_frame;
-   char *trigger_file;
    bool instruction_timing_enabled;
    uint32_t instruction_timing_se_mask;
 
@@ -271,8 +266,7 @@ enum rgp_sqtt_marker_general_api_type
    ApiCmdDrawMeshTasksEXT = 47,
    ApiCmdDrawMeshTasksIndirectCountEXT = 48,
    ApiCmdDrawMeshTasksIndirectEXT = 49,
-
-   ApiInvalid = 0xffffffff
+   ApiInvalid = -1, /* 0xffffffff */
 };
 
 /**
@@ -343,8 +337,7 @@ enum rgp_sqtt_marker_event_type
    EventUnknown = 0x7fff,
 
    EventRayTracingSeparateCompiled = 0x800000,
-
-   EventInvalid = 0xffffffff
+   EventInvalid = -1, /* 0xffffffff */
 };
 
 /**

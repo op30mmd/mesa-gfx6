@@ -161,9 +161,13 @@ static void si_emit_draw_mesh_tasks_ace_packets(struct si_context *sctx,
    unsigned dispatch_initiator =
       S_00B800_COMPUTE_SHADER_EN(1) |
       S_00B800_DISABLE_DISP_PREMPT_EN(1) |
-      S_00B800_ORDER_MODE(1) |
       S_00B800_TUNNEL_ENABLE(1) |
       S_00B800_CS_W32_EN(shader->wave_size == 32);
+
+   if (sctx->gfx_level >= GFX13)
+      dispatch_initiator |= S_00B800_ORDER_MODE_GFX13(1);
+   else
+      dispatch_initiator |= S_00B800_ORDER_MODE_GFX6(1);
 
    if (info->indirect) {
       si_emit_buffered_compute_sh_regs(sctx, cs);
@@ -634,13 +638,11 @@ static void si_emit_task_shader_packets(struct si_context *sctx)
 
    unsigned threads_per_threadgroup =
       workgroup_size[0] * workgroup_size[1] * workgroup_size[2];
-   unsigned waves_per_threadgroup =
+   unsigned waves_per_workgroup =
       DIV_ROUND_UP(threads_per_threadgroup, shader->wave_size);
-   unsigned threadgroups_per_cu = waves_per_threadgroup == 1 ? 2 : 1;
    unsigned compute_resource_limits =
-      ac_get_compute_resource_limits(&sctx->screen->info, waves_per_threadgroup,
-                                     sctx->cs_max_waves_per_sh,
-                                     threadgroups_per_cu);
+      ac_get_compute_resource_limits(&sctx->screen->info, waves_per_workgroup,
+                                     sctx->cs_max_waves_per_sh);
 
    uint32_t num_threads[3];
    if (sctx->gfx_level >= GFX12) {
@@ -866,7 +868,7 @@ static void si_draw_mesh_tasks(struct pipe_context *ctx,
    if (sctx->bo_list_add_all_mesh_resources)
       si_mesh_resources_add_all_to_bo_list(sctx);
 
-   if (unlikely(sctx->sqtt_enabled)) {
+   if (unlikely(si_is_sqtt_active(sctx))) {
       enum rgp_sqtt_marker_event_type event;
       if (info->indirect) {
          if (info->indirect_draw_count) {
@@ -889,7 +891,7 @@ static void si_draw_mesh_tasks(struct pipe_context *ctx,
       si_emit_draw_mesh_shader_only_packets(sctx, info);
    }
 
-   if (unlikely(sctx->sqtt_enabled)) {
+   if (unlikely(si_is_sqtt_active(sctx))) {
       radeon_begin(&sctx->gfx_cs);
       radeon_event_write(V_028A90_THREAD_TRACE_MARKER);
       radeon_end();

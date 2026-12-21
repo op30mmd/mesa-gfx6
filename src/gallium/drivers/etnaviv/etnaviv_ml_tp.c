@@ -306,12 +306,12 @@ create_detranspose_config(struct etna_ml_subgraph *subgraph, const struct etna_o
    set_default_tp_config(map);
 
    map->in_image_x_size = input_width;
-   map->in_image_y_size = input_height * input_channels;
-   map->in_image_z_size = 0x1;
+   map->in_image_y_size = input_height;
+   map->in_image_z_size = input_channels;
    map->in_image_stride = input_width;
-   map->in_image_slice = input_width * input_height * input_channels;
+   map->in_image_slice = input_width * input_height;
    map->in_window_x_end = input_width - 1;
-   map->in_window_y_end = input_height * input_channels - 1;
+   map->in_window_y_end = input_height - 1;
    map->in_tile_y_size = 0x1;
    map->in_tile_y_inc = 0x1;
 
@@ -622,10 +622,10 @@ create_pad_config(struct etna_ml_subgraph *subgraph, const struct etna_operation
 
    if (tp_cores_used > 1) {
       if (pad_before_z)
-         map->in_window_z_start_overfetch = tp_core == 0;
+         map->in_window_z_start_overfetch = (tp_core == 0) ? pad_before_z : 0;
 
       if (pad_after_z)
-         map->in_window_z_end_overfetch = tp_core == tp_cores_used - 1;
+         map->in_window_z_end_overfetch = (tp_core == tp_cores_used - 1) ? pad_after_z : 0;
    }
 
    map->in_tile_x_size = out_dims[0];
@@ -1075,7 +1075,7 @@ etna_ml_lower_absolute(struct etna_ml_subgraph *subgraph,
 
 void
 etna_ml_lower_logistic(struct etna_ml_subgraph *subgraph,
-                       const struct pipe_ml_operation *abs,
+                       const struct pipe_ml_operation *log,
                        struct etna_operation *operation)
 {
    operation->type = ETNA_JOB_TYPE_TP;
@@ -1083,21 +1083,21 @@ etna_ml_lower_logistic(struct etna_ml_subgraph *subgraph,
    operation->stride = 1;
 
    operation->input_count = 1;
-   operation->input_width = abs->input_tensors[0]->dims[1];
-   operation->input_height = abs->input_tensors[0]->dims[2];
-   operation->input_channels = abs->input_tensors[0]->dims[3];
+   operation->input_width = log->input_tensors[0]->dims[1];
+   operation->input_height = log->input_tensors[0]->dims[2];
+   operation->input_channels = log->input_tensors[0]->dims[3];
    operation->input_tensor_sizes[0] = operation->input_width *
                                       operation->input_height *
                                       operation->input_channels;
-   operation->input_zero_point = etna_tensor_zero_point(abs->input_tensors[0]);
-   operation->input_scale = abs->input_tensors[0]->scale;
+   operation->input_zero_point = etna_tensor_zero_point(log->input_tensors[0]);
+   operation->input_scale = log->input_tensors[0]->scale;
 
    operation->output_count = 1;
-   operation->output_width = abs->output_tensors[0]->dims[1];
-   operation->output_height = abs->output_tensors[0]->dims[2];
-   operation->output_channels = abs->output_tensors[0]->dims[3];
-   operation->output_zero_point = etna_tensor_zero_point(abs->output_tensors[0]);
-   operation->output_scale = abs->output_tensors[0]->scale;
+   operation->output_width = log->output_tensors[0]->dims[1];
+   operation->output_height = log->output_tensors[0]->dims[2];
+   operation->output_channels = log->output_tensors[0]->dims[3];
+   operation->output_zero_point = etna_tensor_zero_point(log->output_tensors[0]);
+   operation->output_scale = log->output_tensors[0]->scale;
    operation->output_tensor_sizes[0] = operation->output_width *
                                        operation->output_height *
                                        operation->output_channels;
@@ -1253,7 +1253,13 @@ static struct etna_bo *
 create_log_lut_bo(struct etna_ml_subgraph *subgraph,
                   const struct etna_operation *operation)
 {
-   unsigned lut_table_len = 1024;
+   const struct etna_core_info *npu_info = etna_gpu_get_core_info(subgraph->screen->npu);
+   bool has_tp_bfloat16 = etna_core_has_feature(npu_info, ETNA_FEATURE_TP_BFLOAT16);
+   /* Cores with TP_BFLOAT16 swap each pair of 256-word blocks ([A, B, C, D] ->
+    * [B, A, D, C]) and add a 16-word trailer after the 1024-word table.
+    */
+   unsigned index_xor = has_tp_bfloat16 ? 0x100 : 0;
+   unsigned lut_table_len = has_tp_bfloat16 ? 1040 : 1024;
 
    struct etna_bo *pwl_lut = etna_bo_new(subgraph->screen->dev,
                                          lut_table_len * sizeof(uint32_t),
@@ -1266,7 +1272,7 @@ create_log_lut_bo(struct etna_ml_subgraph *subgraph,
 
    uint32_t initial_val = fp21(0.5);
    for (int i = 0; i < 16; i++)
-         map[pos++] = initial_val;
+         map[pos++ ^ index_xor] = initial_val;
 
    for (int cur_val = 0x8000; cur_val < 0xf8000; cur_val += 0x800) {
       float val = fp32(cur_val);
@@ -1274,16 +1280,16 @@ create_log_lut_bo(struct etna_ml_subgraph *subgraph,
       val *= -1.0;
       val = expf(val);
       val = 1.0f / (val + 1.0f);
-      map[pos++] = fp21(val);
+      map[pos++ ^ index_xor] = fp21(val);
    }
 
    uint32_t middle_val = fp21(1.0);
    for (int i = 0; i < 16; i++)
-         map[pos++] = middle_val;
+         map[pos++ ^ index_xor] = middle_val;
 
    uint32_t middle_2_val = fp21(0.5);
    for (int i = 0; i < 17; i++)
-         map[pos++] = middle_2_val;
+         map[pos++ ^ index_xor] = middle_2_val;
 
    for (int cur_val = 0x108800; cur_val < 0x1f8000; cur_val += 0x800) {
       float val = fp32(cur_val);
@@ -1291,12 +1297,20 @@ create_log_lut_bo(struct etna_ml_subgraph *subgraph,
       val *= -1.0;
       val = expf(val);
       val = 1.0f / (val + 1.0f);
-      map[pos++] = fp21(val);
+      map[pos++ ^ index_xor] = fp21(val);
    }
 
    uint32_t final_val = fp21(0.0);
    for (int i = 0; i < 16; i++)
-         map[pos++] = final_val;
+         map[pos++ ^ index_xor] = final_val;
+
+   if (has_tp_bfloat16) {
+      /* Copy the trailer seen in BSP tables: one nonzero word, then zeros.
+       * The meaning of 0x05000000 has not been established.
+       */
+      memset(map + 1024, 0, 64);
+      map[1024] = 0x05000000;
+   }
 
    etna_bo_cpu_fini(pwl_lut);
 

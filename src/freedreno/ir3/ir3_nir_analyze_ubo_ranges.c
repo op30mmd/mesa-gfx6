@@ -219,7 +219,7 @@ handle_partial_const(nir_builder *b, nir_def **srcp, int *offp)
    nir_alu_instr *alu = nir_def_as_alu((*srcp));
    assert(alu->def.num_components == 1);
 
-   if (alu->op == nir_op_imad24_ir3) {
+   if (alu->op == nir_op_imad24_ir3 || alu->op == nir_op_umad24) {
       /* This case is slightly more complicated as we need to
        * replace the imad24_ir3 with an imul24:
        */
@@ -227,8 +227,13 @@ handle_partial_const(nir_builder *b, nir_def **srcp, int *offp)
          return;
 
       *offp += nir_src_as_uint(alu->src[2].src);
-      *srcp = nir_imul24(b, nir_ssa_for_alu_src(b, alu, 0),
-                         nir_ssa_for_alu_src(b, alu, 1));
+      if (alu->op == nir_op_imad24_ir3) {
+         *srcp = nir_imul24(b, nir_ssa_for_alu_src(b, alu, 0),
+                            nir_ssa_for_alu_src(b, alu, 1));
+      } else {
+         *srcp = nir_umul24(b, nir_ssa_for_alu_src(b, alu, 0),
+                            nir_ssa_for_alu_src(b, alu, 1));
+      }
 
       return;
    }
@@ -631,7 +636,7 @@ ir3_nir_analyze_ubo_ranges(nir_shader *nir, struct ir3_shader_variant *v)
    struct ir3_ubo_analysis_state *state = &const_state->ubo_state;
    struct ir3_compiler *compiler = v->compiler;
 
-   if (compiler->gen < 6 && const_state->num_ubos > 0) {
+   if (!compiler->has_ldc_ubos && const_state->num_ubos > 0) {
       uint32_t ptrs_vec4 =
          align(const_state->num_ubos * ir3_pointer_size(compiler), 4) / 4;
       ir3_const_reserve_space(&const_state->allocs, IR3_CONST_ALLOC_UBO_PTRS,
@@ -728,11 +733,11 @@ ir3_nir_lower_ubo_loads(nir_shader *nir, struct ir3_shader_variant *v)
    if (!v->binning_pass) {
       ir3_const_state_mut(v)->num_ubos = num_ubos;
 
-      if (compiler->gen < 6)
+      if (!compiler->has_ldc_ubos)
          ir3_const_free_reserved_space(&ir3_const_state_mut(v)->allocs,
                                        IR3_CONST_ALLOC_UBO_PTRS);
 
-      if (compiler->gen < 6 && const_state->num_ubos > 0) {
+      if (!compiler->has_ldc_ubos && const_state->num_ubos > 0) {
          uint32_t upload_ptrs_vec4 =
             align(const_state->num_ubos * ir3_pointer_size(compiler), 4) / 4;
          ir3_const_alloc(&ir3_const_state_mut(v)->allocs,
@@ -767,8 +772,9 @@ fixup_load_const_ir3_instr(struct nir_builder *b, nir_instr *instr, void *arg)
    const unsigned base_offset_limit = (1 << 9); /* 9 bits */
    unsigned base_offset = nir_intrinsic_base(intr);
 
-   /* Or cases were base offset is lower than the hw limit: */
-   if (base_offset < base_offset_limit)
+   /* Or cases where base offset for each component (because we scalarize the
+    * intrinsic when emitting ir3) fits in the hw limit: */
+   if (base_offset <= base_offset_limit - intr->num_components)
       return NULL;
 
    b->cursor = nir_before_instr(instr);
@@ -795,6 +801,28 @@ fixup_load_const_ir3_instr(struct nir_builder *b, nir_instr *instr, void *arg)
     */
    unsigned new_base_offset = base_offset % base_offset_limit;
 
+   /* If the vector components straddle the hardware limit, we scalarize the
+    * intrinsic so that nir_opt_offsets is able to see which offset additions
+    * for individual components are safe to fold back into the base offset.
+    */
+   if (new_base_offset > base_offset_limit - intr->num_components) {
+      nir_def *results[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < intr->def.num_components; i++) {
+         unsigned component_base_offset = base_offset + i;
+         new_base_offset = component_base_offset % base_offset_limit;
+
+         results[i] = nir_load_const_ir3(
+            b, 1, intr->def.bit_size,
+            nir_iadd_imm(b, offset, component_base_offset - new_base_offset),
+            .base = new_base_offset);
+      }
+
+      nir_def *result = nir_vec(b, results, intr->def.num_components);
+
+      return result;
+   }
+
+   /* All components fit, just update the existing intrinsic: */
    nir_intrinsic_set_base(intr, new_base_offset);
    offset = nir_iadd_imm(b, offset, base_offset - new_base_offset);
 

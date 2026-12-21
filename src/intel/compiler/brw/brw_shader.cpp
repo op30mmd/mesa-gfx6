@@ -24,11 +24,10 @@
 void
 brw_assign_urb_setup(brw_shader &s)
 {
-   struct brw_vue_prog_data *vue_prog_data = brw_vue_prog_data(s.prog_data);
    const unsigned verts =
       s.stage == MESA_SHADER_GEOMETRY ? s.nir->info.gs.vertices_in : 1;
 
-   s.first_non_payload_grf += 8 * vue_prog_data->urb_read_length * verts;
+   s.first_non_payload_grf += 8 * s.info.vue.urb_read_length * verts;
 
    /* Rewrite all ATTR file references to HW_REGs. */
    foreach_block_and_inst(block, brw_inst, inst, s.cfg) {
@@ -149,15 +148,15 @@ brw_shader::emit_cs_terminate()
 
 brw_shader::brw_shader(const brw_shader_params *params)
    : compiler(params->compiler),
-     log_data(params->log_data),
+     compile_params(params->compile_params),
      devinfo(params->compiler->devinfo),
      nir(params->nir),
-     mem_ctx(params->mem_ctx),
+     mem_ctx(params->compile_params->mem_ctx),
      cfg(NULL),
      stage(params->nir->info.stage),
+     info(params->info),
      debug_enabled(params->debug_enabled),
-     key(params->key),
-     prog_data(params->prog_data),
+     key(params->compile_params->key),
      live_analysis(this),
      regpressure_analysis(this),
      performance_analysis(this),
@@ -167,9 +166,31 @@ brw_shader::brw_shader(const brw_shader_params *params)
      needs_register_pressure(params->needs_register_pressure),
      dispatch_width(params->dispatch_width),
      max_polygons(params->num_polygons),
-     api_subgroup_size(brw_nir_api_subgroup_size(params->nir, dispatch_width)),
-     archiver(params->archiver)
+     uses_btd_stack_ids(params->compile_params->cs.uses_btd_stack_ids),
+     api_subgroup_size(brw_nir_api_subgroup_size(params->nir, dispatch_width))
 {
+   info.stage = stage;
+   info.push_layout = params->compile_params->push_layout;
+   info.total_shared = params->nir->info.shared_size;
+
+   switch (stage) {
+   case MESA_SHADER_VERTEX:
+   case MESA_SHADER_TESS_EVAL:
+   case MESA_SHADER_GEOMETRY:
+      if (nir->info.outputs_written &
+          (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+           VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1)) {
+         info.vue.clip_distance_mask =
+            BITFIELD_MASK(nir->info.clip_distance_array_size);
+         info.vue.cull_distance_mask =
+            BITFIELD_RANGE(nir->info.clip_distance_array_size,
+                           nir->info.cull_distance_array_size);
+      }
+      break;
+   default:
+      break;
+   }
+
    assert(api_subgroup_size == 0 ||
          api_subgroup_size == 8 ||
          api_subgroup_size == 16 ||
@@ -187,7 +208,6 @@ brw_shader::brw_shader(const brw_shader_params *params)
    memset(&this->shader_stats, 0, sizeof(this->shader_stats));
 
    this->seen_rt_write = false;
-   this->grf_used = 0;
    this->spilled_any_registers = false;
    this->start_offset = 0;
 
@@ -316,12 +336,14 @@ brw_shader::mark_last_urb_write_with_eot()
 void
 brw_shader::assign_curb_setup()
 {
+   const intel_push_layout &push_layout = compile_params->push_layout;
+
    uint32_t ranges_start[4];
    this->push_data_size = 0;
    for (uint32_t i = 0; i < 4; i++) {
       ranges_start[i] = this->push_data_size / REG_SIZE;
-      assert(prog_data->push_sizes[i] == align(prog_data->push_sizes[i], REG_SIZE));
-      this->push_data_size += prog_data->push_sizes[i];
+      assert(push_layout.push_sizes[i] == align(push_layout.push_sizes[i], REG_SIZE));
+      this->push_data_size += push_layout.push_sizes[i];
    }
 
    /* Map the offsets in the UNIFORM file to fixed HW regs. */
@@ -358,7 +380,7 @@ brw_shader::assign_curb_setup()
       }
    }
 
-   if (prog_data->robust_ubo_ranges) {
+   if (push_layout.robust_ubo_ranges) {
       brw_builder ubld = brw_builder(this, 8).exec_all().at_start(cfg->first_block());
       /* At most we can write 2 GRFs (HW limit), the SIMD width matching the
        * HW generation depends on the size of the physical register.
@@ -367,7 +389,7 @@ brw_shader::assign_curb_setup()
       assert(max_grf_writes <= 4);
 
       /* push_reg_mask_param is in 32-bit units */
-      unsigned mask_param = prog_data->push_reg_mask_param;
+      unsigned mask_param = push_layout.push_reg_mask_param;
       brw_reg mask = retype(brw_vec1_grf(payload().num_regs + mask_param / 8,
                                          mask_param % 8), BRW_TYPE_UB);
 
@@ -378,9 +400,9 @@ brw_shader::assign_curb_setup()
       if (max_grf_writes > 2)
          ubld.group(16, 0).ADD(horiz_offset(offset_base, 16), offset_base, brw_imm_uw(16));
 
-      u_foreach_bit(i, prog_data->robust_ubo_ranges) {
+      u_foreach_bit(i, push_layout.robust_ubo_ranges) {
          const unsigned range_length =
-            DIV_ROUND_UP(prog_data->push_sizes[i], REG_SIZE);
+            DIV_ROUND_UP(push_layout.push_sizes[i], REG_SIZE);
 
          const unsigned range_start = ranges_start[i];
          uint64_t want_zero = (used >> range_start) & BITFIELD64_MASK(range_length);
@@ -482,7 +504,7 @@ brw_shader::assign_curb_setup()
  * on each upload.
  */
 void
-brw_compute_urb_setup_index(struct brw_fs_prog_data *fs_prog_data)
+brw_compute_urb_setup_index(struct intel_shader_info *info)
 {
    /* TODO(mesh): Review usage of this in the context of Mesh, we may want to
     * skip per-primitive attributes here.
@@ -492,11 +514,11 @@ brw_compute_urb_setup_index(struct brw_fs_prog_data *fs_prog_data)
    STATIC_ASSERT(VARYING_SLOT_MAX <= 0xff);
    uint8_t index = 0;
    for (uint8_t attr = 0; attr < VARYING_SLOT_MAX; attr++) {
-      if (fs_prog_data->urb_setup[attr] >= 0) {
-         fs_prog_data->urb_setup_attribs[index++] = attr;
+      if (info->fs.urb_setup[attr] >= 0) {
+         info->fs.urb_setup_attribs[index++] = attr;
       }
    }
-   fs_prog_data->urb_setup_attribs_count = index;
+   info->fs.urb_setup_attribs_count = index;
 }
 
 void
@@ -544,11 +566,11 @@ brw_shader::convert_attr_sources_to_hw_regs(brw_inst *inst)
 
 uint32_t
 brw_fb_write_msg_control(const brw_inst *inst,
-                         const struct brw_fs_prog_data *prog_data)
+                         const struct intel_shader_info *info)
 {
    uint32_t mctl;
 
-   if (prog_data->dual_src_blend) {
+   if (info->fs.dual_src_blend) {
       assert(inst->exec_size < 32);
 
       if (inst->group % 16 == 0)
@@ -589,7 +611,7 @@ brw_shader::debug_optimizer(const nir_shader *nir,
                             const char *pass_name,
                             int iteration, int pass_num) const
 {
-   if (!archiver)
+   if (!compile_params->archiver)
       return;
 
    /* TODO: Add replacement for INTEL_SHADER_OPTIMIZER_PATH. */
@@ -598,21 +620,93 @@ brw_shader::debug_optimizer(const nir_shader *nir,
                       dispatch_width,
                       iteration, pass_num, pass_name);
 
-   FILE *f = debug_archiver_start_file(archiver, filename);
+   FILE *f = debug_archiver_start_file(compile_params->archiver, filename);
    brw_print_instructions(*this, f);
-   debug_archiver_finish_file(archiver);
+   debug_archiver_finish_file(compile_params->archiver);
 }
 
+/**
+ * Scheduling heuristic data stored for each block in a shader.
+ *
+ * This data is used to select the scheduling mode for each block.
+ */
+struct block_heuristics {
+   unsigned latency;
+   unsigned max_pressure;
+};
+
 static uint32_t
-brw_compute_max_register_pressure(brw_shader &s)
+brw_compute_max_register_pressure(brw_shader &s, struct block_heuristics *h)
 {
    const brw_register_pressure &rp = s.regpressure_analysis.require();
    uint32_t ip = 0, max_pressure = 0;
-   foreach_block_and_inst(block, brw_inst, inst, s.cfg) {
-      max_pressure = MAX2(max_pressure, rp.regs_live_at_ip[ip]);
-      ip++;
+
+   foreach_block(block, s.cfg) {
+      unsigned block_max_pressure = 0;
+
+      foreach_inst_in_block(brw_inst, inst, block) {
+         block_max_pressure = MAX2(block_max_pressure, rp.regs_live_at_ip[ip]);
+         ip++;
+      }
+
+      if (h != NULL)
+         h[block->num].max_pressure = block_max_pressure;
+
+      max_pressure = MAX2(max_pressure, block_max_pressure);
    }
    return max_pressure;
+}
+
+static brw_inst **
+merge_instruction_orders(brw_shader &s, unsigned pressure_threshold,
+                         unsigned num_modes,
+                         struct block_heuristics **h,
+                         brw_inst **orders[])
+{
+   int num_insts = s.cfg->total_instructions;
+   brw_inst **inst_arr = new brw_inst * [num_insts];
+   unsigned ip = 0;
+
+   foreach_block(block, s.cfg) {
+      int best_mode = -1;
+
+      for (unsigned i = 0; i < num_modes; i++) {
+         if (h[i] == NULL)
+            continue;
+
+         /* The strategy is to pick the mode with the best latency that is
+          * under the register pressure threshold. If there isn't a mode under
+          * the threshold, pick the mode with the lowest maximum register
+          * pressure.
+          */
+         if (best_mode == -1) {
+            best_mode = i;
+         } else if (h[i][block->num].max_pressure <= pressure_threshold) {
+            if (h[best_mode][block->num].max_pressure > pressure_threshold) {
+               best_mode = i;
+            } else {
+               if (h[i][block->num].latency < h[best_mode][block->num].latency) {
+                  best_mode = i;
+               }
+            }
+         } else {
+            if (h[i][block->num].max_pressure < h[best_mode][block->num].max_pressure ||
+                (h[i][block->num].max_pressure == h[best_mode][block->num].max_pressure &&
+                 h[i][block->num].latency < h[best_mode][block->num].latency)) {
+               best_mode = i;
+            }
+         }
+      }
+
+      assert(best_mode != -1);
+
+      memcpy(&inst_arr[ip], &orders[best_mode][ip],
+             block->num_instructions * sizeof(brw_inst *));
+
+      ip += block->num_instructions;
+   }
+
+   return inst_arr;
 }
 
 static brw_inst **
@@ -659,42 +753,128 @@ brw_get_scratch_size(int size)
    return MAX2(1024, util_next_power_of_two(size));
 }
 
+static const char *scheduler_mode_name[] = {
+   [BRW_SCHEDULE_PRE_LATENCY] = "latency-sensitive",
+   [BRW_SCHEDULE_PRE] = "top-down",
+   [BRW_SCHEDULE_PRE_NON_LIFO] = "non-lifo",
+   [BRW_SCHEDULE_PRE_LIFO] = "lifo",
+   [BRW_SCHEDULE_POST] = "post",
+   [BRW_SCHEDULE_NONE] = "none",
+   [BRW_SCHEDULE_BLENDED_80] = "blended-80%-threshold",
+   [BRW_SCHEDULE_BLENDED_95] = "blended-95%-threshold",
+};
+
+static void
+try_all_schedules(brw_shader &s, brw_instruction_scheduler *sched,
+                  const enum brw_instruction_scheduler_mode *pre_modes,
+                  unsigned num_modes, brw_inst **orig_order,
+                  brw_inst **orders[], struct block_heuristics *h[],
+                  unsigned *pressure, float *perf_of_pre_modes,
+                  brw_instruction_scheduler_mode &best_press_mode,
+                  brw_instruction_scheduler_mode &best_perf_mode)
+{
+   /* Try each scheduling heuristic to choose the one one with the best
+    * trade-off between latency and register pressure, which on xe3+ is
+    * dependent on the thread parallelism that can be achieved at the GRF
+    * register requirement of each ordering of the program (note that the
+    * register requirement of the program can only be estimated at this point
+    * prior to register allocation).
+    */
+   for (unsigned i = 0; i < num_modes; i++) {
+      enum brw_instruction_scheduler_mode sched_mode = pre_modes[i];
+
+      if (orders[sched_mode] == NULL) {
+         if (sched_mode < BRW_SCHEDULE_BLENDED_80) {
+            /* Reset back to the original order before trying the next mode */
+            if (i != 0)
+               restore_instruction_order(s, orig_order);
+
+            brw_schedule_instructions_pre_ra(s, sched, sched_mode);
+            orders[sched_mode] = save_instruction_order(s.cfg);
+         } else {
+            const unsigned scale = sched_mode == BRW_SCHEDULE_BLENDED_80 ? 80 : 95;
+            const unsigned pressure_threshold =
+               (scale * BRW_MAX_GRF * reg_unit(s.devinfo)) / 100;
+
+            /* Merge the best of the modes up to, but not including, the merged
+             * modes.
+             */
+            orders[sched_mode] = merge_instruction_orders(s, pressure_threshold,
+                                                          BRW_SCHEDULE_BLENDED_80,
+                                                          h, orders);
+            restore_instruction_order(s, orders[sched_mode]);
+         }
+
+         s.shader_stats.scheduler_mode = scheduler_mode_name[sched_mode];
+         s.debug_optimizer(s.nir, s.shader_stats.scheduler_mode, 95, i);
+
+         h[sched_mode] = new block_heuristics[s.cfg->num_blocks];
+
+         pressure[sched_mode] = brw_compute_max_register_pressure(s, h[sched_mode]);
+
+         const brw_performance &perf = s.performance_analysis.require();
+         perf_of_pre_modes[sched_mode] = perf.throughput;
+
+         for (int j = 0; j < s.cfg->num_blocks; j++)
+            h[sched_mode][j].latency = perf.block_latency[j];
+      }
+
+      assert(h[sched_mode] != NULL);
+
+      if (pressure[sched_mode] < pressure[best_press_mode]) {
+         best_press_mode = sched_mode;
+      }
+
+      if (perf_of_pre_modes[sched_mode] > perf_of_pre_modes[best_perf_mode])
+         best_perf_mode = sched_mode;
+   }
+}
+
 void
 brw_allocate_registers(brw_shader &s, bool allow_spilling)
 {
    const struct intel_device_info *devinfo = s.devinfo;
    const nir_shader *nir = s.nir;
-   bool allocated;
+   bool allocated = false;
 
-   enum brw_instruction_scheduler_mode pre_modes[] = {
+   static const enum brw_instruction_scheduler_mode most_pre_modes[] = {
+      BRW_SCHEDULE_PRE_LATENCY,
+      BRW_SCHEDULE_PRE,
+      BRW_SCHEDULE_PRE_NON_LIFO,
+      BRW_SCHEDULE_NONE,
+      BRW_SCHEDULE_BLENDED_80,
+      BRW_SCHEDULE_BLENDED_95,
+   };
+
+   static const enum brw_instruction_scheduler_mode all_pre_modes[] = {
       BRW_SCHEDULE_PRE_LATENCY,
       BRW_SCHEDULE_PRE,
       BRW_SCHEDULE_PRE_NON_LIFO,
       BRW_SCHEDULE_NONE,
       BRW_SCHEDULE_PRE_LIFO,
-   };
-
-   static const char *scheduler_mode_name[] = {
-      [BRW_SCHEDULE_PRE_LATENCY] = "latency-sensitive",
-      [BRW_SCHEDULE_PRE] = "top-down",
-      [BRW_SCHEDULE_PRE_NON_LIFO] = "non-lifo",
-      [BRW_SCHEDULE_PRE_LIFO] = "lifo",
-      [BRW_SCHEDULE_POST] = "post",
-      [BRW_SCHEDULE_NONE] = "none",
+      BRW_SCHEDULE_BLENDED_80,
+      BRW_SCHEDULE_BLENDED_95,
    };
 
    /* Performance of each schedule acording to the model. */
-   float perf_of_pre_modes[ARRAY_SIZE(scheduler_mode_name)] = {};
+   float perf_of_pre_modes[ARRAY_SIZE(scheduler_mode_name)];
 
-   uint32_t best_register_pressure = UINT32_MAX;
-   float best_perf = -INFINITY;
+   uint32_t pressure[ARRAY_SIZE(scheduler_mode_name)];
    brw_instruction_scheduler_mode best_press_mode = BRW_SCHEDULE_NONE;
    brw_instruction_scheduler_mode best_perf_mode = BRW_SCHEDULE_NONE;
 
+   for (auto &p: perf_of_pre_modes)
+      p = -INFINITY;
+
+   for (auto &p: pressure)
+      p = UINT32_MAX;
+
    brw_opt_compact_virtual_grfs(s);
 
-   if (s.needs_register_pressure)
-      s.shader_stats.max_register_pressure = brw_compute_max_register_pressure(s);
+   if (s.needs_register_pressure) {
+      s.shader_stats.max_register_pressure =
+         brw_compute_max_register_pressure(s, NULL);
+   }
 
    s.debug_optimizer(nir, "pre_register_allocate", 90, 90);
 
@@ -710,105 +890,67 @@ brw_allocate_registers(brw_shader &s, bool allow_spilling)
 
    void *scheduler_ctx = ralloc_context(NULL);
    brw_instruction_scheduler *sched = brw_prepare_scheduler(s, scheduler_ctx);
+   struct block_heuristics *h[ARRAY_SIZE(scheduler_mode_name)] = { NULL, };
 
-   /* Try each scheduling heuristic to choose the one one with the
-    * best trade-off between latency and register pressure, which on
-    * xe3+ is dependent on the thread parallelism that can be achieved
-    * at the GRF register requirement of each ordering of the program
-    * (note that the register requirement of the program can only be
-    * estimated at this point prior to register allocation).
-    */
-   for (unsigned i = 0; i < ARRAY_SIZE(pre_modes); i++) {
-      enum brw_instruction_scheduler_mode sched_mode = pre_modes[i];
+   enum brw_instruction_scheduler_mode pre_modes[ARRAY_SIZE(most_pre_modes)];
+   unsigned num_modes;
 
-      /* Only use the PRE heuristic on pre-xe3 platforms during the
-       * first pass, since the trade-off between EU thread count and
-       * GRF use isn't a concern on platforms that don't support VRT.
-       */
-      if (devinfo->ver < 30 && sched_mode != BRW_SCHEDULE_PRE)
-         continue;
+   /* Skip the blended modes on Xe3. */
+   num_modes = ARRAY_SIZE(most_pre_modes) - 2 * (devinfo->ver >= 30);
+   memcpy(pre_modes, most_pre_modes, sizeof(most_pre_modes));
 
-      /* This one doesn't appear to provide much benefit on xe3+.
-       */
-      if (devinfo->ver >= 30 && sched_mode == BRW_SCHEDULE_PRE_LIFO)
-         continue;
+   try_all_schedules(s, sched, pre_modes, num_modes,
+                     orig_order, orders, h, pressure, perf_of_pre_modes,
+                     best_press_mode, best_perf_mode);
 
-      brw_schedule_instructions_pre_ra(s, sched, sched_mode);
-      s.shader_stats.scheduler_mode = scheduler_mode_name[sched_mode];
-      s.debug_optimizer(nir, s.shader_stats.scheduler_mode, 95, i);
-      orders[sched_mode] = save_instruction_order(s.cfg);
+   const unsigned max_grf = (devinfo->ver >= 30 ? XE3_MAX_GRF :
+                             devinfo->ver >= 20 ? XE2_MAX_GRF :
+                             BRW_MAX_GRF);
 
-      const unsigned press = brw_compute_max_register_pressure(s);
-      if (press < best_register_pressure) {
-         best_register_pressure = press;
-         best_press_mode = sched_mode;
-      }
+   /* Disable the pressure heuristic on Xe3+ for now. */
+   const unsigned too_much_pressure =
+      devinfo->ver >= 30 ? UINT_MAX : (105 * max_grf) / 100;
 
-      const brw_performance &perf = s.performance_analysis.require();
-      perf_of_pre_modes[sched_mode] = perf.throughput;
-      if (perf.throughput > best_perf) {
-         best_perf = perf.throughput;
-         best_perf_mode = sched_mode;
-      }
-
-      if (i + 1 < ARRAY_SIZE(pre_modes)) {
-         /* Reset back to the original order before trying the next mode */
-         restore_instruction_order(s, orig_order);
-      }
+   if (spill_all || pressure[best_perf_mode] <= too_much_pressure) {
+      restore_instruction_order(s, orders[best_perf_mode]);
+      s.shader_stats.scheduler_mode = scheduler_mode_name[best_perf_mode];
+      allocated = brw_assign_regs(s, false, spill_all);
    }
 
-   restore_instruction_order(s, orders[best_perf_mode]);
-   s.shader_stats.scheduler_mode = scheduler_mode_name[best_perf_mode];
-   allocated = brw_assign_regs(s, false, spill_all);
-
-   if (!allocated) {
+   while (!allocated) {
       /* Try each remaining scheduling heuristic to see if it can
        * successfully register allocate without spilling.  But first
        * order them by decreasing performance in order to get the best
        * possible schedule that fits in the available registers.
        *
-       * Note that a pre-RA mode m skipped in the loop above is
-       * assumed to have perf_of_pre_mode[m] == 0, since
-       * perf_of_pre_mode was initialized with zero, so it will end up
-       * towards the end of the list after sorting, as desired for a
-       * low-performance mode.
+       * Note that a pre-RA mode m skipped in the loop above is assumed to
+       * have perf_of_pre_mode[m] == -INFINITY, since perf_of_pre_mode was
+       * initialized with -INFINITY, so it will end up towards the end of the
+       * list after sorting, as desired for a low-performance mode.
        */
-      std::sort(pre_modes, pre_modes + ARRAY_SIZE(pre_modes),
-                [&](brw_instruction_scheduler_mode m,
-                    brw_instruction_scheduler_mode n) {
-                   return perf_of_pre_modes[m] > perf_of_pre_modes[n];
-                });
+      std::stable_sort(pre_modes, pre_modes + num_modes,
+                       [&](brw_instruction_scheduler_mode m,
+                           brw_instruction_scheduler_mode n) {
+                          return perf_of_pre_modes[m] > perf_of_pre_modes[n];
+                       });
 
-      for (unsigned i = 0; i < ARRAY_SIZE(pre_modes); i++) {
+      for (unsigned i = 0; i < num_modes; i++) {
          enum brw_instruction_scheduler_mode sched_mode = pre_modes[i];
 
-         /* The latency-sensitive heuristic is unlikely to be helpful
-          * if we failed to register-allocate.
+         /* If the calculated maximum register pressure is too high, don't
+          * bother trying register allocation as it is expected to fail.
           */
-         if (sched_mode == BRW_SCHEDULE_PRE_LATENCY)
+         if (pressure[sched_mode] > too_much_pressure)
             continue;
 
          /* Already tried to register-allocate this. */
          if (sched_mode == best_perf_mode)
             continue;
 
-         if (orders[sched_mode]) {
-            /* We already scheduled the program with this mode. */
-            restore_instruction_order(s, orders[sched_mode]);
-         } else {
-            restore_instruction_order(s, orig_order);
-            brw_schedule_instructions_pre_ra(s, sched, sched_mode);
-            s.shader_stats.scheduler_mode = scheduler_mode_name[sched_mode];
-            s.debug_optimizer(nir, s.shader_stats.scheduler_mode, 95, i);
-            orders[pre_modes[i]] = save_instruction_order(s.cfg);
+         assert(orders[sched_mode] != NULL);
+         assert(h[sched_mode] != NULL);
 
-            const unsigned press = brw_compute_max_register_pressure(s);
-            if (press < best_register_pressure) {
-               best_register_pressure = press;
-               best_press_mode = sched_mode;
-            }
-         }
-
+         restore_instruction_order(s, orders[sched_mode]);
          s.shader_stats.scheduler_mode = scheduler_mode_name[sched_mode];
 
          /* We should only spill registers on the last scheduling. */
@@ -818,6 +960,49 @@ brw_allocate_registers(brw_shader &s, bool allow_spilling)
          if (allocated)
             break;
       }
+
+      if (allocated || h[BRW_SCHEDULE_PRE_LIFO] != NULL)
+         break;
+
+      /* Since a new scheduling mode (BRW_SCHEDULE_PRE_LIFO) will be added,
+       * the blended modes are invalidated. Wipe away all of their data so it
+       * can be recalculated.
+       */
+      delete[] orders[BRW_SCHEDULE_BLENDED_80];
+      delete[] orders[BRW_SCHEDULE_BLENDED_95];
+      delete[] h[BRW_SCHEDULE_BLENDED_80];
+      delete[] h[BRW_SCHEDULE_BLENDED_95];
+
+      orders[BRW_SCHEDULE_BLENDED_80] = NULL;
+      orders[BRW_SCHEDULE_BLENDED_95] = NULL;
+      h[BRW_SCHEDULE_BLENDED_80] = NULL;
+      h[BRW_SCHEDULE_BLENDED_95] = NULL;
+      perf_of_pre_modes[BRW_SCHEDULE_BLENDED_80] = -INFINITY;
+      perf_of_pre_modes[BRW_SCHEDULE_BLENDED_95] = -INFINITY;
+      pressure[BRW_SCHEDULE_BLENDED_80] = UINT32_MAX;
+      pressure[BRW_SCHEDULE_BLENDED_95] = UINT32_MAX;
+
+      best_press_mode = BRW_SCHEDULE_PRE_LATENCY;
+      best_perf_mode = BRW_SCHEDULE_PRE_LATENCY;
+
+      /* Modes that were already calculated on the previous call will not be
+       * recalculated. All modes, including the ones calculated on the
+       * previous call, will be used to re-create the blended modes.
+       */
+      try_all_schedules(s, sched, all_pre_modes,
+                        /* Skip the blended modes on Xe3. */
+                        ARRAY_SIZE(all_pre_modes) - 2 * (devinfo->ver >= 30),
+                        orig_order, orders, h, pressure, perf_of_pre_modes,
+                        best_press_mode, best_perf_mode);
+
+      /* The only modes that need tried are the new pre-lifo mode and the
+       * recalculated blended modes. All the other modes failed on the first
+       * pass, and they would just fail again on the second.
+       */
+      num_modes = 3 - 2 * (devinfo->ver >= 30);
+      pre_modes[0] = BRW_SCHEDULE_PRE_LIFO;
+      pre_modes[1] = BRW_SCHEDULE_BLENDED_80;
+      pre_modes[2] = BRW_SCHEDULE_BLENDED_95;
    }
 
    ralloc_free(scheduler_ctx);
@@ -848,7 +1033,7 @@ brw_allocate_registers(brw_shader &s, bool allow_spilling)
 
       if (OPT(brw_opt_cmp_flag_destination,
                /* We want something like
-                * brw_wm_prog_data(s.prog_data)->uses_kill, but there are
+                * s.info.fs.uses_kill, but there are
                 * other things that can cause the sample_mask_flag_subreg to
                 * be used.
                 */
@@ -860,6 +1045,9 @@ brw_allocate_registers(brw_shader &s, bool allow_spilling)
       allocated = brw_assign_regs(s, allow_spilling, spill_all);
    }
 
+   for (unsigned i = 0; i < ARRAY_SIZE(h); i++)
+      delete[] h[i];
+
    delete[] orig_order;
    for (unsigned i = 0; i < ARRAY_SIZE(orders); i++)
       delete[] orders[i];
@@ -868,7 +1056,7 @@ brw_allocate_registers(brw_shader &s, bool allow_spilling)
       s.fail("Failure to register allocate.  Reduce number of "
            "live scalar values to avoid this.");
    } else if (s.spilled_any_registers) {
-      brw_shader_perf_log(s.compiler, s.log_data,
+      brw_shader_perf_log(s.compiler, s.compile_params->log_data,
                           "%s shader triggered register spilling.  "
                           "Try reducing the number of live scalar "
                           "values to improve performance.\n",
@@ -889,7 +1077,7 @@ brw_allocate_registers(brw_shader &s, bool allow_spilling)
 
    s.debug_optimizer(nir, "post_ra_alloc", iteration, pass_num);
 
-   if (s.spilled_any_registers) {
+   if (s.spilled_any_registers && devinfo->has_lsc) {
       if (!INTEL_DEBUG(DEBUG_NO_FILL_OPT))
          OPT(brw_opt_fill_and_spill);
 
@@ -918,7 +1106,7 @@ brw_allocate_registers(brw_shader &s, bool allow_spilling)
    OPT(brw_opt_cmod_propagation);
 
    if (OPT(brw_opt_cmp_flag_destination,
-           /* We want something like brw_wm_prog_data(s.prog_data)->uses_kill,
+           /* We want something like s.info.fs.uses_kill,
             * but there are other things that can cause the
             * sample_mask_flag_subreg to be used.
             */
@@ -946,12 +1134,7 @@ brw_allocate_registers(brw_shader &s, bool allow_spilling)
        * Thread Group Tracking > Local Memory/Scratch Space.
        */
       if (s.last_scratch <= devinfo->max_scratch_size_per_thread) {
-         /* Take the max of any previously compiled variant of the shader. In the
-          * case of bindless shaders with return parts, this will also take the
-          * max of all parts.
-          */
-         s.prog_data->total_scratch = MAX2(brw_get_scratch_size(s.last_scratch),
-                                           s.prog_data->total_scratch);
+         s.info.total_scratch = brw_get_scratch_size(s.last_scratch);
       } else {
          s.fail("Scratch space required is larger than supported");
       }
@@ -983,50 +1166,49 @@ brw_pass_tracker_archive(brw_pass_tracker *pt, const char *pass_name)
 #endif
 
 unsigned
-brw_cs_push_const_total_size(const struct brw_cs_prog_data *cs_prog_data,
+brw_cs_push_const_total_size(const struct intel_shader_info *info,
                              unsigned threads)
 {
-   assert(cs_prog_data->push.per_thread.size % REG_SIZE == 0);
-   assert(cs_prog_data->push.cross_thread.size % REG_SIZE == 0);
-   return cs_prog_data->push.per_thread.size * threads +
-          cs_prog_data->push.cross_thread.size;
+   assert(info->cs.push.per_thread.size % REG_SIZE == 0);
+   assert(info->cs.push.cross_thread.size % REG_SIZE == 0);
+   return info->cs.push.per_thread.size * threads +
+          info->cs.push.cross_thread.size;
 }
 
 struct intel_cs_dispatch_info
 brw_cs_get_dispatch_info(const struct intel_device_info *devinfo,
-                         const struct brw_cs_prog_data *prog_data,
+                         const struct intel_shader_info *info,
                          const unsigned *override_local_size)
 {
-   struct intel_cs_dispatch_info info = {};
+   struct intel_cs_dispatch_info dispatch = {};
 
    const unsigned *sizes =
-      override_local_size ? override_local_size :
-                            prog_data->local_size;
+      override_local_size ? override_local_size : info->wg.local_size;
 
    int simd = -1;
-   if (prog_data->base.is_jay) {
+   if (info->is_jay) {
       /* Currently Jay compiles only a single binary, just select that. In the
        * future this needs to get smarter.
        */
-      assert(util_is_power_of_two_nonzero(prog_data->prog_mask));
-      simd = util_logbase2(prog_data->prog_mask);
+      assert(util_is_power_of_two_nonzero(info->wg.prog_mask));
+      simd = util_logbase2(info->wg.prog_mask);
    } else {
-      simd = brw_simd_select_for_workgroup_size(devinfo, prog_data, sizes);
+      simd = brw_simd_select_for_workgroup_size(devinfo, info, sizes);
    }
 
    assert(simd >= 0 && simd < 3);
 
-   info.group_size = sizes[0] * sizes[1] * sizes[2];
-   info.simd_size = 8u << simd;
-   info.threads = DIV_ROUND_UP(info.group_size, info.simd_size);
+   dispatch.group_size = sizes[0] * sizes[1] * sizes[2];
+   dispatch.simd_size = 8u << simd;
+   dispatch.threads = DIV_ROUND_UP(dispatch.group_size, dispatch.simd_size);
 
-   const uint32_t remainder = info.group_size & (info.simd_size - 1);
+   const uint32_t remainder = dispatch.group_size & (dispatch.simd_size - 1);
    if (remainder > 0)
-      info.right_mask = ~0u >> (32 - remainder);
+      dispatch.right_mask = ~0u >> (32 - remainder);
    else
-      info.right_mask = ~0u >> (32 - info.simd_size);
+      dispatch.right_mask = ~0u >> (32 - dispatch.simd_size);
 
-   return info;
+   return dispatch;
 }
 
 void
@@ -1043,7 +1225,17 @@ bool brw_should_print_shader(const nir_shader *shader, uint64_t debug_flag, uint
       return false;
    }
 
-   return INTEL_DEBUG(debug_flag) && (!shader->info.internal || NIR_DEBUG(PRINT_INTERNAL));
+   if (debug_flag == DEBUG_BLORP) {
+      assert(shader->info.internal);
+      if (INTEL_DEBUG(DEBUG_BLORP))
+         return true;
+
+      debug_flag = intel_debug_flag_for_shader_stage(shader->info.stage);
+   }
+
+   return INTEL_DEBUG(debug_flag) &&
+          (!shader->info.internal || INTEL_DEBUG(DEBUG_INTERNAL) ||
+           NIR_DEBUG(PRINT_INTERNAL));
 }
 
 static unsigned
@@ -1078,56 +1270,43 @@ brw_allocate_vgrf_units(brw_shader &s, unsigned units_of_REGSIZE)
    return brw_vgrf(brw_allocate_vgrf_number(s, units_of_REGSIZE), BRW_TYPE_UD);
 }
 
-const unsigned *
+intel_shader_bin *
 brw_compile(const struct brw_compiler *compiler,
             struct brw_compile_params *params)
 {
    assert(params);
    assert(params->nir);
    assert(params->key);
-   assert(params->prog_data);
 
    switch (params->nir->info.stage) {
    case MESA_SHADER_VERTEX:
-      return brw_compile_vs(compiler, (struct brw_compile_vs_params *)params);
+      return brw_compile_vs(compiler, params);
    case MESA_SHADER_TESS_CTRL:
-      return brw_compile_tcs(compiler, (struct brw_compile_tcs_params *)params);
+      return brw_compile_tcs(compiler, params);
    case MESA_SHADER_TESS_EVAL:
-      return brw_compile_tes(compiler, (struct brw_compile_tes_params *)params);
+      return brw_compile_tes(compiler, params);
    case MESA_SHADER_GEOMETRY:
-      return brw_compile_gs(compiler, (struct brw_compile_gs_params *)params);
+      return brw_compile_gs(compiler, params);
    case MESA_SHADER_TASK:
-      return brw_compile_task(compiler, (struct brw_compile_task_params *)params);
+      return brw_compile_task(compiler, params);
    case MESA_SHADER_MESH:
-      return brw_compile_mesh(compiler, (struct brw_compile_mesh_params *)params);
+      return brw_compile_mesh(compiler, params);
    case MESA_SHADER_FRAGMENT:
-      return brw_compile_fs(compiler, (struct brw_compile_fs_params *)params);
+      return brw_compile_fs(compiler, params);
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_KERNEL:
-      return brw_compile_cs(compiler, (struct brw_compile_cs_params *)params);
+      return brw_compile_cs(compiler, params);
    case MESA_SHADER_RAYGEN:
    case MESA_SHADER_ANY_HIT:
    case MESA_SHADER_CLOSEST_HIT:
    case MESA_SHADER_MISS:
    case MESA_SHADER_INTERSECTION:
    case MESA_SHADER_CALLABLE:
-      return brw_compile_bs(compiler, (struct brw_compile_bs_params *)params);
+      return brw_compile_bs(compiler, params);
    default:
       UNREACHABLE("Unsupported shader stage");
       return NULL;
    }
-}
-
-void brw_prog_data_init(struct brw_stage_prog_data *prog_data,
-                        const struct brw_compile_params *params)
-{
-   /* Do not memset the structure to 0, the driver might have put some bits of
-    * information in there.
-    */
-   prog_data->ray_queries = params->nir->info.ray_queries;
-   prog_data->stage = params->nir->info.stage;
-   prog_data->total_scratch = 0;
-   prog_data->total_shared = params->nir->info.shared_size;
 }
 
 brw_reg

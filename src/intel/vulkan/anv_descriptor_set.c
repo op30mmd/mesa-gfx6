@@ -277,11 +277,9 @@ anv_descriptor_data_size(enum anv_descriptor_data data,
    unsigned surface_size = 0;
    unsigned sampler_size = 0;
 
-   if (data & ANV_DESCRIPTOR_INDIRECT_SAMPLED_IMAGE)
-      surface_size += align(sizeof(struct anv_sampled_image_descriptor), 8);
-
-   if (data & ANV_DESCRIPTOR_INDIRECT_STORAGE_IMAGE)
-      surface_size += align(sizeof(struct anv_storage_image_descriptor), 8);
+   if (data & (ANV_DESCRIPTOR_INDIRECT_SAMPLED_IMAGE |
+               ANV_DESCRIPTOR_INDIRECT_STORAGE_IMAGE))
+      surface_size += align(sizeof(struct anv_image_descriptor), 8);
 
    if (data & ANV_DESCRIPTOR_INDIRECT_ADDRESS_RANGE)
       surface_size += align(sizeof(struct anv_address_range_descriptor), 8);
@@ -1595,7 +1593,7 @@ anv_descriptor_set_create(struct anv_device *device,
          .bo = pool->surfaces.bo,
          .offset = set->desc_surface_mem.offset,
       };
-      set->desc_offset = anv_address_physical(set->desc_surface_addr) -
+      set->desc_offset = anv_address_physical(device->info, set->desc_surface_addr) -
                          anv_physical_device_get_internal_surface_state_pool_va(device->physical)->addr;
 
       enum isl_format format =
@@ -1904,8 +1902,9 @@ anv_push_descriptor_set_init(struct anv_cmd_buffer *cmd_buffer,
       set->desc_surface_addr = anv_state_pool_state_address(
          push_stream->state_pool,
          set->desc_surface_mem);
-      set->desc_offset = anv_address_physical(set->desc_surface_addr) -
-                         push_base_address;
+      set->desc_offset = anv_address_physical(cmd_buffer->device->info,
+                                              set->desc_surface_addr);
+      set->desc_offset = set->desc_offset - push_base_address;
    }
 
    if (layout->descriptor_buffer_sampler_size &&
@@ -2050,16 +2049,13 @@ anv_descriptor_set_write_image_view(struct anv_device *device,
       bind_layout->data;
 
    if (data & ANV_DESCRIPTOR_INDIRECT_SAMPLED_IMAGE) {
-      struct anv_sampled_image_descriptor desc_data[3];
+      struct anv_image_descriptor desc_data[3];
       memset(desc_data, 0, sizeof(desc_data));
 
       if (image_view) {
          for (unsigned p = 0; p < image_view->n_planes; p++) {
-            const struct anv_surface_state *sstate =
-               anv_image_view_texture_surface_state(image_view, p,
-                                                    desc->layout);
-            desc_data[p].image =
-               anv_surface_state_to_handle(device->physical, sstate->state);
+            desc_data[p] = *anv_image_view_texture_indirect_descriptor(
+               image_view, p, desc->layout);
          }
       }
 
@@ -2079,21 +2075,9 @@ anv_descriptor_set_write_image_view(struct anv_device *device,
    if (data & ANV_DESCRIPTOR_INDIRECT_STORAGE_IMAGE) {
       if (image_view) {
          assert(image_view->n_planes == 1);
-         struct anv_storage_image_descriptor desc_data = {
-            .vanilla = anv_surface_state_to_handle(
-               device->physical,
-               anv_image_view_storage_surface_state(image_view)->state),
-            .image_depth = image_view->vk.storage.z_slice_count,
-            .image_address =  anv_address_physical(
-               image_view->image->bindings[
-                  ANV_IMAGE_MEMORY_BINDING_MAIN].address),
-            .tile_mode = image_view->image->planes[0].primary_surface.isl.tiling == ISL_TILING_LINEAR ? 0 : 0xffffffff,
-            .row_pitch_B = image_view->image->planes[0].primary_surface.isl.row_pitch_B,
-            .qpitch = image_view->image->planes[0].primary_surface.isl.array_pitch_el_rows,
-            .format = image_view->planes[0].isl.format,
-            .min_array_element = image_view->vk.base_array_layer,
-         };
-         memcpy(desc_surface_map, &desc_data, sizeof(desc_data));
+         memcpy(desc_surface_map,
+                &image_view->planes[0].storage_indirect_descriptor,
+                sizeof(image_view->planes[0].storage_indirect_descriptor));
       } else {
          memset(desc_surface_map, 0, bind_layout->descriptor_surface_stride);
       }
@@ -2215,20 +2199,32 @@ anv_descriptor_set_write_buffer_view(struct anv_device *device,
    }
 
    if (data & ANV_DESCRIPTOR_INDIRECT_SAMPLED_IMAGE) {
-      struct anv_sampled_image_descriptor desc_data = {
+      const uint32_t format_bs = isl_format_get_layout(buffer_view->format)->bpb / 8;
+      struct anv_image_descriptor desc_data = {
          .image = anv_surface_state_to_handle(
             device->physical, buffer_view->general.state),
+         .width = buffer_view->vk.range / format_bs,
+         .address = anv_address_physical(device->info, buffer_view->address),
+         .format = buffer_view->format,
+         .height = 1,
+         .depth_or_layer_count = 1,
+         .level_count = 1,
       };
       memcpy(desc_map, &desc_data, sizeof(desc_data));
    }
 
    if (data & ANV_DESCRIPTOR_INDIRECT_STORAGE_IMAGE) {
-      struct anv_storage_image_descriptor desc_data = {
-         .vanilla = anv_surface_state_to_handle(
+      const uint32_t format_bs = isl_format_get_layout(buffer_view->format)->bpb / 8;
+      struct anv_image_descriptor desc_data = {
+         .image = anv_surface_state_to_handle(
             device->physical, buffer_view->storage.state),
-         .image_address = anv_address_physical(buffer_view->address),
+         .width = buffer_view->vk.range / format_bs,
+         .address = anv_address_physical(device->info, buffer_view->address),
          /* tile_mode, row_pitch_B, qpitch = 0 */
          .format = buffer_view->format,
+         .height = 1,
+         .depth_or_layer_count = 1,
+         .level_count = 1,
       };
       memcpy(desc_map, &desc_data, sizeof(desc_data));
    }
@@ -2317,7 +2313,7 @@ anv_descriptor_set_write_buffer(struct anv_device *device,
 
    if (data & ANV_DESCRIPTOR_INDIRECT_ADDRESS_RANGE) {
       struct anv_address_range_descriptor desc_data = {
-         .address = anv_address_physical(bind_addr),
+         .address = anv_address_physical(device->info, bind_addr),
          .range = desc->bind_range,
       };
       memcpy(desc_map, &desc_data, sizeof(desc_data));
@@ -2333,7 +2329,7 @@ anv_descriptor_set_write_buffer(struct anv_device *device,
       if (bind_addr.bo && bind_addr.bo->alloc_flags & ANV_BO_ALLOC_PROTECTED)
          usage |= ISL_SURF_USAGE_PROTECTED_BIT;
       isl_buffer_fill_state(&device->isl_dev, desc_map,
-                            .address = anv_address_physical(bind_addr),
+                            .address = anv_address_physical(device->info, bind_addr),
                             .mocs = isl_mocs(&device->isl_dev, usage,
                                              bind_addr.bo && anv_bo_is_external(bind_addr.bo)),
                             .size_B = desc->bind_range,
@@ -2845,7 +2841,7 @@ void anv_GetDescriptorEXT(
          anv_fill_buffer_surface_state(device, pDescriptor,
                                        format.isl_format, format.swizzle,
                                        ISL_SURF_USAGE_TEXTURE_BIT,
-                                       anv_address_from_u64(addr_info->address),
+                                       anv_address_from_u64(device->info, addr_info->address),
                                        align_down_npot_u64(addr_info->range, format_bs),
                                        format_bs);
       } else {
@@ -2870,7 +2866,7 @@ void anv_GetDescriptorEXT(
          anv_fill_buffer_surface_state(device, pDescriptor,
                                        format.isl_format, format.swizzle,
                                        ISL_SURF_USAGE_STORAGE_BIT,
-                                       anv_address_from_u64(addr_info->address),
+                                       anv_address_from_u64(device->info, addr_info->address),
                                        align_down_npot_u64(addr_info->range, format_bs),
                                        format_bs);
       } else {
@@ -3072,8 +3068,8 @@ VkResult anv_WriteResourceDescriptorsEXT(
                enum isl_aux_usage aux_usage =
                   anv_layout_to_aux_usage(device->info, image, aspect,
                                           is_storage ?
-                                          VK_IMAGE_USAGE_STORAGE_BIT :
-                                          VK_IMAGE_USAGE_SAMPLED_BIT,
+                                          VK_IMAGE_USAGE_2_STORAGE_BIT_KHR :
+                                          VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR,
                                           img_info->layout,
                                           VK_QUEUE_GRAPHICS_BIT |
                                           VK_QUEUE_COMPUTE_BIT);
@@ -3087,7 +3083,7 @@ VkResult anv_WriteResourceDescriptorsEXT(
                                             aux_usage, NULL,
                                             read_only_layout ?
                                             ANV_IMAGE_VIEW_STATE_TEXTURE_OPTIMAL : 0,
-                                            &state);
+                                            &state, NULL);
 
                memcpy(out->address + vplane * ANV_SURFACE_STATE_SIZE,
                       state.state_data.data, ANV_SURFACE_STATE_SIZE);
@@ -3117,7 +3113,7 @@ VkResult anv_WriteResourceDescriptorsEXT(
                format.isl_format, format.swizzle,
                res->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ?
                ISL_SURF_USAGE_STORAGE_BIT : ISL_SURF_USAGE_TEXTURE_BIT,
-               anv_address_from_u64(texel_info->addressRange.address),
+               anv_address_from_u64(device->info, texel_info->addressRange.address),
                align_down_npot_u64(texel_info->addressRange.size, format_bs),
                format_bs);
          } else {

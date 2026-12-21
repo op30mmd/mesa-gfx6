@@ -133,8 +133,6 @@ nvc0_init_shader_caps(struct nvc0_screen *screen)
       caps->indirect_temp_addr = true;
       caps->indirect_const_addr = true;
       caps->max_temps = NVC0_CAP_MAX_PROGRAM_TEMPS;
-      caps->cont_supported = true;
-      caps->tgsi_sqrt_supported = true;
       caps->subroutines = true;
       caps->integers = true;
       caps->max_shader_buffers = NVC0_MAX_BUFFERS;
@@ -204,6 +202,7 @@ nvc0_init_screen_caps(struct nvc0_screen *screen)
    caps->max_texel_buffer_elements = 128 * 1024 * 1024;
    caps->glsl_feature_level = 430;
    caps->glsl_feature_level_compatibility = 430;
+   caps->fs_sample_variables = true;
    caps->max_render_targets = 8;
    caps->max_dual_source_render_targets = 1;
    caps->viewport_subpixel_bits =
@@ -229,7 +228,6 @@ nvc0_init_screen_caps(struct nvc0_screen *screen)
    caps->device_type = dev->info.type == NV_DEVICE_TYPE_DIS
       ? PIPE_DEVICE_TYPE_DISCRETE_GPU
       : PIPE_DEVICE_TYPE_INTEGRATED_GPU;
-   caps->endianness = PIPE_ENDIAN_LITTLE;
    caps->max_shader_patch_varyings = 30;
    caps->max_window_rectangles = NVC0_MAX_WINDOW_RECTANGLES;
    caps->max_conservative_raster_subpixel_precision_bias = class_3d >= GM200_3D_CLASS ? 8 : 0;

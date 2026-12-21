@@ -38,6 +38,8 @@
 #include "util/simple_mtx.h"
 #include "util/u_queue.h"
 #include "util/u_upload_mgr.h"
+#include "vk_texcompress_astc.h"
+#include "vk_texcompress_etc2.h"
 
 #include "compiler/shader_enums.h"
 #include "pipe/p_screen.h"
@@ -164,9 +166,9 @@ struct lvp_physical_device {
 
    struct pipe_loader_device *pld;
    struct pipe_screen *pscreen;
+   struct pipe_screen *drv_pscreen;
    const nir_shader_compiler_options *drv_options[LVP_SHADER_STAGES];
    uint32_t max_images;
-   bool snorm_blend;
 
    struct vk_sync_timeline_type sync_timeline_type;
    const struct vk_sync_type *sync_types[3];
@@ -219,6 +221,7 @@ struct lvp_device {
    struct lvp_queue queue[LVP_NUM_QUEUES];
    uint32_t queue_count;
    struct pipe_screen *pscreen;
+   struct pipe_screen *drv_pscreen;
    void *noop_fs;
    simple_mtx_t bda_lock;
    struct hash_table bda;
@@ -302,7 +305,38 @@ struct lvp_image {
    bool disjoint;
    uint8_t plane_count;
    struct lvp_image_plane planes[3];
+   VkFormat emu_plane_format;
+   struct lvp_image_plane emu_plane;
 };
+
+static inline bool
+lvp_is_compressed_format_emulated(VkFormat format) {
+   const struct util_format_description *desc =
+      vk_format_description(format);
+
+   /* FIXME: for non-mutable images it should be always possible to use
+    * emulation. However, this fails vk cts (I believe just because the
+    * cpu decode and jit sampling decode do not give bit-identical results
+    * due to rounding differences).
+    */
+   switch (desc->layout) {
+   case UTIL_FORMAT_LAYOUT_ASTC:
+      return vk_texcompress_astc_emulation_format(format) != VK_FORMAT_UNDEFINED;
+   case UTIL_FORMAT_LAYOUT_ETC:
+      /* for some can't actually do mutable properly (groups with unorm/snorm) */
+      return true;
+   case UTIL_FORMAT_LAYOUT_S3TC:
+      return true;
+   case UTIL_FORMAT_LAYOUT_RGTC:
+      /* these can't work with mutable (due to different snorm/unorm decode) */
+      return false;
+   case UTIL_FORMAT_LAYOUT_BPTC:
+      return !((desc->format == PIPE_FORMAT_BPTC_RGB_FLOAT) ||
+              (desc->format == PIPE_FORMAT_BPTC_RGB_UFLOAT));
+   default:
+      return false;
+   }
+}
 
 struct lvp_image_view {
    struct vk_image_view vk;
@@ -777,6 +811,56 @@ lvp_vk_format_to_pipe_format(VkFormat format)
    }
 }
 
+static inline VkFormat
+lvp_texcompress_bc_emulation_format(VkFormat format)
+{
+   const struct util_format_description *desc = vk_format_description(format);
+
+   /* BC6H needs float16 for HDR data. The other BC formats decompress to raw
+    * texel values, so sRGB formats use an SRGB emulation format and the sRGB
+    * decode happens at sampling.
+    */
+
+   if (format == VK_FORMAT_BC6H_UFLOAT_BLOCK ||
+       format == VK_FORMAT_BC6H_SFLOAT_BLOCK)
+      return VK_FORMAT_R16G16B16A16_SFLOAT;
+   else if (format == VK_FORMAT_BC4_UNORM_BLOCK)
+      return VK_FORMAT_R8_UNORM;
+   else if (format == VK_FORMAT_BC4_SNORM_BLOCK)
+      return VK_FORMAT_R8_SNORM;
+   else if (format == VK_FORMAT_BC5_UNORM_BLOCK)
+      return VK_FORMAT_R8G8_UNORM;
+   else if (format == VK_FORMAT_BC5_SNORM_BLOCK)
+      return VK_FORMAT_R8G8_SNORM;
+
+   if (desc->is_snorm)
+      return VK_FORMAT_R8G8B8A8_SNORM;
+
+   return vk_format_is_srgb(format) ? VK_FORMAT_R8G8B8A8_SRGB :
+                                      VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+static inline VkFormat
+lvp_texcompress_vk_format_to_emu_plane_format(VkFormat format)
+{
+   const struct util_format_description *desc =
+      vk_format_description(format);
+
+   switch (desc->layout) {
+   case UTIL_FORMAT_LAYOUT_ASTC:
+      return vk_texcompress_astc_emulation_format(format);
+   case UTIL_FORMAT_LAYOUT_ETC:
+      return vk_texcompress_etc2_emulation_format(format);
+   case UTIL_FORMAT_LAYOUT_S3TC:
+   case UTIL_FORMAT_LAYOUT_RGTC:
+   case UTIL_FORMAT_LAYOUT_BPTC:
+      return lvp_texcompress_bc_emulation_format(format);
+   default:
+      UNREACHABLE("Unsupported compressed texture format");
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
 void
 lvp_nir_lower_blend(nir_shader *nir, const nir_lower_blend_options *opts);
 
@@ -787,9 +871,11 @@ static inline uint8_t
 lvp_image_aspects_to_plane(ASSERTED const struct lvp_image *image,
                            VkImageAspectFlags aspectMask)
 {
-   /* If we are requesting the first plane of image with only one plane, return that */
-   if (image->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT && aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
-      return 0;
+   /* Memory planes are only allowed for memory operations */
+   assert(!(aspectMask & (VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT |
+                          VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT |
+                          VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT |
+                          VK_IMAGE_ASPECT_MEMORY_PLANE_3_BIT_EXT)));
 
    /* Verify that the aspects are actually in the image */
    assert(!(aspectMask & ~image->vk.aspects));
@@ -803,6 +889,32 @@ lvp_image_aspects_to_plane(ASSERTED const struct lvp_image *image,
    case VK_IMAGE_ASPECT_PLANE_1_BIT: return 1;
    case VK_IMAGE_ASPECT_PLANE_2_BIT: return 2;
    default: return 0;
+   }
+}
+
+static inline uint8_t
+lvp_image_memory_aspects_to_plane(ASSERTED const struct lvp_image *image,
+                                  VkImageAspectFlags aspectMask)
+{
+   if (aspectMask & (VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT |
+                     VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT |
+                     VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT |
+                     VK_IMAGE_ASPECT_MEMORY_PLANE_3_BIT_EXT)) {
+      /* lavapipe only supports DRM_FORMAT_MOD_LINEAR, which has exactly one
+       * memory plane per image plane, so memory plane N is image plane N.
+       */
+      uint8_t plane;
+      switch (aspectMask) {
+      case VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT: plane = 0; break;
+      case VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT: plane = 1; break;
+      case VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT: plane = 2; break;
+      case VK_IMAGE_ASPECT_MEMORY_PLANE_3_BIT_EXT: plane = 3; break;
+      default: UNREACHABLE("invalid memory plane aspect mask");
+      }
+      assert(plane < image->plane_count);
+      return plane;
+   } else {
+      return lvp_image_aspects_to_plane(image, aspectMask);
    }
 }
 
@@ -901,6 +1013,14 @@ lvp_image_copy_depth_box(uint8_t *dst,
                enum pipe_format src_format,
                int src_stride, uint64_t src_slice_stride,
                unsigned src_x, unsigned src_y, unsigned src_z);
+
+void
+lvp_unpack_texcompress(uint8_t *dst_row,
+                       unsigned dst_stride,
+                       const uint8_t *src_row,
+                       unsigned src_stride,
+                       const VkExtent3D *extent,
+                       enum pipe_format format);
 
 #ifdef __cplusplus
 }

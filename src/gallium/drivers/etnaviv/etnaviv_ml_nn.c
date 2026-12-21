@@ -745,7 +745,8 @@ etna_ml_lower_add_v7(struct etna_ml_subgraph *subgraph,
    operation->bias_tensor_size = 4;
    int32_t *bias_map = (int32_t *)operation->bias_tensor;
    bias_map[0] = compute_bias_add(poperation->input_tensors[1]->scale, poperation->input_tensors[0]->scale,
-                                  poperation->input_tensors[1]->zero_point, poperation->input_tensors[0]->zero_point,
+                                  etna_tensor_zero_point(poperation->input_tensors[1]),
+                                  etna_tensor_zero_point(poperation->input_tensors[0]),
                                   operation->weight_scale);
 }
 
@@ -934,14 +935,19 @@ etna_ml_lower_fully_connected(struct etna_ml_subgraph *subgraph,
    operation->weight_scale = poperation->conv.weight_tensor->scale;
    operation->weight_signed = poperation->conv.weight_tensor->is_signed;
 
-   unsigned fc_bias_size = poperation->conv.bias_tensor->dims[0] *
-                           poperation->conv.bias_tensor->dims[1] *
-                           poperation->conv.bias_tensor->dims[2] *
-                           poperation->conv.bias_tensor->dims[3] *
-                           sizeof(int32_t);
-   operation->bias_tensor = malloc(fc_bias_size);
-   memcpy(operation->bias_tensor, poperation->conv.bias_tensor->data, fc_bias_size);
-   operation->bias_tensor_size = fc_bias_size;
+   if (poperation->conv.bias_tensor) {
+      unsigned fc_bias_size = poperation->conv.bias_tensor->dims[0] *
+                              poperation->conv.bias_tensor->dims[1] *
+                              poperation->conv.bias_tensor->dims[2] *
+                              poperation->conv.bias_tensor->dims[3] *
+                              sizeof(int32_t);
+      operation->bias_tensor = malloc(fc_bias_size);
+      memcpy(operation->bias_tensor, poperation->conv.bias_tensor->data, fc_bias_size);
+      operation->bias_tensor_size = fc_bias_size;
+   } else {
+      operation->bias_tensor = calloc(1, 4 * operation->output_channels);
+      operation->bias_tensor_size = 4 * operation->output_channels;
+   }
 }
 
 void
@@ -1168,8 +1174,12 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
    map->kernels_per_core = DIV_ROUND_UP(DIV_ROUND_UP(output_channels, nn_core_count), superblocks);
 
    unsigned image_cache_size;
-   if (superblocks == 1) {
-      /* No point in caching the input image if there is only one iteration */
+   if (superblocks == 1 && nn_core_version != 8) {
+      /* On V7 there is no point in caching the input image if there is only
+       * one iteration. On V8, match the vendor compiler and keep image caching
+       * enabled even with a single superblock, as some V8 cores require
+       * cached input rather than operating directly on DRAM.
+       */
       image_cache_size = 0;
    } else {
       unsigned in_image_tile_x_size = map->out_image_tile_x_size + weight_width - 1;
@@ -1240,17 +1250,20 @@ create_nn_config(struct etna_ml_subgraph *subgraph, const struct etna_operation 
       }
    }
 
-   /* Caching is not supported yet on V8 */
-   if (nn_core_version == 8) {
+   /* Partial caching is not supported yet on V8 */
+   if (nn_core_version == 8 && map->kernel_caching_mode == SRAM_CACHE_MODE_PARTIAL_CACHE) {
       map->kernel_caching_mode = SRAM_CACHE_MODE_NO_CACHE;
       map->image_caching_mode = SRAM_CACHE_MODE_NO_CACHE;
    }
 
    float conv_scale = (operation->input_scale * operation->weight_scale) / operation->output_scale;
    uint32_t scale_bits = fui(conv_scale);
+   const struct etna_core_info *npu_info = etna_gpu_get_core_info(screen->npu);
    /* Taken from https://github.com/pytorch/QNNPACK/blob/master/src/qnnpack/requantization.h#L130 */
    unsigned shift = 127 + 31 - 32 - (scale_bits >> 23);
-   if (nn_core_version == 8)
+   if (etna_core_has_feature(npu_info, ETNA_FEATURE_NN_FLOAT_POST_MULT))
+      shift = (scale_bits >> 23) & 0x7f;
+   else if (nn_core_version == 8)
       shift += 1;
    else
       shift += 16;

@@ -73,6 +73,9 @@ void si_get_ir_cache_key(struct si_shader *shader, unsigned char ir_blake3_cache
       shader_variant_flags |= 1 << 11;
    if (sel->screen->options.clear_lds)
       shader_variant_flags |= 1 << 12;
+   /* The disassembly is only recorded when it can be printed. */
+   if (sel->screen->options.debug_disassembly || sel->screen->debug_flags & DBG(CHECK_VM))
+      shader_variant_flags |= 1 << 13;
 
    blake3_hasher ctx;
    _mesa_blake3_init(&ctx);
@@ -208,14 +211,14 @@ static bool si_load_shader_binary(struct si_shader *shader, void *binary)
        shader->selector->stage == MESA_SHADER_GEOMETRY && !shader->key.ge.as_ngg) {
       shader->gs_copy_shader = CALLOC_STRUCT(si_shader);
       if (!shader->gs_copy_shader)
-         return false;
+         goto fail;
 
       shader->gs_copy_shader->is_gs_copy_shader = true;
 
       if (!si_load_shader_binary(shader->gs_copy_shader, (uint8_t*)binary + head->size)) {
          FREE(shader->gs_copy_shader);
          shader->gs_copy_shader = NULL;
-         return false;
+         goto fail;
       }
 
       util_queue_fence_init(&shader->gs_copy_shader->ready);
@@ -228,6 +231,11 @@ static bool si_load_shader_binary(struct si_shader *shader, void *binary)
    }
 
    return true;
+
+fail:
+   /* The caller may retry loading into the same shader from the disk cache. */
+   si_shader_binary_clean(&shader->binary);
+   return false;
 }
 
 /**
@@ -324,8 +332,12 @@ bool si_shader_cache_load_shader(struct si_screen *sscreen, unsigned char ir_bla
       unsigned gs_copy_binary_size = 0;
 
       /* The GS copy shader binary is after the GS binary. */
-      if (shader->selector->stage == MESA_SHADER_GEOMETRY && !shader->key.ge.as_ngg)
-         gs_copy_binary_size = buffer[size / 4];
+      if (shader->selector->stage == MESA_SHADER_GEOMETRY && !shader->key.ge.as_ngg) {
+         if (size + 4 <= total_size)
+            gs_copy_binary_size = buffer[size / 4];
+         else
+            goto error;
+      }
 
       if (total_size >= sizeof(uint32_t) && size + gs_copy_binary_size == total_size) {
          if (si_load_shader_binary(shader, buffer)) {
@@ -334,13 +346,13 @@ bool si_shader_cache_load_shader(struct si_screen *sscreen, unsigned char ir_bla
             p_atomic_inc(&sscreen->num_disk_shader_cache_hits);
             return true;
          }
-      } else {
-         /* Something has gone wrong discard the item from the cache and
-          * rebuild/link from source.
-          */
-         assert(!"Invalid radeonsi shader disk cache item!");
-         disk_cache_remove(sscreen->disk_shader_cache, blake3);
       }
+
+   error:
+      /* Something has gone wrong discard the item from the cache and
+       * rebuild/link from source.
+       */
+      disk_cache_remove(sscreen->disk_shader_cache, blake3);
    }
 
    free(buffer);

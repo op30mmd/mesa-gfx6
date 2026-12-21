@@ -1958,6 +1958,7 @@
     <field name="Values21" dword="21" bits="31:0" type="uint" />
     <field name="Intra Refresh MB Size Minus One" dword="21" bits="23:16" type="uint" />
     <field name="Intra Refresh Mode" dword="21" bits="24:24" type="uint" />
+    <field name="Intra Refresh Enable" dword="21" bits="25:25" type="bool" />
     <field name="QP Adjustment For Rolling I" dword="21" bits="31:28" type="uint" />
     <field name="Values22" dword="22" bits="31:0" type="uint" />
     <field name="Values23" dword="23" bits="31:0" type="uint" />
@@ -2031,16 +2032,16 @@
     <field name="VDEnc Statistics Stream-Out" dword="34" bits="95:0" type="VDENC_PICTURE" />
     <field name="DS FWD REF0 4X" dword="37" bits="95:0" type="VDENC_PICTURE" />
     <field name="DS FWD REF1 4X" dword="40" bits="95:0" type="VDENC_PICTURE" />
-    <field name="VDEnc CU Record Stream-Out Buffer" dword="46" bits="95:0" type="VDENC_PICTURE" />
-    <field name="VDEnc LCU PAK_OBJ_CMD Buffer" dword="49" bits="95:0" type="VDENC_PICTURE" />
-    <field name="Scaled Reference Surface 8X" dword="52" bits="95:0" type="VDENC_PICTURE" />
-    <field name="Scaled Reference Surface 4X" dword="55" bits="95:0" type="VDENC_PICTURE" />
-    <field name="VP9 Segmentation Map Stream-In Buffer" dword="58" bits="95:0" type="VDENC_PICTURE" />
-    <field name="VP9 Segmentation Map Stream-Out Buffer" dword="61" bits="31:0" type="VDENC_PICTURE" />
-    <field name="Weights Histogram Stream-Out Offset" dword="62" bits="95:0" type="uint" />
-    <field name="VDEnc Tile Row Store Buffer" dword="65" bits="95:0" type="VDENC_PICTURE" />
-    <field name="VDEnc Cumulative CU Count Stream-Out Surface" dword="68" bits="95:0" type="VDENC_PICTURE" />
-    <field name="VDEnc Palette Mode Stream-Out Surface" dword="71" bits="95:0" type="VDENC_PICTURE" />
+    <field name="VDEnc CU Record Stream-Out Buffer" dword="43" bits="95:0" type="VDENC_PICTURE" />
+    <field name="VDEnc LCU PAK_OBJ_CMD Buffer" dword="46" bits="95:0" type="VDENC_PICTURE" />
+    <field name="Scaled Reference Surface 8X" dword="49" bits="95:0" type="VDENC_PICTURE" />
+    <field name="Scaled Reference Surface 4X" dword="52" bits="95:0" type="VDENC_PICTURE" />
+    <field name="VP9 Segmentation Map Stream-In Buffer" dword="55" bits="95:0" type="VDENC_PICTURE" />
+    <field name="VP9 Segmentation Map Stream-Out Buffer" dword="58" bits="95:0" type="VDENC_PICTURE" />
+    <field name="Weights Histogram Stream-Out Offset" dword="61" bits="31:0" type="uint" />
+    <field name="VDEnc Tile Row Store Buffer" dword="62" bits="95:0" type="VDENC_PICTURE" />
+    <field name="VDEnc Cumulative CU Count Stream-Out Surface" dword="65" bits="95:0" type="VDENC_PICTURE" />
+    <field name="VDEnc Palette Mode Stream-Out Surface" dword="68" bits="95:0" type="VDENC_PICTURE" />
   </instruction>
   <instruction name="VDENC_PIPE_MODE_SELECT" bias="2" length="6" engine="video">
     <field name="DWord Length" dword="0" bits="11:0" type="uint" default="4" />
@@ -2269,21 +2270,6 @@
   <register name="COMP_CTX0_TRTT_VA_RANGE" length="1" num="0x4584">
     <field name="TR-VA Data Value" dword="0" bits="3:0" type="uint" />
     <field name="TR-VA Mask Value" dword="0" bits="7:4" type="uint" />
-  </register>
-  <register name="CS_CHICKEN1" length="1" num="0x2580">
-    <field name="Replay Mode" dword="0" bits="0:0" type="uint">
-      <value name="Mid-cmdbuffer Preemption" value="0" />
-      <value name="Object Level Preemption" value="1" />
-    </field>
-    <field name="Media And GPGPU Pre-emption Control" dword="0" bits="2:1" type="uint">
-      <value name="Mid-thread Pre-emption" value="0" />
-      <value name="Thread Group Pre-emption" value="1" />
-      <value name="Command Level Pre-emption" value="2" />
-    </field>
-    <field name="Disable Preemption and High Priority Pausing due to 3DPRIMITIVE Command" dword="0" bits="10:10" type="bool" />
-    <field name="Replay Mode Mask" dword="0" bits="16:16" type="bool" />
-    <field name="Media And GPGPU Pre-emption Control Mask" dword="0" bits="18:17" type="uint" />
-    <field name="Disable Preemption and High Priority Pausing due to 3DPRIMITIVE Command Mask" dword="0" bits="26:26" type="bool" />
   </register>
   <register name="FF_MODE2" length="1" num="0x6604">
     <field name="VS Timer Value" dword="0" bits="7:0" type="uint" />

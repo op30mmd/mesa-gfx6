@@ -23,8 +23,7 @@ idep_radv_tracepoints = declare_dependency(
 
 radv_entrypoints_gen_command = [
   prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
-  '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@',
-  '--beta', with_vulkan_beta.to_string()
+  '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', vulkan_gen_beta_arg,
 ]
 
 radv_entrypoints_gen_command += [
@@ -84,14 +83,13 @@ libradv_files = files(
   'meta/radv_meta_copy_indirect_cs.c',
   'meta/radv_meta_copy_indirect_fs.c',
   'meta/radv_meta_copy_vrs_htile.c',
+  'meta/radv_meta_cs_blit.c',
   'meta/radv_meta_dcc_retile.c',
   'meta/radv_meta_decompress.c',
   'meta/radv_meta_etc_decode.c',
   'meta/radv_meta_fast_clear.c',
-  'meta/radv_meta_fmask_copy.c',
   'meta/radv_meta_fmask_expand.c',
   'meta/radv_meta_resolve.c',
-  'meta/radv_meta_resolve_cs.c',
   'meta/radv_meta_resolve_fs.c',
   'nir/radv_meta_nir.c',
   'nir/radv_meta_nir.h',
@@ -112,7 +110,6 @@ libradv_files = files(
   'nir/radv_nir_lower_printf.c',
   'nir/radv_nir_lower_ray_queries.c',
   'nir/radv_nir_lower_vs_inputs.c',
-  'nir/radv_nir_opt_fs_builtins.c',
   'nir/radv_nir_opt_tid_function.c',
   'nir/radv_nir_remap_color_attachment.c',
   'nir/radv_nir_rt_common.c',
@@ -121,7 +118,6 @@ libradv_files = files(
   'nir/radv_nir_rt_stage_functions.c',
   'nir/radv_nir_rt_stage_monolithic.c',
   'nir/radv_nir_rt_traversal_shader.c',
-  'nir/radv_nir_trim_fs_exports.c',
   'tools/radv_debug_hang.c',
   'tools/radv_debug_hang.h',
   'tools/radv_debug_nir.c',
@@ -141,6 +137,7 @@ libradv_files = files(
   'radv_acceleration_structure.c',
   'radv_android.c',
   'radv_android.h',
+  'radv_anti_lag.c',
   'radv_buffer.c',
   'radv_buffer.h',
   'radv_buffer_view.c',
@@ -171,6 +168,8 @@ libradv_files = files(
   'radv_event.h',
   'radv_formats.c',
   'radv_formats.h',
+  'radv_graphics_state.c',
+  'radv_graphics_state.h',
   'radv_host_image_copy.c',
   'radv_image.c',
   'radv_image.h',
@@ -204,6 +203,10 @@ libradv_files = files(
   'radv_shader.h',
   'radv_shader_args.c',
   'radv_shader_args.h',
+  'radv_shader_compute.c',
+  'radv_shader_compute.h',
+  'radv_shader_graphics.c',
+  'radv_shader_graphics.h',
   'radv_shader_info.c',
   'radv_shader_info.h',
   'radv_shader_object.c',
@@ -229,7 +232,9 @@ if not with_platform_windows
   )
 endif
 
-if amd_with_llvm
+radv_with_llvm_backend = amd_with_llvm and not with_mesa_ndebug
+
+if radv_with_llvm_backend
   libradv_files += files(
     'radv_llvm_helper.cpp',
     'radv_llvm_helper.h',
@@ -244,9 +249,14 @@ subdir('layers')
 
 radv_deps = []
 radv_flags = cc.get_supported_arguments(['-Wimplicit-fallthrough', '-Wshadow'])
+radv_flags += '-DRADV_LLVM_BACKEND=@0@'.format(radv_with_llvm_backend.to_int())
 
 if with_amdgpu_virtio
   radv_flags += '-DHAVE_AMDGPU_VIRTIO'
+endif
+
+if with_amd_rdp
+  radv_flags += '-DRADV_SUPPORT_RDP'
 endif
 
 if with_platform_x11
@@ -275,6 +285,11 @@ if radv_u_trace
   radv_flags += '-DRADV_U_TRACE=1'
 endif
 
+if with_platform_windows
+  # MinGW appears to link a dynamic version implicitly which is not desired for cross builds
+  radv_deps += cc.find_library('winpthread', static: true, required: false)
+endif
+
 libvulkan_radeon = shared_library(
   'vulkan_radeon',
   [libradv_files, radv_entrypoints, radv_drirc, sha1_h, bvh_spv, radv_annotate_layer],
@@ -284,7 +299,7 @@ libvulkan_radeon = shared_library(
     inc_util, inc_virtio_gpu
   ],
   link_with : [
-    libamd_common, libamd_common_llvm, libamdgpu_addrlib,
+    libamd_common, libamd_common_llvm, libamd_common_rdp, libamdgpu_addrlib,
   ],
   dependencies : [
     dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
@@ -368,7 +383,9 @@ if with_radv_tests
       'radv_tests',
       files(
         'nir/radv_nir_lower_hit_attrib_derefs.c',
+        'nir/radv_nir_lower_opt_fs_frag_pos.c',
         'tests/radv_nir_lower_hit_attrib_derefs_tests.cpp',
+        'tests/radv_nir_lower_opt_fs_frag_pos_tests.cpp',
         'tests/helpers.cpp',
         'tests/helpers.h',
         'tests/drirc.cpp',

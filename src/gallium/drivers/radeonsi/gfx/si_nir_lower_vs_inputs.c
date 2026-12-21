@@ -5,6 +5,7 @@
  */
 
 #include "nir_builder.h"
+#include "nir_format_convert.h"
 
 #include "ac_nir.h"
 #include "si_shader_internal.h"
@@ -144,53 +145,6 @@ load_vs_input_from_blit_sgpr(nir_builder *b, unsigned input_index,
 }
 
 /**
- * Convert an 11- or 10-bit unsigned floating point number to an f32.
- *
- * The input exponent is expected to be biased analogous to IEEE-754, i.e. by
- * 2^(exp_bits-1) - 1 (as defined in OpenGL and other graphics APIs).
- */
-static nir_def *
-ufN_to_float(nir_builder *b, nir_def *src, unsigned exp_bits, unsigned mant_bits)
-{
-   assert(src->bit_size == 32);
-
-   nir_def *mantissa = nir_iand_imm(b, src, (1 << mant_bits) - 1);
-
-   /* Converting normal numbers is just a shift + correcting the exponent bias */
-   unsigned normal_shift = 23 - mant_bits;
-   unsigned bias_shift = 127 - ((1 << (exp_bits - 1)) - 1);
-
-   nir_def *shifted = nir_ishl_imm(b, src, normal_shift);
-   nir_def *normal = nir_iadd_imm(b, shifted, bias_shift << 23);
-
-   /* Converting nan/inf numbers is the same, but with a different exponent update */
-   nir_def *naninf = nir_ior_imm(b, normal, 0xff << 23);
-
-   /* Converting denormals is the complex case: determine the leading zeros of the
-    * mantissa to obtain the correct shift for the mantissa and exponent correction.
-    */
-   nir_def *ctlz = nir_uclz(b, mantissa);
-   /* Shift such that the leading 1 ends up as the LSB of the exponent field. */
-   nir_def *denormal = nir_ishl(b, mantissa, nir_iadd_imm(b, ctlz, -8));
-
-   unsigned denormal_exp = bias_shift + (32 - mant_bits) - 1;
-   nir_def *tmp = nir_isub_imm(b, denormal_exp, ctlz);
-   denormal = nir_iadd(b, denormal, nir_ishl_imm(b, tmp, 23));
-
-   /* Select the final result. */
-   nir_def *cond = nir_uge_imm(b, src, ((1ULL << exp_bits) - 1) << mant_bits);
-   nir_def *result = nir_bcsel(b, cond, naninf, normal);
-
-   cond = nir_uge_imm(b, src, 1ULL << mant_bits);
-   result = nir_bcsel(b, cond, result, denormal);
-
-   cond = nir_ine_imm(b, src, 0);
-   result = nir_bcsel(b, cond, result, nir_imm_int(b, 0));
-
-   return result;
-}
-
-/**
  * Generate a fully general open coded buffer format fetch with all required
  * fixups suitable for vertex fetch, using non-format buffer loads.
  *
@@ -295,14 +249,11 @@ opencoded_load_format(nir_builder *b, nir_def *rsrc, nir_def *vindex,
       }
       case AC_FETCH_FORMAT_FIXED: {
          /* 10_11_11_FLOAT */
-         nir_def *data = loads[0];
-         nir_def *red = nir_iand_imm(b, data, 2047);
-         nir_def *green = nir_iand_imm(b, nir_ushr_imm(b, data, 11), 2047);
-         nir_def *blue = nir_ushr_imm(b, data, 22);
+         nir_def *data = nir_format_unpack_11f11f10f(b, loads[0]);
 
-         loads[0] = ufN_to_float(b, red, 5, 6);
-         loads[1] = ufN_to_float(b, green, 5, 6);
-         loads[2] = ufN_to_float(b, blue, 5, 5);
+         loads[0] = nir_channel(b, data, 0);
+         loads[1] = nir_channel(b, data, 1);
+         loads[2] = nir_channel(b, data, 2);
 
          num_channels = 3;
          log_size = 2;
@@ -426,15 +377,74 @@ load_vs_input_from_vertex_buffer(nir_builder *b, unsigned input_index,
    const union si_shader_key *key = &s->shader->key;
    unsigned bit_size = intr->def.bit_size;
    unsigned channels_read = nir_def_components_read(&intr->def) << nir_intrinsic_component(intr);
+   nir_def *vb_desc, *soffset = NULL;
+   nir_def *zero = nir_imm_int(b, 0);
+   unsigned vb_desc_load_index = 0;
+   nir_def *vertex_buffer_desc_list = si_nir_load_addr32_arg(s->shader->selector->screen, s->args,
+                                                             b, s->args->ac.vertex_buffers);
 
-   nir_def *vb_desc;
-   if (input_index < sel->info.num_vbos_in_user_sgprs) {
-      vb_desc = ac_nir_load_arg(b, &s->args->ac, s->args->vb_descriptors[input_index]);
+   if (s->shader->selector->screen->info.gfx_level >= GFX13) {
+      /* Layout in user SGPRs. The VB descriptor list uses the same layout for each consecutive
+       * group of 4 descriptors.
+       *
+       * 4 4-dword descriptors + the format dword via soffset. The format dwords are
+       * first in the descending order:
+       *    user_sgpr[12] = format dword 3--------------\
+       *    user_sgpr[13] = format dword 2------------\ |
+       *    user_sgpr[14] = format dword 1----------\ | |
+       *    user_sgpr[15] = format dword 0-------\  | | |
+       *    user_sgpr[16:19] = vertex buffer 0---/  | | |
+       *    user_sgpr[20:23] = vertex buffer 1------/ | |
+       *    user_sgpr[24:27] = vertex buffer 2--------/ |
+       *    user_sgpr[28:31] = vertex buffer 3----------/
+       *
+       * If less than 4 vbo descriptors are present, 4 format dwords are always reserved
+       * and only the right number of vertex buffer descriptors are followed.
+       */
+      if (input_index < sel->info.num_vbos_in_user_sgprs) {
+         assert(input_index < 4);
+         /* soffset contains the format dword. */
+         soffset = nir_channel(b, ac_nir_load_arg(b, &s->args->ac, s->args->vbo.gfx13.formats),
+                               3 - input_index);
+      } else {
+         unsigned index = input_index - sel->info.num_vbos_in_user_sgprs;
+
+         /* Map (0, 1, 2, 3, 4, 5, 6, 7, 8, ...) -> (1, 2, 3, 4, 6, 7, 8, 9, 11, ...),
+          * skipping 0, 5, 10, ...
+          */
+         vb_desc_load_index = 1 + index + index / 4;
+
+         /* Map (1, 2, 3, 4, 6, 7, 8, 9, 11, ...) -> (0, 0, 0, 0, 5, 5, 5, 5, 10, ...). */
+         unsigned vb_format_desc = (vb_desc_load_index / 5) * 5;
+
+         /* Always load 4 dwords even if we use only one. We want CSE to eliminate the duplication
+          * and the load/store vectorizer will merge it with other SMEM loads.
+          */
+         nir_def *format_dwords =
+            ac_nir_load_smem(b, 4, vertex_buffer_desc_list, nir_imm_int(b, vb_format_desc * 16),
+                             16, ACCESS_CAN_SPECULATE);
+         /* soffset contains the format dword. */
+         soffset = nir_channel(b, format_dwords, 3 - index % 4);
+      }
    } else {
-      unsigned index = input_index - sel->info.num_vbos_in_user_sgprs;
-      nir_def *addr = si_nir_load_addr32_arg(s->shader->selector->screen, s->args,
-                                             b, s->args->ac.vertex_buffers);
-      vb_desc = ac_nir_load_smem(b, 4, addr, nir_imm_int(b, index * 16), 16,
+      vb_desc_load_index = input_index - sel->info.num_vbos_in_user_sgprs;
+      soffset = zero;
+   }
+
+   if (input_index < sel->info.num_vbos_in_user_sgprs) {
+      struct ac_arg vb_descriptor;
+
+      if (sel->screen->info.gfx_level >= GFX13)
+         vb_descriptor = s->args->vbo.gfx13.descriptors[input_index];
+      else if (sel->screen->info.gfx_level >= GFX9)
+         vb_descriptor = s->args->vbo.gfx9.descriptors[input_index];
+      else
+         vb_descriptor = s->args->vbo.gfx6.descriptors[input_index];
+
+      vb_desc = ac_nir_load_arg(b, &s->args->ac, vb_descriptor);
+   } else {
+      vb_desc = ac_nir_load_smem(b, 4, vertex_buffer_desc_list,
+                                 nir_imm_int(b, vb_desc_load_index * 16), 16,
                                  ACCESS_CAN_SPECULATE);
    }
 
@@ -489,9 +499,8 @@ load_vs_input_from_vertex_buffer(nir_builder *b, unsigned input_index,
    }
 
    for (unsigned i = 0; i < num_fetches; ++i) {
-      nir_def *zero = nir_imm_int(b, 0);
       fetches[i] = nir_load_buffer_amd(b, channels_per_fetch, bit_size, vb_desc,
-                                       zero, zero, vertex_index,
+                                       zero, soffset, vertex_index,
                                        .base = fetch_stride * i,
                                        .access = ACCESS_USES_FORMAT_AMD | ACCESS_CAN_REORDER |
                                                  ACCESS_CAN_SPECULATE,

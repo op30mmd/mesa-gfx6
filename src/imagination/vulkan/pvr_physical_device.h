@@ -14,6 +14,7 @@
 #ifndef PVR_PHYSICAL_DEVICE_H
 #define PVR_PHYSICAL_DEVICE_H
 
+#include "vk_memory.h"
 #include "vk_physical_device.h"
 
 #include <stdint.h>
@@ -24,6 +25,7 @@
 
 #include "wsi_common.h"
 
+#include "pdsc/pdsc.h"
 #include "pvr_device_info.h"
 #include "pvr_formats.h"
 
@@ -67,7 +69,9 @@ struct pvr_physical_device {
    struct pvr_device_runtime_info dev_runtime_info;
 
    VkPhysicalDeviceMemoryProperties memory;
+   struct vk_memory_budget *heaps_budget;
 
+   enum pdsc_feature pdsc_features;
    struct wsi_device wsi_device;
 
    pco_ctx *pco_ctx;

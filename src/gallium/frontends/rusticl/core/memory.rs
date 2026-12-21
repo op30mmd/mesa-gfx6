@@ -17,11 +17,13 @@ use crate::impl_cl_type_trait_base;
 use crate::perf_warning;
 
 use mesa_rust::pipe::context::*;
+use mesa_rust::pipe::fence::FenceFd;
 use mesa_rust::pipe::resource::*;
 use mesa_rust::pipe::screen::ResourceType;
 use mesa_rust::pipe::transfer::*;
 use mesa_rust_gen::*;
 use mesa_rust_util::conversion::*;
+use mesa_rust_util::properties::MultiValProperties;
 use mesa_rust_util::properties::Properties;
 use mesa_rust_util::ptr::AllocSize;
 use mesa_rust_util::ptr::TrackedPointers;
@@ -231,8 +233,9 @@ impl ResourceAllocation {
             return Err(CL_OUT_OF_HOST_MEMORY);
         };
 
-        // If the content isn't valid on dev we need to migrate it to it.
-        if matches!(rw, RWFlags::RD | RWFlags::RW) && !valid_on.contains(&dev_entity) {
+        // If the content isn't valid on dev we need to migrate it to it. This includes write only
+        // accesses, as those might not overwrite the entire resource.
+        if !valid_on.contains(&dev_entity) {
             // valid_on is a vec with at least one element, so this call won't panic.
             let entity = Self::get_best_valid_entity_for_transfer(&valid_on);
 
@@ -291,7 +294,7 @@ impl ResourceAllocation {
                 let bx = pipe_box {
                     width: from_res.width() as i32,
                     height: from_res.height() as i32,
-                    depth: from_res.depth() as i16,
+                    depth: from_res.num_layers() as i16,
                     ..Default::default()
                 };
 
@@ -305,7 +308,7 @@ impl ResourceAllocation {
                 let bx = pipe_box {
                     width: to_res.width() as i32,
                     height: to_res.height() as i32,
-                    depth: to_res.depth() as i16,
+                    depth: to_res.num_layers() as i16,
                     ..Default::default()
                 };
 
@@ -629,9 +632,10 @@ pub struct MemBase {
     pub mem_type: cl_mem_object_type,
     pub flags: cl_mem_flags,
     pub size: usize,
-    pub props: Properties<cl_mem_properties>,
+    pub props: MultiValProperties<cl_mem_properties>,
     pub cbs: Mutex<Vec<MemCB>>,
     pub gl_obj: Option<GLObject>,
+    pub imported: bool,
     alloc: Allocation,
 }
 
@@ -778,7 +782,7 @@ fn sw_copy(
 ) {
     let pixel_size = pixel_size as usize;
     for z in 0..region[2] {
-        if src_row_pitch == dst_row_pitch && region[1] * pixel_size == src_row_pitch {
+        if src_row_pitch == dst_row_pitch && region[0] * pixel_size == src_row_pitch {
             unsafe {
                 ptr::copy(
                     src.byte_add(
@@ -816,12 +820,10 @@ impl MemBase {
         flags: cl_mem_flags,
         size: usize,
         mut host_ptr: *mut c_void,
-        props: Properties<cl_mem_properties>,
+        props: MultiValProperties<cl_mem_properties>,
+        handle: Option<FenceFd>,
     ) -> CLResult<Arc<Buffer>> {
-        let bda = props
-            .get(&CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT.into())
-            .copied()
-            == Some(CL_TRUE.into());
+        let bda = props.get(CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT.into()) == Some(&[CL_TRUE.into()]);
 
         // if it's a SVM host ptr, we just use the already allocated resource if it exists, because
         // this is actually mandated by the spec. The size requirement will be checked inside the
@@ -834,18 +836,23 @@ impl MemBase {
         //   valid non-zero buffer object as long as the size argument is no larger than the size
         //   argument passed in the original clSVMAlloc call. The new buffer object returned has the
         //   shared memory as the underlying storage.
-        let svm = bit_check(flags, CL_MEM_USE_HOST_PTR)
+        let svm = flags
+            .are_any_bits_set(CL_MEM_USE_HOST_PTR)
             .then(|| context.get_svm_alloc(host_ptr as usize))
             .flatten();
 
+        let imported = handle.is_some();
         let alloc = if let Some((svm_ptr, ref svm_alloc)) = svm {
             // SAFETY: svm_ptr is the base of the allocation host_ptr points into.
             let offset = unsafe { host_ptr.byte_offset_from(svm_ptr) } as usize;
             Allocation::new_svm(Arc::clone(svm_alloc), offset)
+        } else if let Some(handle) = handle {
+            let buffer = context.import_dma_buf_buffer(handle, size)?;
+            Allocation::new(buffer, 0, ptr::null_mut())
         } else {
-            let res_type = if bit_check(flags, CL_MEM_ALLOC_HOST_PTR) {
+            let res_type = if flags.are_any_bits_set(CL_MEM_ALLOC_HOST_PTR) {
                 ResourceType::Staging
-            } else if bit_check(flags, CL_MEM_IMMUTABLE_EXT) {
+            } else if flags.are_any_bits_set(CL_MEM_IMMUTABLE_EXT) {
                 ResourceType::Immutable
             } else {
                 ResourceType::Normal
@@ -854,13 +861,13 @@ impl MemBase {
             let buffer = context.create_buffer(
                 size,
                 host_ptr,
-                bit_check(flags, CL_MEM_COPY_HOST_PTR),
+                flags.are_any_bits_set(CL_MEM_COPY_HOST_PTR),
                 bda,
                 res_type,
             )?;
 
             // We can only keep the host_ptr when `CL_MEM_USE_HOST_PTR` is set.
-            if !bit_check(flags, CL_MEM_USE_HOST_PTR) {
+            if flags.are_no_bits_set(CL_MEM_USE_HOST_PTR) {
                 host_ptr = ptr::null_mut()
             }
 
@@ -900,6 +907,7 @@ impl MemBase {
                 props: props,
                 gl_obj: None,
                 cbs: Mutex::new(Vec::new()),
+                imported: imported,
                 alloc: alloc,
             },
             address: addresses,
@@ -934,9 +942,10 @@ impl MemBase {
                 mem_type: CL_MEM_OBJECT_BUFFER,
                 flags: flags,
                 size: size,
-                props: Properties::default(),
+                props: MultiValProperties::default(),
                 gl_obj: None,
                 cbs: Mutex::new(Vec::new()),
+                imported: parent.imported,
                 alloc: Allocation::new_sub(Mem::Buffer(parent), offset),
             },
             address: address,
@@ -952,7 +961,8 @@ impl MemBase {
         mut image_desc: cl_image_desc,
         image_elem_size: u8,
         mut host_ptr: *mut c_void,
-        props: Properties<cl_mem_properties>,
+        props: MultiValProperties<cl_mem_properties>,
+        handle: Option<FenceFd>,
     ) -> CLResult<Arc<Image>> {
         // we have to sanitize the image_desc a little for internal use
         let api_image_desc = image_desc;
@@ -968,22 +978,26 @@ impl MemBase {
             image_desc.image_array_size = 1;
         }
 
-        let res_type = if bit_check(flags, CL_MEM_ALLOC_HOST_PTR) {
+        let res_type = if flags.are_any_bits_set(CL_MEM_ALLOC_HOST_PTR) {
             ResourceType::Staging
-        } else if bit_check(flags, CL_MEM_IMMUTABLE_EXT) {
+        } else if flags.are_any_bits_set(CL_MEM_IMMUTABLE_EXT) {
             ResourceType::Immutable
         } else {
             ResourceType::Normal
         };
 
+        let imported = handle.is_some();
         let alloc = if let Some(parent) = parent {
             Allocation::new_sub(parent, 0)
+        } else if let Some(handle) = handle {
+            let image = context.import_dma_buf_image(handle, &image_desc, image_format)?;
+            Allocation::new(image, 0, ptr::null_mut())
         } else {
             let mut texture = context.create_texture(
                 &image_desc,
                 image_format,
                 host_ptr,
-                bit_check(flags, CL_MEM_COPY_HOST_PTR),
+                flags.are_any_bits_set(CL_MEM_COPY_HOST_PTR),
                 res_type,
             );
 
@@ -994,13 +1008,13 @@ impl MemBase {
                     &image_desc,
                     image_format,
                     host_ptr,
-                    bit_check(flags, CL_MEM_COPY_HOST_PTR),
+                    flags.are_any_bits_set(CL_MEM_COPY_HOST_PTR),
                     ResourceType::Normal,
                 )
             }
 
             // We can only keep the host_ptr when `CL_MEM_USE_HOST_PTR` is set.
-            if !bit_check(flags, CL_MEM_USE_HOST_PTR) {
+            if flags.are_no_bits_set(CL_MEM_USE_HOST_PTR) {
                 host_ptr = ptr::null_mut()
             }
 
@@ -1018,6 +1032,7 @@ impl MemBase {
                 props: props,
                 gl_obj: None,
                 cbs: Mutex::new(Vec::new()),
+                imported: imported,
                 alloc: alloc,
             },
             image_format: *image_format,
@@ -1115,12 +1130,15 @@ impl MemBase {
             mem_type: mem_type,
             flags: flags,
             size: gl_mem_props.size(),
-            props: Properties::default(),
+            props: MultiValProperties::default(),
             gl_obj: Some(GLObject {
                 props: export_in,
                 shadow_map: shadow_map,
             }),
             cbs: Mutex::new(Vec::new()),
+            // We set this to false for GL imported resources, because they have different API
+            // semantics.
+            imported: false,
             alloc: Allocation::new(texture, gl_mem_props.offset as usize, ptr::null_mut()),
         };
 
@@ -1170,7 +1188,7 @@ impl MemBase {
         self.context
             .find_svm_alloc(self.host_ptr() as usize)
             .is_some()
-            && bit_check(self.flags, CL_MEM_USE_HOST_PTR)
+            && self.flags.are_any_bits_set(CL_MEM_USE_HOST_PTR)
     }
 
     pub fn get_res_for_access(
@@ -1274,10 +1292,10 @@ impl Buffer {
         let src_res = self.get_res_for_access(ctx, RWFlags::RD)?;
 
         let dst_offset = CLVec::calc_offset(dst_origin, [1, dst_row_pitch, dst_slice_pitch]);
-        let mut dst_offset = self.apply_offset(dst_offset)?;
+        let mut dst_offset = dst.apply_offset(dst_offset)?;
         let dst_res = dst.get_res_for_access(ctx, RWFlags::WR)?;
 
-        if src_row_pitch == dst_row_pitch && region[1] == src_row_pitch {
+        if src_row_pitch == dst_row_pitch && region[0] == src_row_pitch {
             let slice_size = (region[0] * region[1]).try_into_with_err(CL_OUT_OF_RESOURCES)?;
             for _ in 0..region[2] {
                 ctx.resource_copy_buffer(
@@ -1651,7 +1669,7 @@ impl Buffer {
         let mut dst_offset = self.apply_offset(dst_offset)?;
         let dst_res = self.get_res_for_access(ctx, RWFlags::WR)?;
 
-        if src_row_pitch == dst_row_pitch && region[1] == src_row_pitch {
+        if src_row_pitch == dst_row_pitch && region[0] == src_row_pitch {
             let slice_size = (region[0] * region[1]).try_into_with_err(CL_OUT_OF_RESOURCES)?;
             for _ in 0..region[2] {
                 ctx.buffer_subdata(dst_res, dst_offset as u32, src, slice_size);

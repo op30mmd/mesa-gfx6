@@ -12,14 +12,15 @@ use crate::foldable::{FoldData, Foldable};
 use crate::ir::*;
 use crate::model::{Model, model_for_gpu_id};
 use crate::ops::*;
+use crate::parallel_copy::ParallelCopy;
 use crate::ssa_value::{AllocSSA, SSAValueAllocator};
 use crate::swizzle::{AsmSwizzleWiden, SwizzleByte, SwizzleWord};
 use acorn::Acorn;
 use compiler::cfg::CFGBuilder;
-use compiler::enum_as_u8::EnumAsU8;
 use compiler::float16::F16;
 use kraid_hw_runner::{HwError, InvocationInfo, TestRunner};
 use mesa_util::bitview::BitViewable;
+use mesa_util::enum_as_u8::EnumAsU8;
 use rustc_hash::FxBuildHasher;
 
 /// Enables libpanfrost_decode logs for debugging purposes.
@@ -96,7 +97,7 @@ static F32_CURATED: &[f32] = &[
 static F16_CURATED: &[F16] = &[
     // Trivial values
     F16::ZERO,
-    F16::from_bits(0x3C00), // 1.0
+    F16::ONE,
     F16::from_bits(0x3800), // 0.5
     F16::from_bits(0x4000), // 2.0
     F16::from_bits(0x4800), // 8.0
@@ -307,7 +308,7 @@ pub struct TestShaderBuilder<'a> {
     ssa_alloc: SSAValueAllocator,
     start_block: BasicBlock,
     data_addr: SrcRef,
-    max_data_offset: u16,
+    max_data_addr: u16,
 }
 
 const WARP_SIZE: u32 = 16;
@@ -367,14 +368,15 @@ impl<'a> TestShaderBuilder<'a> {
             ssa_alloc,
             start_block,
             data_addr: data_addr.into(),
-            max_data_offset: 0,
+            max_data_addr: 0,
         }
     }
 
     pub fn ld_test_data(&mut self, offset: u16, bits: u8) -> SSARef {
         let dst = self.alloc_ref(bits.into());
 
-        self.max_data_offset = self.max_data_offset.max(offset);
+        self.max_data_addr =
+            self.max_data_addr.max(offset + u16::from(bits / 8));
 
         self.push_op(OpLoad {
             dst: dst.clone().into(),
@@ -389,7 +391,8 @@ impl<'a> TestShaderBuilder<'a> {
     }
 
     pub fn st_test_data(&mut self, offset: u16, data: SSARef) {
-        self.max_data_offset = self.max_data_offset.max(offset);
+        self.max_data_addr =
+            self.max_data_addr.max(offset + u16::from(data.bytes()));
 
         self.push_op(OpStore {
             src_type: DataType::get(1, NumericType::Integer, data.bytes() * 8),
@@ -409,7 +412,7 @@ impl<'a> TestShaderBuilder<'a> {
             info,
             ssa_alloc,
             mut start_block,
-            max_data_offset,
+            max_data_addr,
             ..
         } = self;
 
@@ -421,12 +424,18 @@ impl<'a> TestShaderBuilder<'a> {
             CFGBuilder::new();
         cfg.add_node(start_block.label, start_block);
 
-        let mut s = Shader {
-            model,
+        let entrypoint = Function {
+            is_entrypoint: true,
+            name: "main".to_string(),
+            blocks: cfg.as_cfg(false),
             ssa_alloc,
             phi_alloc: Default::default(),
-            blocks: cfg.as_cfg(false),
+        };
+
+        let mut s = Shader {
+            model,
             info,
+            functions: vec![entrypoint],
             constant_pool: Default::default(),
         };
         s.validate();
@@ -438,7 +447,8 @@ impl<'a> TestShaderBuilder<'a> {
         pass!(s.lower_mkvec_swz());
         pass!(s.opt_dce());
         pass!(s.lower_small_constants());
-        pass!(s.legalize());
+        pass!(s.legalize_early());
+        pass!(s.legalize_late());
         pass!(s.assign_registers());
         pass!(s.lower_copy());
         pass!(s.assign_message_slots());
@@ -447,7 +457,7 @@ impl<'a> TestShaderBuilder<'a> {
 
         CompiledTestCase {
             code: bin,
-            max_data_offset,
+            max_data_addr,
             // ABI: we always load the CB0 args at offset 0 for now
             fau_args_offset: 0,
             info: s.info,
@@ -488,7 +498,7 @@ pub struct RawTestShaderBuilder<'a> {
     info: ShaderInfo,
     start_block: BasicBlock,
     data_addr: RegRef,
-    max_data_offset: u16,
+    max_data_addr: u16,
 }
 
 impl<'a> RawTestShaderBuilder<'a> {
@@ -540,13 +550,14 @@ impl<'a> RawTestShaderBuilder<'a> {
             info,
             start_block,
             data_addr,
-            max_data_offset: 0,
+            max_data_addr: 0,
         }
     }
 
     #[allow(dead_code)]
     pub fn ld_test_data_to(&mut self, dst: Dst, offset: u16, bits: u8) {
-        self.max_data_offset = self.max_data_offset.max(offset);
+        self.max_data_addr =
+            self.max_data_addr.max(offset + u16::from(bits / 8));
 
         let instr = self.push_op(OpLoad {
             dst,
@@ -561,7 +572,8 @@ impl<'a> RawTestShaderBuilder<'a> {
     }
 
     pub fn st_test_data(&mut self, offset: u16, data: RegRef) {
-        self.max_data_offset = self.max_data_offset.max(offset);
+        self.max_data_addr =
+            self.max_data_addr.max(offset + u16::from(data.bytes()));
 
         let instr = self.push_op(OpStore {
             src_type: DataType::get(1, NumericType::Integer, data.bytes() * 8),
@@ -585,7 +597,7 @@ impl<'a> RawTestShaderBuilder<'a> {
             mut b,
             info,
             mut start_block,
-            max_data_offset,
+            max_data_addr,
             ..
         } = self;
 
@@ -597,12 +609,18 @@ impl<'a> RawTestShaderBuilder<'a> {
             CFGBuilder::new();
         cfg.add_node(start_block.label, start_block);
 
-        let mut s = Shader {
-            model,
+        let entrypoint = Function {
+            is_entrypoint: true,
+            name: "main".to_string(),
+            blocks: cfg.as_cfg(false),
             ssa_alloc: Default::default(),
             phi_alloc: Default::default(),
-            blocks: cfg.as_cfg(false),
+        };
+
+        let mut s = Shader {
+            model,
             info,
+            functions: vec![entrypoint],
             constant_pool: Default::default(),
         };
 
@@ -616,7 +634,7 @@ impl<'a> RawTestShaderBuilder<'a> {
 
         CompiledTestCase {
             code: bin,
-            max_data_offset,
+            max_data_addr,
             // ABI: we always load the CB0 args at offset 0 for now
             fau_args_offset: 0,
             info: s.info,
@@ -662,7 +680,7 @@ struct CompiledTestCase {
     code: Vec<u32>,
     info: ShaderInfo,
     #[allow(dead_code)]
-    max_data_offset: u16,
+    max_data_addr: u16,
     fau_args_offset: usize,
 }
 
@@ -673,6 +691,10 @@ impl CompiledTestCase {
         data_stride: u32,
         invocations: u32,
     ) -> InvocationArgs<'a> {
+        let last_invoc = invocations.saturating_sub(1);
+        let last_offset = usize::try_from(last_invoc * data_stride).unwrap();
+        let last_addr = last_offset + usize::from(self.max_data_addr);
+        assert!(last_addr <= data.len(), "OOB data access");
         InvocationArgs(InvocationInfo {
             code: transmute_slice_to_u8(&self.code),
             fau: FAU_ONLY_ARGS,
@@ -690,6 +712,10 @@ impl CompiledTestCase {
         let invocations = data.len().try_into().expect("Too many invocations");
         let data_stride = size_of::<T>().try_into().unwrap();
         let data_raw = transmute_mut_slice_to_u8(data);
+        assert!(
+            u32::from(self.max_data_addr) <= data_stride,
+            "OOB data access"
+        );
         self.with_data_raw(data_raw, data_stride, invocations)
     }
 }
@@ -763,7 +789,7 @@ fn test_copy_warp() {
     // only copies the first half
     const HALF_READ_SIZE: usize = READ_SIZE / 2;
     for i in 0..data.len() {
-        data[i] = (i as u8) * 4 + 1;
+        data[i] = (i * 4 + 1) as u8;
     }
     data[READ_SIZE..].fill(0);
     let case = bin.with_data_raw(&mut data, 4, WARP_SIZE / 2);
@@ -789,7 +815,7 @@ fn test_copy_large() {
     const READ_SIZE: usize = 4 * (2 * WARP_SIZE) as usize;
     let mut data = [0u8; READ_SIZE * 2];
     for i in 0..READ_SIZE {
-        data[i] = (i as u8) * 4 + 1;
+        data[i] = (i * 4 + 1) as u8;
     }
     let case = bin.with_data_raw(&mut data, 4, 2 * WARP_SIZE);
 
@@ -873,6 +899,104 @@ fn test_ld_pka() {
     assert!(expected, "LD_PKA assumptions wrong for lanes: {failures:?}");
 }
 
+/// Test the bounds check of all ST_CHECKED widths
+/// A byte is written only if offset + i < bound, no fault otherwise
+#[test]
+fn test_st_checked() {
+    let run = RunSingleton::get();
+
+    if run.model.arch() < 12 {
+        println!("ST_CHECKED needs v12+, skipping");
+        return;
+    }
+
+    const SENTINEL: u8 = 0xA5;
+    const VALUE: [u32; 4] =
+        [0x1234_5678, 0x9ABC_DEF0, 0x0BAD_F00D, 0xCAFE_BABE];
+
+    // (offset, bound)
+    let cases: [(u32, u32); 7] = [
+        (6, 8),
+        (7, 8),
+        (8, 8),
+        (0, 0),
+        (0, 2),
+        (4, 16),
+        (0xFFFF_FFFE, 8),
+    ];
+
+    for bits in [8u8, 16, 24, 32, 48, 64, 96, 128] {
+        let bin = {
+            let mut b = RawTestShaderBuilder::new(&*run.model);
+            let addr = RegRef::new(2, RegRange::Regs(2));
+            let offset = RegRef::new(4, RegRange::Regs(1));
+            let bound = RegRef::new(5, RegRange::Regs(1));
+            let range = match bits {
+                8 => RegRange::Byte0,
+                16 => RegRange::Half0,
+                _ => RegRange::Regs(bits.div_ceil(32)),
+            };
+            let value = RegRef::new(6, range);
+
+            let instr = b.push_op(OpLeaPka {
+                dst: addr.into(),
+                offset: 0u32.into(),
+                handle: 0u32.into(),
+            });
+            instr.flow.set_msg_slot_idx(0);
+            instr.flow.set_wait_bit(FlowWaitBit::Slot0);
+
+            b.ld_test_data_to(offset.into(), 0, 32);
+            b.ld_test_data_to(bound.into(), 4, 32);
+
+            for w in 0..4u8 {
+                let reg = RegRef::new(6 + w, RegRange::Regs(1));
+                b.ld_test_data_to(reg.into(), 8 + 4 * u16::from(w), 32);
+            }
+
+            let instr = b.push_op(OpStChecked {
+                src_type: DataType::i(bits),
+                access: MemAccess::None,
+                data: value.into(),
+                addr: addr.into(),
+                offset: offset.into(),
+                bound: bound.into(),
+            });
+            instr.flow.set_msg_slot_idx(0);
+            instr.flow.set_wait_bit(FlowWaitBit::Slot0);
+
+            b.compile()
+        };
+
+        for (offset, bound) in cases {
+            let mut data =
+                [[offset, bound, VALUE[0], VALUE[1], VALUE[2], VALUE[3]]];
+            let mut buf = [SENTINEL; 32];
+            let res = {
+                let mut buffers: [&mut [u8]; 1] = [&mut buf];
+                let case = bin.with_data(&mut data).with_buffers(&mut buffers);
+                run.try_execute(case.0)
+            };
+
+            let mut expected = [SENTINEL; 32];
+            let value: Vec<u8> =
+                VALUE.iter().flat_map(|w| w.to_le_bytes()).collect();
+            for (i, byte) in value[..usize::from(bits / 8)].iter().enumerate() {
+                let pos = u64::from(offset) + i as u64;
+                if pos < u64::from(bound) && pos < 32 {
+                    expected[pos as usize] = *byte;
+                }
+            }
+
+            assert!(
+                res.is_ok(),
+                "I{bits} offset {offset} bound {bound}: {res:?}"
+            );
+            assert_eq!(buf, expected, "I{bits} offset {offset} bound {bound}");
+        }
+    }
+}
+
 /// Test lower_copy.rs
 #[test]
 fn test_lower_copy() {
@@ -925,18 +1049,183 @@ fn test_lower_copy() {
                 b.compile_with(|s| s.lower_copy())
             };
 
-            let mut data = [SOURCE, INIT_DST, 0xDEFDEFDE];
+            let mut data = [[SOURCE, INIT_DST, 0xDEFDEFDE]; 1];
             let case = bin.with_data(&mut data);
             run.execute(case);
 
             let expected = (INIT_DST & !mask) | (SOURCE & mask);
-            let got = data[2];
+            let got = data[0][2];
 
             assert_eq!(
                 expected, got,
                 "lane {lanes} expected {expected:08x} got {got:08x}"
             );
         }
+    }
+}
+
+#[test]
+fn test_parallel_copy() {
+    let run = RunSingleton::get();
+
+    const INIT_A: u32 = 0x89ABCDEF;
+    const INIT_B: u32 = 0x41424344;
+    const RANGES: &[RegRange] = &[
+        RegRange::Byte0,
+        RegRange::Byte1,
+        RegRange::Byte2,
+        RegRange::Byte3,
+        RegRange::Half0,
+        RegRange::Half1,
+        RegRange::Regs(1),
+    ];
+
+    for &range_a in RANGES {
+        for &range_b in RANGES {
+            // We want different ranges of the same size
+            if range_a.bytes() != range_b.bytes() {
+                continue;
+            }
+
+            let bin = {
+                let mut b = RawTestShaderBuilder::new(&*run.model);
+
+                let r2 = RegRef::new(2, RegRange::Regs(1));
+                b.ld_test_data_to(r2.into(), 0, 32);
+
+                let r3 = RegRef::new(3, RegRange::Regs(1));
+                b.ld_test_data_to(r3.into(), 4, 32);
+
+                let mut pcopy = ParallelCopy::new(&*run.model, false);
+
+                let r2_sub = RegRef::new(2, range_a);
+                let r3_sub = RegRef::new(3, range_b);
+
+                pcopy.add_copy(r2_sub.into(), r3_sub.into());
+                pcopy.add_copy(r3_sub.into(), r2_sub.into());
+
+                for instr in pcopy.into_instrs::<SSAValueAllocator>(None) {
+                    b.push_instr(instr);
+                }
+
+                b.st_test_data(8, r2);
+                b.st_test_data(12, r3);
+
+                b.compile()
+            };
+
+            let mut data = [[INIT_A, INIT_B, 0xDEFDEFDE, 0xDEFDEFDE]; 1];
+            let case = bin.with_data(&mut data);
+            run.execute(case);
+
+            let lanes_a = DstLanes::from(range_a);
+            let lanes_b = DstLanes::from(range_b);
+            let shift_a = lanes_a.as_byte_range().unwrap().start * 8;
+            let shift_b = lanes_b.as_byte_range().unwrap().start * 8;
+            let mask_a = lanes_a.u32_mask().unwrap();
+            let mask_b = lanes_b.u32_mask().unwrap();
+
+            let swap_data_a = (INIT_A & mask_a) >> shift_a;
+            let swap_data_b = (INIT_B & mask_b) >> shift_b;
+
+            let expected_a = (INIT_A & !mask_a) | (swap_data_b << shift_a);
+            let expected_b = (INIT_B & !mask_b) | (swap_data_a << shift_b);
+
+            let got_a = data[0][2];
+            let got_b = data[0][3];
+
+            assert_eq!(
+                expected_a, got_a,
+                "lane {lanes_a}, r2: expected {expected_a:08x} got {got_a:08x}"
+            );
+
+            assert_eq!(
+                expected_b, got_b,
+                "lane {lanes_b}, r3: expected {expected_b:08x} got {got_b:08x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_parallel_copy_mkvec() {
+    let run = RunSingleton::get();
+
+    const INIT: [u32; 4] = [0x89ABCDEF, 0x41424344, 0xDEFDEFDE, 0xDEFDEFDE];
+
+    // Each case is a list of (dst half, src half) copies. The halves are
+    // numbered across two registers:
+    //   dst 0..3 = r4.h0, r4.h1, r5.h0, r5.h1
+    //   src 0..3 = r2.h0, r2.h1, r3.h0, r3.h1
+    let mut cases: Vec<Vec<(u8, u8)>> = Vec::new();
+    for lo in 0..4 {
+        for hi in 0..4 {
+            cases.push(vec![(0, lo), (1, hi)]);
+        }
+    }
+    cases.push(vec![(0, 1), (1, 2), (2, 3), (3, 0)]);
+    cases.push(vec![(0, 3), (1, 0), (2, 1), (3, 1)]);
+
+    for case in cases {
+        let bin = {
+            let mut b = RawTestShaderBuilder::new(&*run.model);
+
+            for i in 0..4 {
+                let reg = RegRef::new(2 + i, RegRange::Regs(1));
+                b.ld_test_data_to(reg.into(), u16::from(i) * 4, 32);
+            }
+
+            let mut pcopy = ParallelCopy::new(&*run.model, false);
+            for &(dst_h, src_h) in &case {
+                let dst_b = (4 * 4) + u16::from(dst_h) * 2;
+                let src_b = (2 * 4) + u16::from(src_h) * 2;
+                pcopy.add_copy(
+                    RegRef::from_byte_range(dst_b..dst_b + 2).unwrap().into(),
+                    RegRef::from_byte_range(src_b..src_b + 2).unwrap().into(),
+                );
+            }
+
+            for instr in pcopy.into_instrs::<SSAValueAllocator>(None) {
+                if let Op::Copy(copy) = &instr.op {
+                    assert_ne!(copy.dst_type, DataType::I16, "{case:?}");
+                }
+                b.push_instr(instr);
+            }
+
+            b.st_test_data(8, RegRef::new(4, RegRange::Regs(1)));
+            b.st_test_data(12, RegRef::new(5, RegRange::Regs(1)));
+
+            b.compile_with(|s| s.lower_copy())
+        };
+
+        let mut data = [INIT; 1];
+        let exec = bin.with_data(&mut data);
+        run.execute(exec);
+
+        let src_half = |h: u8| {
+            let word = INIT[usize::from(h / 2)];
+            if h % 2 == 0 {
+                word & 0xffff
+            } else {
+                word >> 16
+            }
+        };
+        let mut expected = INIT;
+        for &(dst_h, src_h) in &case {
+            let w = 2 + usize::from(dst_h / 2);
+            let src = src_half(src_h);
+            if dst_h % 2 == 0 {
+                expected[w] = (expected[w] & 0xffff0000) | src;
+            } else {
+                expected[w] = (expected[w] & 0x0000ffff) | (src << 16);
+            }
+        }
+
+        assert_eq!(
+            expected[2..4],
+            data[0][2..4],
+            "copies (dst half, src half) {case:?}"
+        );
     }
 }
 
@@ -1207,6 +1496,79 @@ fn test_op_clz() {
 }
 
 #[test]
+fn test_op_cmp() {
+    const DATA_TYPES: &[DataType] = &[
+        DataType::V4S8,
+        DataType::V4U8,
+        DataType::V2F16,
+        DataType::V2S16,
+        DataType::V2U16,
+        DataType::F32,
+        DataType::S32,
+        DataType::U32,
+    ];
+
+    const CMP_OPS: &[CmpOp] = &[
+        CmpOp::Eq,
+        CmpOp::Gt,
+        CmpOp::Ge,
+        CmpOp::Ne,
+        CmpOp::Lt,
+        CmpOp::Le,
+        CmpOp::GtLt,
+        CmpOp::Total,
+    ];
+
+    const ACCUM_OPS: &[CmpAccumOp] =
+        &[CmpAccumOp::None, CmpAccumOp::And, CmpAccumOp::Or];
+
+    const RES_TYPES: &[CmpResultType] =
+        &[CmpResultType::I1, CmpResultType::F1, CmpResultType::M1];
+
+    let mut a = Acorn::new();
+    let run = RunSingleton::get();
+    for &src_type in DATA_TYPES {
+        // 8-bits are only supported in arch <= v10
+        if src_type.bits() == 8 && run.model.arch() > 10 {
+            continue;
+        }
+        for &cmp_op in CMP_OPS {
+            // GtLt and Total only exist for floats
+            if matches!(cmp_op, CmpOp::GtLt | CmpOp::Total)
+                && !src_type.is_float_type()
+            {
+                continue;
+            }
+            for &accum_op in ACCUM_OPS {
+                for &res_type in RES_TYPES {
+                    // No 8-bit floats
+                    if src_type.bits() == 8 && res_type == CmpResultType::F1 {
+                        continue;
+                    }
+
+                    let op = OpCmp {
+                        dst: DstRef::None.into(),
+                        src_type,
+                        res_type,
+                        cmp_op,
+                        srcs: [0_u32.into(), 0_u32.into()],
+                        accum: 0_u32.into(),
+                        accum_op,
+                    };
+                    // Accum is always treated as a bool so let's use 0-1
+                    // (otherwise it would always be true)
+                    let rng = |i, dt| match i {
+                        2 => a.get_u32() % 2,
+                        _ => sample_datatype(&mut a, dt),
+                    };
+                    test_foldable_op_with(op, Precision::Exact, rng);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_op_csel() {
     const DATA_TYPES: &[DataType] = &[
         DataType::S32,
@@ -1275,41 +1637,6 @@ fn test_op_f16_to_f32() {
         src: 0_u32.into(),
     };
     test_foldable_op(op, Precision::Ulp(0));
-}
-
-#[test]
-fn test_op_f32_to_f16() {
-    let run = RunSingleton::get();
-
-    // F32_TO_F16 only available from v11
-    if run.model.arch() < 11 {
-        return;
-    }
-
-    const ROUND_MODES: &[FRound] = &[
-        FRound::NearestEven,
-        FRound::Up,
-        FRound::Down,
-        FRound::TowardsZero,
-    ];
-
-    const CLAMP_MODES: &[FClamp] = &[
-        FClamp::None,
-        FClamp::ZeroToInf,
-        FClamp::NegOneToOne,
-        FClamp::ZeroToOne,
-    ];
-    for &round in ROUND_MODES {
-        for &clamp in CLAMP_MODES {
-            let op = OpF32ToF16 {
-                dst: DstRef::None.into(),
-                src: 0_u32.into(),
-                round,
-                clamp,
-            };
-            test_foldable_op(op, Precision::Ulp(0));
-        }
-    }
 }
 
 #[test]
@@ -1404,51 +1731,20 @@ fn test_op_fadd_lscale() {
 }
 
 #[test]
-fn test_op_fcmp() {
-    const DATA_TYPES: &[DataType] = &[DataType::F32, DataType::V2F16];
-
-    const CMP_OPS: &[CmpOp] = &[
-        CmpOp::Eq,
-        CmpOp::Gt,
-        CmpOp::Ge,
-        CmpOp::Ne,
-        CmpOp::Lt,
-        CmpOp::Le,
-        CmpOp::GtLt,
-        CmpOp::Total,
-    ];
-
-    const ACCUM_OPS: &[CmpAccumOp] =
-        &[CmpAccumOp::None, CmpAccumOp::And, CmpAccumOp::Or];
-
-    const RES_TYPES: &[CmpResultType] =
-        &[CmpResultType::I1, CmpResultType::F1, CmpResultType::M1];
-
+fn test_op_fcos_table() {
     let mut a = Acorn::new();
-    for &src_type in DATA_TYPES {
-        for &cmp_op in CMP_OPS {
-            for &accum_op in ACCUM_OPS {
-                for &res_type in RES_TYPES {
-                    let op = OpFCmp {
-                        dst: DstRef::None.into(),
-                        src_type,
-                        res_type,
-                        cmp_op,
-                        srcs: [0_u32.into(), 0_u32.into()],
-                        accum: 0_u32.into(),
-                        accum_op,
-                    };
-                    // Accum is always treated as a bool so let's use 0-1
-                    // (otherwise it would always be true)
-                    let rng = |i, dt| match i {
-                        2 => a.get_u32() % 2,
-                        _ => sample_datatype(&mut a, dt),
-                    };
-                    test_foldable_op_with(op, Precision::Exact, rng);
-                }
-            }
-        }
-    }
+    let rng = |_, _| match a.get_u32() % 4 {
+        0 => a.get_u32(),
+        1 => F32_CURATED[(a.get_u32() as usize) % F32_CURATED.len()].to_bits(),
+        _ => (a.get_u32() & 0x7F) | 0x49400000,
+    };
+
+    let op = OpFCosTable {
+        dst: DstRef::None.into(),
+        src: 0_u32.into(),
+        offset: false,
+    };
+    test_foldable_op_with(op, Precision::Exact, rng);
 }
 
 #[test]
@@ -1630,6 +1926,23 @@ fn test_op_frsq() {
 }
 
 #[test]
+fn test_op_fsin_table() {
+    let mut a = Acorn::new();
+    let rng = |_, _| match a.get_u32() % 4 {
+        0 => a.get_u32(),
+        1 => F32_CURATED[(a.get_u32() as usize) % F32_CURATED.len()].to_bits(),
+        _ => (a.get_u32() & 0x7F) | 0x49400000,
+    };
+
+    let op = OpFSinTable {
+        dst: DstRef::None.into(),
+        src: 0_u32.into(),
+        offset: false,
+    };
+    test_foldable_op_with(op, Precision::Exact, rng);
+}
+
+#[test]
 fn test_op_hadd() {
     let run = RunSingleton::get();
 
@@ -1770,69 +2083,6 @@ fn test_op_iadd() {
 }
 
 #[test]
-fn test_op_icmp() {
-    const DATA_TYPES: &[DataType] = &[
-        DataType::V4S8,
-        DataType::V4U8,
-        DataType::V2S16,
-        DataType::V2U16,
-        DataType::S32,
-        DataType::U32,
-    ];
-
-    const CMP_OPS: &[CmpOp] = &[
-        CmpOp::Eq,
-        CmpOp::Gt,
-        CmpOp::Ge,
-        CmpOp::Ne,
-        CmpOp::Lt,
-        CmpOp::Le,
-    ];
-
-    const ACCUM_OPS: &[CmpAccumOp] =
-        &[CmpAccumOp::None, CmpAccumOp::And, CmpAccumOp::Or];
-
-    const RES_TYPES: &[CmpResultType] =
-        &[CmpResultType::I1, CmpResultType::F1, CmpResultType::M1];
-
-    let mut a = Acorn::new();
-    let run = RunSingleton::get();
-    for &src_type in DATA_TYPES {
-        // 8-bits are only supported in arch <= v10
-        if src_type.bits() == 8 && run.model.arch() > 10 {
-            continue;
-        }
-        for &cmp_op in CMP_OPS {
-            for &accum_op in ACCUM_OPS {
-                for &res_type in RES_TYPES {
-                    // No 8-bit floats
-                    if src_type.bits() == 8 && res_type == CmpResultType::F1 {
-                        continue;
-                    }
-
-                    let op = OpICmp {
-                        dst: DstRef::None.into(),
-                        src_type,
-                        res_type,
-                        cmp_op,
-                        srcs: [0_u32.into(), 0_u32.into()],
-                        accum: 0_u32.into(),
-                        accum_op,
-                    };
-                    // Accum is always treated as a bool so let's use 0-1
-                    // (otherwise it would always be true)
-                    let rng = |i, dt| match i {
-                        2 => a.get_u32() % 2,
-                        _ => sample_datatype(&mut a, dt),
-                    };
-                    test_foldable_op_with(op, Precision::Exact, rng);
-                }
-            }
-        }
-    }
-}
-
-#[test]
 fn test_op_icmp_multi() {
     const DATA_TYPES: &[DataType] = &[DataType::S32, DataType::U32];
 
@@ -1870,7 +2120,7 @@ fn test_op_icmp_multi() {
                 };
                 // Accum should be 0, 1, or -1
                 let rng = |i, dt| match i {
-                    2 => (a.get_u32() % 3) - 1,
+                    2 => (a.get_u32() % 3).wrapping_sub(1),
                     _ => sample_datatype(&mut a, dt),
                 };
                 test_foldable_op_with(op, Precision::Exact, rng);
@@ -1966,6 +2216,26 @@ fn test_op_imul() {
                 };
                 test_foldable_op(op, Precision::Exact);
             }
+        }
+    }
+}
+
+#[test]
+fn test_op_imul_src1_widen() {
+    const DATA_TYPES: &[DataType] = &[DataType::S32, DataType::U32];
+
+    for &dst_type in DATA_TYPES {
+        for half in [0, 1] {
+            let op = OpIMul {
+                dst: DstRef::None.into(),
+                dst_type,
+                saturate: false,
+                srcs: [
+                    0_u32.into(),
+                    Src::from(0_u32).swizzle(Swizzle::widen_hx(dst_type, half)),
+                ],
+            };
+            test_foldable_op(op, Precision::Exact);
         }
     }
 }
@@ -2300,53 +2570,6 @@ mod builder {
                 Precision::Ulp(3)
             };
             assert_f32_eq!(comp, res, prec, "flog2({input})");
-        }
-    }
-
-    #[test]
-    fn test_sin_cos() {
-        // Vulkan Environment for SPIR-V requires an absolute precision of 2^-11
-        // in the range [-PI, PI]
-        const RANGE: Range<f32> = -PI..PI;
-        let prec = Precision::Abs(2f32.powi(-11));
-
-        let run = RunSingleton::get();
-        let shader = {
-            let mut b = TestShaderBuilder::new(&*run.model);
-            let input = b.ld_test_data(0, 32);
-
-            let sin = b.alloc_ssa(32);
-            let cos = b.alloc_ssa(32);
-            b.fsincos_32_to(sin.into(), input.clone().into(), false);
-            b.fsincos_32_to(cos.into(), input.into(), true);
-
-            b.st_test_data(4, sin.into());
-            b.st_test_data(8, cos.into());
-
-            b.compile()
-        };
-
-        let mut data = Vec::new();
-        let mut rng = Acorn::new();
-        // Notable cases
-        for c in [0f32, PI, PI / 2.0, PI / 4.0, 2.0 * PI, f32::NAN] {
-            data.push([c.to_bits(), 0, 0]);
-        }
-        for _ in 0..1000 {
-            let x = sample_f32_range(&mut rng, RANGE);
-            data.push([x.to_bits(), 0, 0]);
-        }
-
-        let case = shader.with_data(&mut data);
-        run.execute(case);
-        for arr in data {
-            let [input, csin, ccos] = arr.map(f32::from_bits);
-            // Rust doesn't specify a precision, but Kraid tests are almost surely
-            // built with glibc, that should offer more precision what what we need
-            let (esin, ecos) = input.sin_cos();
-
-            assert_f32_eq!(esin, csin, prec, "sin({input})");
-            assert_f32_eq!(ecos, ccos, prec, "cos({input})");
         }
     }
 }

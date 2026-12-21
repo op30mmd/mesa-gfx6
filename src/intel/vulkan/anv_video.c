@@ -100,6 +100,8 @@ anv_video_patch_encode_session_parameters(struct anv_device *device, struct vk_v
          sps->log2_diff_max_min_luma_coding_block_size = 3;
          sps->log2_min_luma_transform_block_size_minus2 = 0;
          sps->log2_diff_max_min_luma_transform_block_size = 3;
+         sps->max_transform_hierarchy_depth_inter = 2;
+         sps->max_transform_hierarchy_depth_intra = 2;
 
          /* maxSubLayerCount = 1 */
          sps->sps_max_sub_layers_minus1 = 0;
@@ -115,8 +117,12 @@ anv_video_patch_encode_session_parameters(struct anv_device *device, struct vk_v
          /* maxTiles = 1x1 */
          pps->flags.tiles_enabled_flag = 0;
 
-         /* rateControlModes is DEFAULT|DISABLED only — no cu_qp_delta path */
-         pps->flags.cu_qp_delta_enabled_flag = 0;
+         /* VDEnc always drives per-CU QP (HuC BRC adjusts the frame QP through
+          * the CU QP delta path and PAK uses fractional QP), so cu_qp_delta
+          * must be signalled in the PPS, so enabling it here keeps them consistent.
+          */
+         pps->flags.cu_qp_delta_enabled_flag = 1;
+         pps->diff_cu_qp_delta_depth = 0;
 
          /* Set 0 where we don't advertise via stdSyntaxFlags */
          pps->flags.weighted_pred_flag = 0;
@@ -177,10 +183,29 @@ anv_CreateVideoSessionParametersKHR(VkDevice _device, const VkVideoSessionParame
    return VK_SUCCESS;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL
+anv_UpdateVideoSessionParametersKHR(VkDevice _device,
+                                    VkVideoSessionParametersKHR videoSessionParameters,
+                                    const VkVideoSessionParametersUpdateInfoKHR *pUpdateInfo)
+{
+   ANV_FROM_HANDLE(anv_device, device, _device);
+   VK_FROM_HANDLE(vk_video_session_parameters, params, videoSessionParameters);
+
+   VkResult result = vk_video_session_parameters_update(params, pUpdateInfo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   anv_video_patch_session_parameters(device, params);
+   return VK_SUCCESS;
+}
+
 static VkResult
 video_profile_supported(struct anv_physical_device *pdevice,
                   const VkVideoProfileInfoKHR *profile)
 {
+   if (!(pdevice->video_codec_ops & profile->videoCodecOperation))
+      return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+
    VkResult result = vk_video_is_profile_supported(profile);
    if (result != VK_SUCCESS)
       return result;
@@ -281,9 +306,6 @@ video_profile_supported(struct anv_physical_device *pdevice,
       const struct VkVideoEncodeAV1ProfileInfoKHR *av1_enc_profile =
          vk_find_struct_const(profile->pNext, VIDEO_ENCODE_AV1_PROFILE_INFO_KHR);
 
-      if (pdevice->info.verx10 != 125)
-         return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
-
       if (av1_enc_profile->stdProfile != STD_VIDEO_AV1_PROFILE_MAIN)
          return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
 
@@ -303,6 +325,12 @@ video_profile_supported(struct anv_physical_device *pdevice,
 
 #define ANV_AV1_REF_NAME_BIT(name) \
    (1u << (STD_VIDEO_AV1_REFERENCE_NAME_##name - STD_VIDEO_AV1_REFERENCE_NAME_LAST_FRAME))
+
+static bool
+anv_video_encode_brc_supported(const struct anv_physical_device *pdevice)
+{
+   return pdevice->info.ver >= 12 && pdevice->has_huc;
+}
 
 VkResult
 anv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
@@ -408,6 +436,16 @@ anv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
       enc_caps->flags = 0;
       enc_caps->rateControlModes = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DEFAULT_KHR |
                                    VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
+
+      if (((pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) ||
+           (pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) ||
+           (pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR)) &&
+            anv_video_encode_brc_supported(pdevice)) {
+         enc_caps->rateControlModes |= VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR |
+                                       VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR;
+         enc_caps->maxBitrate = 160000000;
+      }
+
       enc_caps->maxRateControlLayers = 1;
       enc_caps->maxQualityLevels = 1;
       enc_caps->encodeInputPictureGranularity.width = 32;
@@ -415,6 +453,28 @@ anv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
       enc_caps->supportedEncodeFeedbackFlags =
          VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BUFFER_OFFSET_BIT_KHR |
          VK_VIDEO_ENCODE_FEEDBACK_BITSTREAM_BYTES_WRITTEN_BIT_KHR;
+   }
+
+   struct VkVideoEncodeIntraRefreshCapabilitiesKHR *ir_caps =
+      (struct VkVideoEncodeIntraRefreshCapabilitiesKHR *)
+      vk_find_struct(pCapabilities->pNext, VIDEO_ENCODE_INTRA_REFRESH_CAPABILITIES_KHR);
+
+   if (ir_caps) {
+      if (anv_video_encode_intra_refresh_ops(pdevice) &
+          pVideoProfile->videoCodecOperation) {
+         ir_caps->intraRefreshModes = VK_VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_BASED_BIT_KHR |
+                                      VK_VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_ROW_BASED_BIT_KHR |
+                                      VK_VIDEO_ENCODE_INTRA_REFRESH_MODE_BLOCK_COLUMN_BASED_BIT_KHR;
+         ir_caps->maxIntraRefreshCycleDuration = 256;
+         ir_caps->maxIntraRefreshActiveReferencePictures = 1;
+         ir_caps->partitionIndependentIntraRefreshRegions = true;
+      } else {
+         ir_caps->intraRefreshModes = 0;
+         ir_caps->maxIntraRefreshCycleDuration = 0;
+         ir_caps->maxIntraRefreshActiveReferencePictures = 0;
+         ir_caps->partitionIndependentIntraRefreshRegions = false;
+      }
+      ir_caps->nonRectangularIntraRefreshRegions = false;
    }
 
    switch (pVideoProfile->videoCodecOperation) {
@@ -426,7 +486,8 @@ anv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
          ext->flags = VK_VIDEO_ENCODE_H264_CAPABILITY_HRD_COMPLIANCE_BIT_KHR |
                       VK_VIDEO_ENCODE_H264_CAPABILITY_PER_PICTURE_TYPE_MIN_MAX_QP_BIT_KHR;
          ext->maxLevelIdc = STD_VIDEO_H264_LEVEL_IDC_5_1;
-         ext->maxSliceCount = 1;
+         ext->maxSliceCount = pdevice->info.platform >= INTEL_PLATFORM_KBL ?
+                              ANV_VIDEO_H264_MAX_NUM_SLICES : 1;
          ext->maxPPictureL0ReferenceCount = 8;
          ext->maxBPictureL0ReferenceCount = 8;
          ext->maxL1ReferenceCount = 1;
@@ -466,7 +527,8 @@ anv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
          vk_find_struct(pCapabilities->pNext, VIDEO_ENCODE_H265_CAPABILITIES_KHR);
 
       if (ext) {
-         ext->flags = VK_VIDEO_ENCODE_H265_CAPABILITY_PER_PICTURE_TYPE_MIN_MAX_QP_BIT_KHR;
+         ext->flags = VK_VIDEO_ENCODE_H265_CAPABILITY_PER_PICTURE_TYPE_MIN_MAX_QP_BIT_KHR |
+                      VK_VIDEO_ENCODE_H265_CAPABILITY_MULTIPLE_SLICE_SEGMENTS_PER_TILE_BIT_KHR;
          ext->maxLevelIdc = STD_VIDEO_H265_LEVEL_IDC_5_1;
          ext->ctbSizes = VK_VIDEO_ENCODE_H265_CTB_SIZE_32_BIT_KHR |
                          VK_VIDEO_ENCODE_H265_CTB_SIZE_64_BIT_KHR;
@@ -479,7 +541,7 @@ anv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
          ext->maxL1ReferenceCount = 1;
          ext->minQp = 10;
          ext->maxQp = 51;
-         ext->maxSliceSegmentCount = 128;
+         ext->maxSliceSegmentCount = ANV_HUC_HEVC_BRC_MAX_NUM_SLICES;
          ext->maxTiles.width = 1;
          ext->maxTiles.height = 1;
          ext->maxSubLayerCount = 1;
@@ -587,19 +649,24 @@ anv_GetPhysicalDeviceVideoFormatPropertiesKHR(VkPhysicalDevice physicalDevice,
 
    const struct VkVideoProfileListInfoKHR *prof_list = (struct VkVideoProfileListInfoKHR *)
       vk_find_struct_const(pVideoFormatInfo->pNext, VIDEO_PROFILE_LIST_INFO_KHR);
+   const VkImageUsageFlags2CreateInfoKHR *usage_2_info =
+      vk_find_struct_const(pVideoFormatInfo->pNext, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
 
-   VkImageUsageFlags supportedImageUsage = pVideoFormatInfo->imageUsage;
-   VkImageCreateFlags supportedImageCreateFlags = 0;
+   const VkImageUsageFlags2KHR requested_usages = usage_2_info ?
+      usage_2_info->usage : pVideoFormatInfo->imageUsage;
 
-   if (pVideoFormatInfo->imageUsage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR ||
-       pVideoFormatInfo->imageUsage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR)
+   VkImageUsageFlags2KHR supportedImageUsage = requested_usages;
+   VkImageCreateFlags2KHR supportedImageCreateFlags = 0;
+
+   if ((requested_usages & VK_IMAGE_USAGE_2_VIDEO_DECODE_DST_BIT_KHR) ||
+       (requested_usages & VK_IMAGE_USAGE_2_VIDEO_ENCODE_SRC_BIT_KHR))
    {
-      supportedImageUsage |= (VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                              VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                              VK_IMAGE_USAGE_SAMPLED_BIT);
+      supportedImageUsage |= (VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR |
+                              VK_IMAGE_USAGE_2_TRANSFER_DST_BIT_KHR |
+                              VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR);
 
-      supportedImageCreateFlags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-                                  VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+      supportedImageCreateFlags = VK_IMAGE_CREATE_2_MUTABLE_FORMAT_BIT_KHR |
+                                  VK_IMAGE_CREATE_2_EXTENDED_USAGE_BIT_KHR;
 
    }
 
@@ -617,16 +684,16 @@ anv_GetPhysicalDeviceVideoFormatPropertiesKHR(VkPhysicalDevice physicalDevice,
          if (res != VK_SUCCESS)
             return res;
 
-         const VkImageUsageFlags dpb_output_coincide_usage =
-            VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
-            VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
+         const VkImageUsageFlags2KHR dpb_output_coincide_usage =
+            VK_IMAGE_USAGE_2_VIDEO_DECODE_DST_BIT_KHR |
+            VK_IMAGE_USAGE_2_VIDEO_DECODE_DPB_BIT_KHR;
 
          const bool decode_dpb_only =
-            (pVideoFormatInfo->imageUsage & dpb_output_coincide_usage) ==
-            VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
+            (requested_usages & dpb_output_coincide_usage) ==
+            VK_IMAGE_USAGE_2_VIDEO_DECODE_DPB_BIT_KHR;
          const bool decode_dst_only =
-            (pVideoFormatInfo->imageUsage & dpb_output_coincide_usage) ==
-            VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR;
+            (requested_usages & dpb_output_coincide_usage) ==
+            VK_IMAGE_USAGE_2_VIDEO_DECODE_DST_BIT_KHR;
 
          /* Decoder supports only
           * VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR.
@@ -636,23 +703,49 @@ anv_GetPhysicalDeviceVideoFormatPropertiesKHR(VkPhysicalDevice physicalDevice,
          if (decode_dpb_only || decode_dst_only)
             supportedImageUsage |= dpb_output_coincide_usage;
 
-         if (profile->lumaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR) {
-            vk_outarray_append_typed(VkVideoFormatPropertiesKHR, &out, p) {
-               p->format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
-               p->imageCreateFlags = supportedImageCreateFlags;
-               p->imageType = VK_IMAGE_TYPE_2D;
-               p->imageTiling = VK_IMAGE_TILING_OPTIMAL;
-               p->imageUsageFlags = supportedImageUsage;
-            }
-         }
+         VkImageTiling tilings[2];
+         unsigned num_tilings = 0;
+         tilings[num_tilings++] = VK_IMAGE_TILING_OPTIMAL;
+         if (supportedImageUsage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR)
+            tilings[num_tilings++] = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
 
-         if (profile->lumaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR) {
-            vk_outarray_append_typed(VkVideoFormatPropertiesKHR, &out, p) {
-               p->format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
-               p->imageCreateFlags = supportedImageCreateFlags;
-               p->imageType = VK_IMAGE_TYPE_2D;
-               p->imageTiling = VK_IMAGE_TILING_OPTIMAL;
-               p->imageUsageFlags = supportedImageUsage;
+         for (unsigned t = 0; t < num_tilings; t++) {
+            if (profile->lumaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR) {
+               vk_outarray_append_typed(VkVideoFormatPropertiesKHR, &out, p) {
+                  p->format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+                  p->imageCreateFlags = supportedImageCreateFlags;
+                  p->imageType = VK_IMAGE_TYPE_2D;
+                  p->imageTiling = tilings[t];
+                  p->imageUsageFlags = supportedImageUsage;
+
+                  VkImageCreateFlags2CreateInfoKHR *create_2 =
+                     vk_find_struct(p->pNext, IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR);
+                  if (create_2)
+                     create_2->flags = supportedImageCreateFlags;
+                  VkImageUsageFlags2CreateInfoKHR *flags_2 =
+                     vk_find_struct(p->pNext, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
+                  if (flags_2)
+                     flags_2->usage = supportedImageUsage;
+               }
+            }
+
+            if (profile->lumaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR) {
+               vk_outarray_append_typed(VkVideoFormatPropertiesKHR, &out, p) {
+                  p->format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+                  p->imageCreateFlags = supportedImageCreateFlags;
+                  p->imageType = VK_IMAGE_TYPE_2D;
+                  p->imageTiling = tilings[t];
+                  p->imageUsageFlags = supportedImageUsage;
+
+                  VkImageCreateFlags2CreateInfoKHR *create_2 =
+                     vk_find_struct(p->pNext, IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR);
+                  if (create_2)
+                     create_2->flags = supportedImageCreateFlags;
+                  VkImageUsageFlags2CreateInfoKHR *flags_2 =
+                  vk_find_struct(p->pNext, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
+                  if (flags_2)
+                     flags_2->usage = supportedImageUsage;
+               }
             }
          }
       }
@@ -745,11 +838,69 @@ get_h265_video_mem_size(struct anv_video_session *vid, uint32_t mem_idx)
          DIV_ROUND_UP(vid->vk.max_coded.width, ANV_MAX_H265_CTB_SIZE);
       return align64((uint64_t)width_in_max_lcu * 64 * 2 * 2, 4096);
    }
+   case ANV_VID_MEM_H265_VDENC_STATS_STREAMOUT:
+   case ANV_VID_MEM_H265_FRAME_STATS_STREAMOUT: {
+      uint32_t max_tiles = DIV_ROUND_UP(vid->vk.max_coded.width, 128) *
+                           DIV_ROUND_UP(vid->vk.max_coded.height, 128);
+      uint32_t per_tile = mem_idx == ANV_VID_MEM_H265_VDENC_STATS_STREAMOUT ? 1216 : 512;
+      return align64((uint64_t)per_tile * max_tiles, 4096);
+   }
+   case ANV_VID_MEM_H265_VDENC_TILE_ROW_STORE:
+      return align64((uint64_t)DIV_ROUND_UP(vid->vk.max_coded.width, 32) * 64 * 2, 4096);
+   case ANV_VID_MEM_H265_VDENC_CU_COUNT_STREAMOUT:
+   case ANV_VID_MEM_H265_MB_CODE: {
+      uint64_t num_lcu =
+         (uint64_t)DIV_ROUND_UP(vid->vk.max_coded.width, ANV_MAX_H265_CTB_SIZE) *
+         (DIV_ROUND_UP(vid->vk.max_coded.height, ANV_MAX_H265_CTB_SIZE) + 1);
+      if (mem_idx == ANV_VID_MEM_H265_VDENC_CU_COUNT_STREAMOUT)
+         return align64(num_lcu * 4, 4096);
+      return align64(2 * 4 * (num_lcu * 5 + num_lcu * 64 * 8), 4096);
+   }
+   case ANV_VID_MEM_H265_LCU_ILDB_STREAMOUT:
+      return 4096;
+   case ANV_VID_MEM_H265_LCU_BASE_ADDR:
+      return align64((uint64_t)DIV_ROUND_UP(vid->vk.max_coded.width, 16) *
+                     DIV_ROUND_UP(vid->vk.max_coded.height, 16) * 64, 4096);
    default:
       UNREACHABLE("unknown memory");
    }
 
    return size << 6;
+}
+
+static uint64_t
+get_brc_video_mem_size(struct anv_video_session *vid, uint32_t mem_idx)
+{
+   switch (mem_idx) {
+   case ANV_VID_MEM_BRC_HISTORY:
+      return align64(6080, 4096);
+   case ANV_VID_MEM_BRC_VDENC_STATS:
+      if (vid->vk.op & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR)
+         return 2 * align64(1216, 4096);
+      return align64(1216, 4096);
+   case ANV_VID_MEM_BRC_EXEC_SLB:
+      /* - gen12:  MFX_AVC_IMG_STATE(84) + VDENC_IMG_STATE(140) + BBE(4) = 228
+       * - gen125: MFX_AVC_IMG_STATE(84) + VDENC_CMD3(92) +
+       *           VDENC_AVC_IMG_STATE(80) + BBE(4) = 260
+       * Choose the worse one.
+       */
+      if (vid->vk.op & VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR)
+         return align64(260, 4096);
+      if (vid->vk.op & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR)
+         return 4096;
+      /* HEVC (HCP) slice layout, choose gen125 worst case. */
+      return align64(64 + 576 + 70 * 1152, 4096);
+   case ANV_VID_MEM_BRC_WP_DATA:
+      return 4 * 4096;
+   case ANV_VID_MEM_BRC_PAK_INFO:
+   case ANV_VID_MEM_BRC_PAK_STATS:
+   case ANV_VID_MEM_BRC_DEBUG:
+   case ANV_VID_MEM_BRC_PAK_MMIO_SEM:
+   case ANV_VID_MEM_BRC_HUC_ERR_SEM:
+      return 4096;
+   default:
+      UNREACHABLE("unknown brc memory");
+   }
 }
 
 static uint64_t
@@ -812,7 +963,27 @@ get_vp9_video_mem_size(struct anv_video_session *vid, uint32_t mem_idx)
 }
 
 static void
-get_h264_video_session_mem_reqs(struct anv_video_session *vid,
+get_brc_video_session_mem_reqs(struct anv_video_session *vid,
+                               struct __vk_outarray *base,
+                               uint32_t memory_types)
+{
+   vk_outarray(VkVideoSessionMemoryRequirementsKHR) *out = (void *)base;
+
+   for (unsigned i = ANV_VID_MEM_BRC_HISTORY; i < ANV_VID_MEM_BRC_MAX; i++) {
+      uint64_t size = get_brc_video_mem_size(vid, i);
+
+      vk_outarray_append_typed(VkVideoSessionMemoryRequirementsKHR, out, p) {
+         p->memoryBindIndex = i;
+         p->memoryRequirements.size = size;
+         p->memoryRequirements.alignment = 4096;
+         p->memoryRequirements.memoryTypeBits = memory_types;
+      }
+   }
+}
+
+static void
+get_h264_video_session_mem_reqs(struct anv_device *dev,
+                                struct anv_video_session *vid,
                                 VkVideoSessionMemoryRequirementsKHR *mem_reqs,
                                 uint32_t *pVideoSessionMemoryRequirementsCount,
                                 uint32_t memory_types)
@@ -833,10 +1004,16 @@ get_h264_video_session_mem_reqs(struct anv_video_session *vid,
          p->memoryRequirements.memoryTypeBits = memory_types;
       }
    }
+
+   if ((vid->vk.op & VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) &&
+        anv_video_encode_brc_supported(dev->physical)) {
+      get_brc_video_session_mem_reqs(vid, &out.base, memory_types);
+   }
 }
 
 static void
-get_h265_video_session_mem_reqs(struct anv_video_session *vid,
+get_h265_video_session_mem_reqs(struct anv_device *dev,
+                                struct anv_video_session *vid,
                                 VkVideoSessionMemoryRequirementsKHR *mem_reqs,
                                 uint32_t *pVideoSessionMemoryRequirementsCount,
                                 uint32_t memory_types)
@@ -860,6 +1037,11 @@ get_h265_video_session_mem_reqs(struct anv_video_session *vid,
          p->memoryRequirements.alignment = 4096;
          p->memoryRequirements.memoryTypeBits = memory_types;
       }
+   }
+
+   if ((vid->vk.op & VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) &&
+        anv_video_encode_brc_supported(dev->physical)) {
+      get_brc_video_session_mem_reqs(vid, &out.base, memory_types);
    }
 }
 
@@ -998,6 +1180,11 @@ get_av1_video_session_mem_reqs(struct anv_device *dev,
    uint32_t width_in_sb, height_in_sb;
    get_av1_sb_size(&width_in_sb, &height_in_sb);
 
+   bool brc = (vid->vk.op & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) &&
+              anv_video_encode_brc_supported(dev->physical);
+
+   assert(align(av1_cdf_max_num_bytes, 64) == ANV_AV1_CDF_TABLE_SIZE);
+
    uint32_t max_tile_width_sb = DIV_ROUND_UP(4096, 1 << (av1_max_mib_size_log2 + av1_mi_size_log2));
    uint32_t max_tile_cols = 16; /* TODO. get the profile to work this out */
 
@@ -1098,6 +1285,22 @@ get_av1_video_session_mem_reqs(struct anv_device *dev,
       case ANV_VID_MEM_AV1_ENCODE_TILE_BITSTREAM_ACCUM:
          buffer_size = 1;
          break;
+      case ANV_VID_MEM_AV1_BRC_PAK_INSERT_OUT:
+      case ANV_VID_MEM_AV1_BRC_DATA:
+         if (!brc)
+            continue;
+         buffer_size = 4096;
+         break;
+      case ANV_VID_MEM_AV1_BRC_CDF_TABLES:
+         if (!brc)
+            continue;
+         buffer_size = 4 * ANV_AV1_CDF_TABLE_SIZE;
+         break;
+      case ANV_VID_MEM_AV1_BRC_CDF_ACTIVE:
+         if (!brc)
+            continue;
+         buffer_size = ANV_AV1_CDF_TABLE_SIZE;
+         break;
       default:
          assert(0);
          break;
@@ -1108,6 +1311,10 @@ get_av1_video_session_mem_reqs(struct anv_device *dev,
       case ANV_VID_MEM_AV1_CDF_DEFAULTS_1:
       case ANV_VID_MEM_AV1_CDF_DEFAULTS_2:
       case ANV_VID_MEM_AV1_CDF_DEFAULTS_3:
+      case ANV_VID_MEM_AV1_BRC_PAK_INSERT_OUT:
+      case ANV_VID_MEM_AV1_BRC_CDF_TABLES:
+      case ANV_VID_MEM_AV1_BRC_CDF_ACTIVE:
+      case ANV_VID_MEM_AV1_BRC_DATA:
          break;
       default:
          buffer_size *= 64;
@@ -1120,6 +1327,9 @@ get_av1_video_session_mem_reqs(struct anv_device *dev,
          p->memoryRequirements.memoryTypeBits = memory_types;
       }
    }
+
+   if (brc)
+      get_brc_video_session_mem_reqs(vid, &out.base, memory_types);
 }
 
 VkResult
@@ -1139,14 +1349,14 @@ anv_GetVideoSessionMemoryRequirementsKHR(VkDevice _device,
    switch (vid->vk.op) {
    case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
    case VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR:
-      get_h264_video_session_mem_reqs(vid,
+      get_h264_video_session_mem_reqs(device, vid,
                                       mem_reqs,
                                       pVideoSessionMemoryRequirementsCount,
                                       memory_types);
       break;
    case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
    case VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR:
-      get_h265_video_session_mem_reqs(vid,
+      get_h265_video_session_mem_reqs(device, vid,
                                       mem_reqs,
                                       pVideoSessionMemoryRequirementsCount,
                                       memory_types);
@@ -1497,6 +1707,23 @@ anv_init_av1_cdf_tables(struct anv_cmd_buffer *cmd,
                           vid->vid_mem[ANV_VID_MEM_AV1_CDF_DEFAULTS_0 + i].size, NULL);
 
    }
+
+   struct anv_vid_mem *brc_cdf = &vid->vid_mem[ANV_VID_MEM_AV1_BRC_CDF_TABLES];
+
+   if (!(vid->vk.op & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) || !brc_cdf->mem)
+      return;
+
+   VkResult result = anv_device_map_bo(cmd->device, brc_cdf->mem->bo, brc_cdf->offset,
+                                       brc_cdf->size, NULL, &ptr);
+   if (result != VK_SUCCESS) {
+      anv_batch_set_error(&cmd->batch, result);
+      return;
+   }
+
+   for (unsigned i = 0; i < 4; i++)
+      init_all_av1_entry((uint16_t *)((uint8_t *)ptr + i * ANV_AV1_CDF_TABLE_SIZE), i);
+
+   anv_device_unmap_bo(cmd->device, brc_cdf->mem->bo, ptr, brc_cdf->size, NULL);
 }
 
 void

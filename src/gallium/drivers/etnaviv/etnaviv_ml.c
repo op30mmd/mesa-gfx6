@@ -247,6 +247,13 @@ recreate_tensor(struct etna_ml_subgraph *subgraph, unsigned idx, unsigned size)
 }
 
 static void
+resize_tensor(struct etna_ml_subgraph *subgraph, unsigned idx, unsigned size)
+{
+   struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, idx);
+   tensor->size = size;
+}
+
+static void
 dump_graph(struct list_head *etna_operations)
 {
    ML_DBG("\n");
@@ -305,11 +312,24 @@ add_bypass(const struct pipe_ml_operation *poperation, unsigned input_tensor,
 }
 
 static bool
-is_3d(struct pipe_tensor *tensor)
+is_nhwc_to_nchw(const unsigned perm[4])
 {
-   return tensor->dims[1] > 1 &&
-          tensor->dims[2] > 1 &&
-          tensor->dims[3] > 1;
+   return perm[0] == 0 && perm[1] == 3 && perm[2] == 1 && perm[3] == 2;
+}
+
+static bool
+is_nchw_to_nhwc(const unsigned perm[4])
+{
+   return perm[0] == 0 && perm[1] == 2 && perm[2] == 3 && perm[3] == 1;
+}
+
+static bool
+layout_affects_element_order(const struct pipe_tensor *tensor)
+{
+   unsigned pixels = tensor->dims[1] * tensor->dims[2];
+   unsigned channels = tensor->dims[3];
+
+   return pixels > 1 && channels > 1;
 }
 
 /** Tensor layout inference:
@@ -317,8 +337,9 @@ is_3d(struct pipe_tensor *tensor)
   * - Graph outputs are expected in NHWC order.
   * - Element-wise operations don't care about the layout.
   * - Other operations expect the tensors in NCHW order (if input_channels > 1) and their outputs are in NCHW order.
-  * - Implicit transposes and detransposes are the only operations that change channel order.
-  * - Explicit transposes and detransposes are ignored.
+  * - Implicit transposes and detransposes convert internal tensors as needed.
+  * - Explicit NHWC-to-NCHW transposes run when the input is still NHWC;
+  *   the other explicit layout conversions reuse the existing buffer.
   */
 
 static void
@@ -489,7 +510,6 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             break;
          }
          case PIPE_ML_OPERATION_TYPE_SUBTRACT: {
-            struct etna_operation *operation = calloc(1, sizeof(*operation));
             etna_ml_lower_add(subgraph, poperation, operation);
             operation->input_tensors[0] = input_tensors[0];
             operation->input_tensors[1] = input_tensors[1];
@@ -498,7 +518,16 @@ lower_operations(struct etna_ml_subgraph *subgraph,
             break;
          }
          case PIPE_ML_OPERATION_TYPE_TRANSPOSE: {
-            add_bypass(poperation, input_tensors[0], operation, etna_operations);
+            struct etna_ml_tensor *input = etna_ml_get_tensor(subgraph, input_tensors[0]);
+            if (is_nhwc_to_nchw(poperation->transpose.perm) &&
+                input->act_layout == ETNA_ML_LAYOUT_NHWC) {
+               etna_ml_lower_transpose(subgraph, poperation->input_tensors[0], operation);
+               operation->input_tensors[0] = input_tensors[0];
+               operation->output_tensors[0] = poperation->output_tensors[0]->index;
+               list_addtail(&operation->link, etna_operations);
+            } else {
+               add_bypass(poperation, input_tensors[0], operation, etna_operations);
+            }
             struct etna_ml_tensor *tensor = etna_ml_get_tensor(subgraph, operation->output_tensors[0]);
             tensor->act_layout = ETNA_ML_LAYOUT_NCHW;
             tensor->exp_layout = ETNA_ML_LAYOUT_NCHW;
@@ -519,7 +548,7 @@ lower_operations(struct etna_ml_subgraph *subgraph,
 
          ML_DBG("type %d i %d tensor %d layout %d == %d\n", poperation->type, i, poperation->output_tensors[i]->index, tensor->exp_layout, tensor->act_layout);
          if (!etna_ml_find_consumer(poperations, count, poperation->output_tensors[i]->index) &&
-             is_3d(poperation->output_tensors[i]) &&
+             layout_affects_element_order(poperation->output_tensors[i]) &&
              tensor->exp_layout != tensor->act_layout) {
             ML_DBG("Adding detranspose.\n");
             struct etna_operation *detranspose = calloc(1, sizeof(*detranspose));
@@ -560,6 +589,7 @@ lower_operations(struct etna_ml_subgraph *subgraph,
       } else if (operation->type == ETNA_JOB_TYPE_NN && operation->input_count > 1) { /* Add or Subtraction */
          recreate_tensor(subgraph, operation->input_tensors[0], operation->input_tensor_sizes[0] +
                                                                         operation->input_tensor_sizes[1]);
+         resize_tensor(subgraph, operation->input_tensors[0], operation->input_tensor_sizes[0]);
          reference_tensor_with_offset(subgraph,
                                       operation->input_tensors[0],
                                       operation->input_tensors[1],
@@ -616,7 +646,8 @@ count_tensors(const struct pipe_ml_operation *poperations,
          break;
       case PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED:
          tensor_count = MAX2(tensor_count, poperation->fcon.weight_tensor->index);
-         tensor_count = MAX2(tensor_count, poperation->fcon.bias_tensor->index);
+         if (poperation->fcon.bias_tensor)
+            tensor_count = MAX2(tensor_count, poperation->fcon.bias_tensor->index);
          break;
       case PIPE_ML_OPERATION_TYPE_PAD:
       case PIPE_ML_OPERATION_TYPE_SUBTRACT:
@@ -648,6 +679,12 @@ tensor_quantization_supported(struct pipe_tensor *tensor)
 }
 
 static bool
+tensor_element_size_supported(const struct pipe_tensor *tensor)
+{
+   return tensor->is_constant || tensor->type_size == 1;
+}
+
+static bool
 convolution_activation_supported(const struct pipe_ml_operation *operation)
 {
    const struct pipe_tensor *output = operation->output_tensors[0];
@@ -662,6 +699,16 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
 {
    bool supported = false;
 
+   for (unsigned i = 0; i < operation->input_count; i++) {
+      if (!tensor_element_size_supported(operation->input_tensors[i]))
+         return false;
+   }
+
+   for (unsigned i = 0; i < operation->output_count; i++) {
+      if (!tensor_element_size_supported(operation->output_tensors[i]))
+         return false;
+   }
+
    switch (operation->type) {
       case PIPE_ML_OPERATION_TYPE_CONVOLUTION: {
          struct pipe_tensor *input_tensor = operation->input_tensors[0];
@@ -669,8 +716,10 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
          struct pipe_tensor *bias_tensor = operation->conv.bias_tensor;
          struct pipe_tensor *output_tensor = operation->output_tensors[0];
 
-         // Dilation and per-axis quantization not yet implemented
-         if (tensor_quantization_supported(input_tensor) &&
+         // Dilation, per-axis quantization and missing biases not yet
+         // implemented
+         if (bias_tensor &&
+             tensor_quantization_supported(input_tensor) &&
              tensor_quantization_supported(weight_tensor) &&
              tensor_quantization_supported(bias_tensor) &&
              tensor_quantization_supported(output_tensor) &&
@@ -711,29 +760,24 @@ etna_ml_operation_supported(struct pipe_ml_device *pdevice,
          break;
       }
       case PIPE_ML_OPERATION_TYPE_PAD: {
-         supported = operation->pad.before_x <= 2 &&
-                     operation->pad.after_x <= 2 &&
-                     operation->pad.before_y <= 2 &&
-                     operation->pad.after_y <= 2 &&
-                     operation->pad.before_z <= 2 &&
-                     operation->pad.after_z <= 2;
+         supported = operation->pad.before_x <= 3 &&
+                     operation->pad.after_x <= 3 &&
+                     operation->pad.before_y <= 3 &&
+                     operation->pad.after_y <= 3 &&
+                     operation->pad.before_z <= 3 &&
+                     operation->pad.after_z <= 3;
          break;
       }
       case PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED: {
-         supported = operation->input_tensors[0]->dims[3] < 1280;
+         struct pipe_tensor *weight_tensor = operation->fcon.weight_tensor;
+
+         supported = operation->input_tensors[0]->dims[3] < 1280 &&
+                     tensor_quantization_supported(weight_tensor);
          break;
       }
       case PIPE_ML_OPERATION_TYPE_TRANSPOSE: {
-         if (operation->transpose.perm[0] == 0 &&
-             operation->transpose.perm[1] == 3 &&
-             operation->transpose.perm[2] == 1 &&
-             operation->transpose.perm[3] == 2)
-            supported = true;  /* Channels-last to channels-first */
-         if (operation->transpose.perm[0] == 0 &&
-             operation->transpose.perm[1] == 2 &&
-             operation->transpose.perm[2] == 3 &&
-             operation->transpose.perm[3] == 1)
-            supported = true;  /* Channels-first to channels-last */
+         supported = is_nhwc_to_nchw(operation->transpose.perm) ||
+                     is_nchw_to_nhwc(operation->transpose.perm);
          break;
       }
       case PIPE_ML_OPERATION_TYPE_RESHAPE:
@@ -923,7 +967,8 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
          }
          pipe_buffer_unmap(pctx, dst_transfer);
       } else {
-         pipe_buffer_write(pctx, tensor->resource, tensor->offset, tensor->size, inputs[i]);
+         pctx->buffer_subdata(pctx, tensor->resource, PIPE_MAP_DIRECTLY,
+                              tensor->offset, tensor->size, inputs[i]);
       }
    }
 
@@ -990,7 +1035,7 @@ etna_ml_subgraph_invoke(struct pipe_context *pctx, struct pipe_ml_subgraph *psub
          close_batch(pctx);
 
          if (DBG_ENABLED(ETNA_DBG_DUMP_SHADERS))
-            dump_buffer((uint8_t *)ctx->stream->buffer, "cmd", i, 0, 0, ctx->stream->offset * 4);
+            dump_buffer((uint8_t *)ctx->stream->cs.buffer, "cmd", i, 0, 0, ctx->stream->cs.offset * 4);
 
          pctx->flush(pctx, NULL, 0);
 

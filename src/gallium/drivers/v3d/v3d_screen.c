@@ -268,9 +268,15 @@ v3d_init_screen_caps(struct v3d_screen *screen)
         caps->texture_barrier = true;
         caps->polygon_offset_clamp = true;
         caps->texture_query_lod = true;
+        caps->texture_shadow_lod = true;
+        caps->demote_to_helper_invocation = true;
 
         caps->query_timestamp =
         caps->query_time_elapsed = screen->has_cpu_queue && screen->has_multisync;
+        /* We take timestamps on the CPU and the clocks on both Pi4 and Pi5
+         * run at 54MHz.
+         */
+        caps->timer_resolution = 19;
         caps->texture_sampler_independent = false;
 
         /* We can't enable this flag, because it results in load_ubo
@@ -294,6 +300,7 @@ v3d_init_screen_caps(struct v3d_screen *screen)
         caps->compute = screen->has_csd;
 
         caps->generate_mipmap = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_TFU);
+        caps->hw_clear_buffer_sizes = screen->has_tfu_ccol ? 1 | 2 | 4 | 8 | 16 : 0;
 
         caps->indep_blend_enable = true;
 
@@ -393,6 +400,7 @@ v3d_init_screen_caps(struct v3d_screen *screen)
         caps->robust_buffer_access_behavior = true;
 
         caps->sample_shading = true;
+        caps->fs_sample_variables = true;
 
         /* FIXME: same settings as v3dv, maybe put them in a common place. */
         if (screen->devinfo.ver >= 71) {
@@ -501,6 +509,19 @@ v3d_screen_is_format_supported(struct pipe_screen *pscreen,
                 return false;
         }
 
+        /* RGB32 has no TMU format of its own: it is only supported for
+         * texture buffers, sampled through an R32 view (see
+         * v3d_nir_lower_txf_buffer_rgb32.c).  It is not one of the image
+         * unit formats, so any shader image usage is rejected too.
+         */
+        if (v3d_format_is_rgb32(format)) {
+                if ((usage & PIPE_BIND_SAMPLER_VIEW) && target != PIPE_BUFFER)
+                        return false;
+
+                if (usage & PIPE_BIND_SHADER_IMAGE)
+                        return false;
+        }
+
         if ((usage & PIPE_BIND_SAMPLER_VIEW) &&
             !v3d_tex_format_supported(&screen->devinfo, format)) {
                 return false;
@@ -552,6 +573,7 @@ v3d_screen_get_compiler_options(struct pipe_screen *pscreen,
         static bool initialized = false;
         static nir_shader_compiler_options options = {
                 .compact_arrays = true,
+                .lower_image_offset_to_range_base = true,
                 .lower_uadd_sat = true,
                 .lower_usub_sat = true,
                 .lower_iadd_sat = true,
@@ -570,6 +592,8 @@ v3d_screen_get_compiler_options(struct pipe_screen *pscreen,
                 .lower_fmod = true,
                 .lower_pack_unorm_2x16 = true,
                 .lower_pack_snorm_2x16 = true,
+                .lower_unpack_unorm_2x16 = true,
+                .lower_unpack_snorm_2x16 = true,
                 .lower_pack_unorm_4x8 = true,
                 .lower_pack_snorm_4x8 = true,
                 .lower_unpack_unorm_4x8 = true,
@@ -623,7 +647,6 @@ v3d_screen_get_compiler_options(struct pipe_screen *pscreen,
                  */
                 .max_unroll_iterations = 16,
                 .max_samples = 4,
-                .force_indirect_unrolling_sampler = true,
                 .scalarize_ddx = true,
                 .max_varying_expression_cost = 4,
         };
@@ -791,6 +814,13 @@ v3d_screen_create(int fd, const struct pipe_screen_config *config,
         screen->fd = fd;
         screen->ro = ro;
 
+        const char *max_cache_size_str = os_get_option("V3D_MAX_BO_CACHE_SIZE");
+        if (max_cache_size_str == NULL)
+                screen->bo_cache.max_cache_size = V3D_DEFAULT_MAX_BO_CACHE_SIZE * 1024 * 1024;
+        else
+                screen->bo_cache.max_cache_size = atoll(max_cache_size_str) * 1024 * 1024;
+        screen->bo_cache.cache_count = 0;
+        screen->bo_cache.cache_size = 0;
         list_inithead(&screen->bo_cache.time_list);
         (void)mtx_init(&screen->bo_cache.lock, mtx_plain);
         (void)mtx_init(&screen->bo_handles_mutex, mtx_plain);
@@ -818,6 +848,11 @@ v3d_screen_create(int fd, const struct pipe_screen_config *config,
                 driCheckOption(config->options, nonmsaa_name, DRI_BOOL) &&
                 driQueryOptionb(config->options, nonmsaa_name);
 
+        const char *dual_color_name = "dual_color_blend_by_location";
+        screen->dual_color_blend_by_location =
+                driCheckOption(config->options, dual_color_name, DRI_BOOL) &&
+                driQueryOptionb(config->options, dual_color_name);
+
         screen->heap_memory_percent =
                 driQueryOptionf(config->options, "heap_memory_percent");
         if (screen->heap_memory_percent == OS_GPU_HEAP_SIZE_HEURISTIC)
@@ -831,6 +866,7 @@ v3d_screen_create(int fd, const struct pipe_screen_config *config,
         screen->has_perfmon = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_PERFMON);
         screen->has_cpu_queue = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_CPU_QUEUE);
         screen->has_multisync = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT);
+        screen->has_tfu_ccol = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_TFU_CCOL);
 
         v3d_fence_screen_init(screen);
 

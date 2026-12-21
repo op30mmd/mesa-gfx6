@@ -1,14 +1,14 @@
 // Copyright © 2022 Collabora, Ltd.
 // SPDX-License-Identifier: MIT
 
-use crate::api::{GetDebugFlags, DEBUG};
+use crate::api::{DEBUG, GetDebugFlags};
 use crate::ir::*;
 use crate::liveness::{BlockLiveness, Liveness, SimpleLiveness};
 
-use compiler::bitset::BitSet;
 use compiler::union_find::UnionFind;
+use mesa_util::bitset::BitSet;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
-use std::cmp::{max, min, Ordering};
+use std::cmp::{Ordering, max, min};
 
 struct KillSet {
     set: FxHashSet<SSAValue>,
@@ -1125,11 +1125,7 @@ impl AssignRegsBlock {
 
                 self.ra.free_killed(dsts_killed);
 
-                if del_copy {
-                    None
-                } else {
-                    Some(instr)
-                }
+                if del_copy { None } else { Some(instr) }
             }
             Op::Pin(_) | Op::Unpin(_) => {
                 assert!(instr.pred.is_true());
@@ -1226,11 +1222,7 @@ impl AssignRegsBlock {
                 self.ra.free_killed(dsts_killed);
 
                 pcopy.tmp = self.pcopy_tmp();
-                if pcopy.is_empty() {
-                    None
-                } else {
-                    Some(instr)
-                }
+                if pcopy.is_empty() { None } else { Some(instr) }
             }
             Op::RegOut(out) => {
                 for src in out.srcs.iter_mut() {
@@ -1419,7 +1411,7 @@ impl Shader<'_> {
         let f = &mut self.functions[0];
 
         // Convert to CSSA before we spill or assign registers
-        f.to_cssa();
+        f.convert_to_cssa();
 
         let mut live = SimpleLiveness::for_function(f);
         let mut max_live = live.calc_max_live(f);
@@ -1544,6 +1536,8 @@ impl Shader<'_> {
 
         for b_idx in 0..f.blocks.len() {
             let arb = &blocks[b_idx];
+
+            #[allow(clippy::unnecessary_to_owned)]
             for sb_idx in f.blocks.succ_indices(b_idx).to_vec() {
                 arb.second_pass(&blocks[sb_idx], &mut f.blocks[b_idx]);
             }

@@ -26,6 +26,13 @@
  */
 
 #include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#if defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+#endif
+
 #include "c11/threads.h"
 #include "util/hash_table.h"
 #include "util/simple_mtx.h"
@@ -35,11 +42,6 @@
 /*
  * This file checks for invalid IR indicating a bug somewhere in the compiler.
  */
-
-/* Since this file is just a pile of asserts, don't bother compiling it if
- * we're not building a debug build.
- */
-#ifndef NDEBUG
 
 typedef struct {
    void *mem_ctx;
@@ -93,13 +95,64 @@ typedef struct {
 
 static bool interactive;
 
-#if !DETECT_OS_WINDOWS
+#if DETECT_OS_WINDOWS
+#define STDERR_VT_MODE (ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+
+static HANDLE
+get_stderr_console(DWORD *mode)
+{
+   int fd = _fileno(stderr);
+   if (fd < 0 || !_isatty(fd))
+      return NULL;
+
+   HANDLE console = (HANDLE)_get_osfhandle(fd);
+   if (console == INVALID_HANDLE_VALUE || !GetConsoleMode(console, mode))
+      return NULL;
+
+   return console;
+}
+
+/* The console mode is shared with the whole process, so only enable VT
+ * processing while dumping and restore immediately afterwards.
+ */
+static HANDLE
+enable_stderr_vt_mode(DWORD *old_mode)
+{
+   HANDLE console = get_stderr_console(old_mode);
+   if (!console)
+      return NULL;
+
+   if ((*old_mode & STDERR_VT_MODE) == STDERR_VT_MODE)
+      return console;
+
+   if (!SetConsoleMode(console, *old_mode | STDERR_VT_MODE))
+      return NULL;
+
+   return console;
+}
+
+static void
+restore_stderr_console_mode(HANDLE console, DWORD old_mode)
+{
+   if (console && (old_mode & STDERR_VT_MODE) != STDERR_VT_MODE)
+      SetConsoleMode(console, old_mode);
+}
+#endif
+
 static void
 init_interactive(void)
 {
+#if DETECT_OS_WINDOWS
+   DWORD mode;
+   HANDLE console = enable_stderr_vt_mode(&mode);
+   if (!console)
+      return;
+   restore_stderr_console_mode(console, mode);
+   interactive = true;
+#else
    interactive = isatty(STDERR_FILENO);
-}
 #endif
+}
 
 static void
 log_error(validate_state *state, const char *cond, const char *file, int line)
@@ -615,6 +668,14 @@ validate_intrinsic_instr(nir_intrinsic_instr *instr, validate_state *state)
       validate_assert(state, glsl_get_bare_type(dst->type) ==
                                 glsl_get_bare_type(src->type));
       validate_assert(state, !nir_deref_mode_may_be(dst, nir_var_read_only_modes));
+
+      /* Copies get split in nir_builder when the deref is added so we should
+       * never see anything other than a vector or scalar type.  There may,
+       * however, be array wildcard derefs.
+       */
+      validate_assert(state, glsl_type_is_vector_or_scalar(dst->type));
+      validate_assert(state, glsl_type_is_vector_or_scalar(src->type));
+
       /* FIXME: now that we track if the var copies were lowered, it would be
        * good to validate here that no new copy derefs were added. Right now
        * we can't as there are some specific cases where copies are added even
@@ -682,6 +743,7 @@ validate_intrinsic_instr(nir_intrinsic_instr *instr, validate_state *state)
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_store_shared:
    case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
    case nir_intrinsic_store_scratch:
       /* These memory store operations must also have alignments */
       validate_assert(state,
@@ -1068,6 +1130,8 @@ validate_tex_src_texture_deref(nir_tex_instr *instr, validate_state *state,
    case nir_texop_query_levels:
    case nir_texop_fragment_mask_fetch_amd:
    case nir_texop_txf_ms_mcs_intel:
+   case nir_texop_txs_lod0_intel:
+   case nir_texop_resinfo_intel:
       validate_assert(state, nir_alu_type_get_base_type(instr->dest_type) == nir_type_int ||
                                 nir_alu_type_get_base_type(instr->dest_type) == nir_type_uint);
       break;
@@ -1110,7 +1174,8 @@ validate_tex_instr(nir_tex_instr *instr, validate_state *state)
          validate_assert(state, instr->op != nir_texop_tex &&
                                    instr->op != nir_texop_txb &&
                                    instr->op != nir_texop_txd &&
-                                   instr->op != nir_texop_lod);
+                                   instr->op != nir_texop_lod &&
+                                   instr->op != nir_texop_fragment_mask_fetch_amd);
          break;
 
       case nir_tex_src_ddx:
@@ -1167,12 +1232,15 @@ validate_tex_instr(nir_tex_instr *instr, validate_state *state)
          validate_assert(state, instr->op == nir_texop_box_filter_qcom);
          break;
 
+      case nir_tex_src_ms_index:
+         validate_assert(state, instr->op != nir_texop_fragment_mask_fetch_amd);
+         break;
+
       case nir_tex_src_coord:
       case nir_tex_src_ref_coord:
       case nir_tex_src_projector:
       case nir_tex_src_offset:
       case nir_tex_src_min_lod:
-      case nir_tex_src_ms_index:
       case nir_tex_src_texture_offset:
       case nir_tex_src_sampler_offset:
       case nir_tex_src_plane:
@@ -1207,8 +1275,9 @@ validate_tex_instr(nir_tex_instr *instr, validate_state *state)
       validate_assert(state, instr->op == nir_texop_tg4);
 
    validate_def(&instr->def, state);
-   validate_assert(state, instr->def.num_components ==
-                             nir_tex_instr_dest_size(instr));
+   unsigned dest_size = nir_tex_instr_dest_size(instr);
+   /* A zero size means variable number of components */
+   validate_assert(state, instr->def.num_components == dest_size || dest_size == 0);
 
    unsigned bit_size = nir_alu_type_get_type_size(instr->dest_type);
    validate_assert(state,
@@ -1657,6 +1726,21 @@ validate_block(nir_block *block, validate_state *state)
          }
       }
    }
+
+   nir_block *expected_cf_tree_next, *expected_cf_tree_prev;
+   if (state->impl->structured) {
+      expected_cf_tree_next = nir_block_cf_tree_next_for_validation(block);
+      expected_cf_tree_prev = nir_block_cf_tree_prev_for_validation(block);
+   } else {
+      expected_cf_tree_next = (nir_block*) nir_cf_node_next(&block->cf_node);
+      expected_cf_tree_prev = (nir_block*) nir_cf_node_prev(&block->cf_node);
+   }
+   nir_block *actual_cf_tree_next
+      = exec_node_data_next(nir_block, block, cf_tree_order);
+   nir_block *actual_cf_tree_prev
+      = exec_node_data_prev(nir_block, block, cf_tree_order);
+   validate_assert(state, actual_cf_tree_next == expected_cf_tree_next);
+   validate_assert(state, actual_cf_tree_prev == expected_cf_tree_prev);
 }
 
 static void
@@ -2332,6 +2416,8 @@ validate_function_impl(nir_function_impl *impl, validate_state *state)
    state->impl = impl;
    state->parent_node = &impl->cf_node;
 
+   exec_list_validate(&impl->cf_tree_order);
+
    exec_list_validate(&impl->locals);
    nir_foreach_function_temp_variable(var, impl) {
       validate_var_decl(var, nir_var_function_temp, state);
@@ -2400,10 +2486,7 @@ static void
 init_validate_state(validate_state *state)
 {
    static struct util_once_flag once = UTIL_ONCE_FLAG_INIT;
-
-#if !DETECT_OS_WINDOWS
    util_call_once(&once, init_interactive);
-#endif
 
    state->mem_ctx = ralloc_context(NULL);
    state->ssa_defs_found = NULL;
@@ -2436,6 +2519,11 @@ dump_errors(validate_state *state, const char *when)
     */
    simple_mtx_lock(&fail_dump_mutex);
 
+#if DETECT_OS_WINDOWS
+   DWORD old_console_mode = 0;
+   HANDLE console = interactive ? enable_stderr_vt_mode(&old_console_mode) : NULL;
+#endif
+
    if (when) {
       fprintf(stderr, "NIR validation failed %s\n", when);
       fprintf(stderr, "%d errors:\n", _mesa_hash_table_num_entries(errors));
@@ -2455,11 +2543,36 @@ dump_errors(validate_state *state, const char *when)
    }
    fflush(stderr);
 
-   simple_mtx_unlock(&fail_dump_mutex);
+#if DETECT_OS_WINDOWS
+   restore_stderr_console_mode(console, old_console_mode);
+#endif
 
-   abort();
+   simple_mtx_unlock(&fail_dump_mutex);
 }
 
+bool
+nir_validate_function(nir_function *func, const char *when)
+{
+   validate_state state;
+   bool ret = true;
+
+   init_validate_state(&state);
+
+   state.shader = func->shader;
+
+   validate_function(func, &state);
+
+   if (_mesa_hash_table_num_entries(state.errors) > 0) {
+      dump_errors(&state, when);
+      ret = false;
+   }
+
+   destroy_validate_state(&state);
+
+   return ret;
+}
+
+#ifndef NDEBUG
 void
 nir_validate_shader(nir_shader *shader, const char *when)
 {
@@ -2483,15 +2596,16 @@ nir_validate_shader(nir_shader *shader, const char *when)
       nir_var_mem_global |
       nir_var_mem_push_const |
       nir_var_mem_constant |
-      nir_var_mem_pixel_local_in |
-      nir_var_mem_pixel_local_out |
-      nir_var_mem_pixel_local_inout |
+      nir_var_mem_pixel_local |
       nir_var_image |
       nir_var_resource_heap |
       nir_var_sampler_heap;
 
    if (mesa_shader_stage_is_callable(shader->info.stage))
-      valid_modes |= nir_var_shader_call_data;
+      valid_modes |= nir_var_shader_call_data_in | nir_var_shader_call_data_out;
+
+   if (shader->info.stage == MESA_SHADER_RAYGEN)
+      valid_modes |= nir_var_shader_call_data_out;
 
    if (shader->info.stage == MESA_SHADER_ANY_HIT ||
        shader->info.stage == MESA_SHADER_CLOSEST_HIT ||
@@ -2542,8 +2656,10 @@ nir_validate_shader(nir_shader *shader, const char *when)
    validate_assert(&state,
                    shader->info.min_subgroup_size <= shader->info.max_subgroup_size);
 
-   if (_mesa_hash_table_num_entries(state.errors) > 0)
+   if (_mesa_hash_table_num_entries(state.errors) > 0) {
       dump_errors(&state, when);
+      abort();
+   }
 
    destroy_validate_state(&state);
 }
@@ -2569,8 +2685,10 @@ nir_validate_ssa_dominance(nir_shader *shader, const char *when)
       validate_ssa_dominance(impl, &state);
    }
 
-   if (_mesa_hash_table_num_entries(state.errors) > 0)
+   if (_mesa_hash_table_num_entries(state.errors) > 0) {
       dump_errors(&state, when);
+      abort();
+   }
 
    destroy_validate_state(&state);
 }

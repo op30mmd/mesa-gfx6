@@ -45,12 +45,10 @@ struct u_vbuf;
 struct u_vbuf_caps {
    enum pipe_format format_translation[PIPE_FORMAT_COUNT];
 
-   /* Whether vertex fetches don't have to be 4-byte-aligned. */
-   /* TRUE if hardware supports it. */
-   unsigned attrib_4byte_unaligned:1;
-   /* Whether vertex fetches don't have to be element-aligned. */
-   /* TRUE if hardware supports it. */
-   unsigned attrib_element_unaligned:1;
+   /* Hardware vertex fetcher alignment limitation
+    * (enum pipe_vertex_input_alignment).
+    */
+   unsigned vertex_input_alignment:2;
 
    /* Whether the driver supports user vertex buffers. */
    unsigned user_vertex_buffers:1;
@@ -60,8 +58,9 @@ struct u_vbuf_caps {
 
    uint16_t supported_restart_modes;
    uint16_t supported_prim_modes;
-   bool fallback_always;
+   bool needs_fallback;
    bool fallback_only_for_user_vbuffers;
+   bool fallback_only_for_formats_and_prims;
    bool rewrite_ubyte_ibs;
    bool rewrite_restart_index;
 };
@@ -89,6 +88,12 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe,
                      const struct pipe_draw_indirect_info *indirect,
                      const struct pipe_draw_start_count_bias *draws,
                      unsigned num_draws);
+void u_vbuf_draw_vbo_primconvert(struct u_vbuf *mgr,
+                                 const struct pipe_draw_info *info,
+                                 unsigned drawid_offset,
+                                 const struct pipe_draw_indirect_info *indirect,
+                                 const struct pipe_draw_start_count_bias *draws,
+                                 unsigned num_draws);
 void u_vbuf_get_minmax_index(struct pipe_context *pipe,
                              const struct pipe_draw_info *info,
                              const struct pipe_draw_start_count_bias *draw,

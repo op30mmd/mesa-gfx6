@@ -68,16 +68,19 @@ static void si_create_compute_state_async(void *job, void *gdata, int thread_ind
          return;
       }
 
-      shader->config.rsrc1 = S_00B848_VGPRS(si_shader_encode_vgprs(shader)) |
-                             S_00B848_SGPRS(si_shader_encode_sgprs(shader)) |
+      shader->config.rsrc1 = S_00B848_SGPRS(si_shader_encode_sgprs(shader)) |
                              S_00B848_DX10_CLAMP(sscreen->info.gfx_level < GFX12) |
                              S_00B848_MEM_ORDERED(shader->config.mem_ordered) |
                              S_00B848_FLOAT_MODE(shader->config.float_mode) |
                              /* This is needed for CWSR, but it causes halts to work differently. */
                              S_00B848_PRIV(sscreen->info.gfx_level == GFX11);
 
-      shader->config.rsrc2 = S_00B84C_USER_SGPR(shader->info.cs_num_user_sgprs) |
-                             S_00B84C_SCRATCH_EN(shader->config.scratch_bytes_per_wave > 0) |
+      if (sscreen->info.gfx_level >= GFX13)
+         shader->config.rsrc1 |= S_00B848_VGPRS_GFX13(si_shader_encode_vgprs(shader));
+      else
+         shader->config.rsrc1 |= S_00B848_VGPRS_GFX6(si_shader_encode_vgprs(shader));
+
+      shader->config.rsrc2 = S_00B84C_SCRATCH_EN(shader->config.scratch_bytes_per_wave > 0) |
                              S_00B84C_TGID_X_EN(shader->info.uses_sysval_workgroup_id_x) |
                              S_00B84C_TGID_Y_EN(shader->info.uses_sysval_workgroup_id_y) |
                              S_00B84C_TGID_Z_EN(shader->info.uses_sysval_workgroup_id_z) |
@@ -85,15 +88,26 @@ static void si_create_compute_state_async(void *job, void *gdata, int thread_ind
                              S_00B84C_TIDIG_COMP_CNT(shader->info.uses_sysval_local_invocation_id_z
                                                         ? 2
                                                         : shader->info.uses_sysval_local_invocation_id_y ? 1 : 0) |
-                             S_00B84C_LDS_SIZE(ac_shader_encode_lds_size(shader->config.lds_size, sscreen->info.gfx_level, sel->stage));
+                             S_00B84C_LDS_SIZE(ac_shader_encode_lds_size(shader->config.lds_size,
+                                                                         sscreen->info.gfx_level,
+                                                                         sel->stage));
+      if (sscreen->info.gfx_level >= GFX13)
+         shader->config.rsrc2 |= S_00B84C_USER_SGPR_GFX13(shader->info.cs_num_user_sgprs);
+      else
+         shader->config.rsrc2 |= S_00B84C_USER_SGPR_GFX6(shader->info.cs_num_user_sgprs);
 
-      /* COMPUTE_PGM_RSRC3 is only present on GFX10+ and GFX940+. */
-      shader->config.rsrc3 = S_00B8A0_SHARED_VGPR_CNT(shader->config.num_shared_vgprs / 8);
+      /* COMPUTE_PGM_RSRC3 is only present on GFX10-12 and GFX940+. */
+      shader->config.rsrc3 = 0;
+      if (sscreen->info.gfx_level < GFX13)
+         shader->config.rsrc3 |= S_00B8A0_SHARED_VGPR_CNT(shader->config.num_shared_vgprs / 8);
 
-      if (sscreen->info.gfx_level >= GFX12)
+      if (sscreen->info.gfx_level >= GFX13) {
+         shader->config.rsrc3 |= S_00B88C_INST_PREF_SIZE(si_get_shader_prefetch_size(shader));
+      } else if (sscreen->info.gfx_level >= GFX12) {
          shader->config.rsrc3 |= S_00B8A0_INST_PREF_SIZE_GFX12(si_get_shader_prefetch_size(shader));
-      else if (sscreen->info.gfx_level >= GFX11)
+      } else if (sscreen->info.gfx_level >= GFX11) {
          shader->config.rsrc3 |= S_00B8A0_INST_PREF_SIZE_GFX11(si_get_shader_prefetch_size(shader));
+      }
 
       simple_mtx_lock(&sscreen->shader_cache_mutex);
       si_shader_cache_insert_shader(sscreen, ir_blake3_cache_key, shader, true);
@@ -186,13 +200,13 @@ static void si_bind_compute_state(struct pipe_context *ctx, void *state)
    sctx->compute_shaderbuf_sgprs_dirty = true;
    sctx->compute_image_sgprs_dirty = true;
 
-   if (unlikely((sctx->screen->debug_flags & DBG(SQTT)) && sctx->sqtt)) {
+   if (unlikely((sctx->screen->debug_flags & DBG(SQTT)) && sctx->sqtt.data)) {
       uint32_t pipeline_code_hash = _mesa_hash_data_with_seed(
          program->shader.binary.code_buffer,
          program->shader.binary.code_size,
          0);
 
-      if (!si_sqtt_pipeline_is_registered(sctx->sqtt, pipeline_code_hash)) {
+      if (!si_sqtt_pipeline_is_registered(sctx->sqtt.data, pipeline_code_hash)) {
          /* Short lived fake pipeline: we don't need to reupload the compute shaders,
           * as we do for the gfx ones so just create a temp pipeline to be able to
           * call si_sqtt_register_pipeline, and then drop it.
@@ -342,8 +356,11 @@ static bool si_switch_compute_shader(struct si_context *sctx, struct si_compute 
 
       if (!si_setup_compute_scratch_buffer(sctx->screen, shader,
                                            &sctx->compute_scratch_buffer,
-                                           sctx->max_seen_compute_scratch_bytes_per_wave))
+                                           sctx->max_seen_compute_scratch_bytes_per_wave)) {
+         if (!sctx->screen->info.has_scratch_base_registers)
+            simple_mtx_unlock(&shader->selector->mutex);
          return false;
+      }
 
       radeon_add_to_buffer_list(sctx, &sctx->gfx_cs, sctx->compute_scratch_buffer,
                                 RADEON_USAGE_READWRITE | RADEON_PRIO_SCRATCH_BUFFER);
@@ -366,10 +383,17 @@ static bool si_switch_compute_shader(struct si_context *sctx, struct si_compute 
                                     AC_TRACKED_COMPUTE_PGM_RSRC1, config->rsrc1);
       gfx12_opt_push_compute_sh_reg(R_00B84C_COMPUTE_PGM_RSRC2,
                                     AC_TRACKED_COMPUTE_PGM_RSRC2, rsrc2);
-      gfx12_opt_push_compute_sh_reg(R_00B8A0_COMPUTE_PGM_RSRC3,
-                                    AC_TRACKED_COMPUTE_PGM_RSRC3, config->rsrc3);
-      gfx12_opt_push_compute_sh_reg(R_00B860_COMPUTE_TMPRING_SIZE,
-                                    AC_TRACKED_COMPUTE_TMPRING_SIZE, sctx->compute_tmpring_size);
+      if (sctx->gfx_level >= GFX13) {
+         gfx12_opt_push_compute_sh_reg(R_00B88C_COMPUTE_PGM_RSRC3,
+                                       AC_TRACKED_COMPUTE_PGM_RSRC3, config->rsrc3);
+         gfx12_opt_push_compute_sh_reg(R_00B858_COMPUTE_TMPRING_SIZE,
+                                       AC_TRACKED_COMPUTE_TMPRING_SIZE, sctx->compute_tmpring_size);
+      } else {
+         gfx12_opt_push_compute_sh_reg(R_00B8A0_COMPUTE_PGM_RSRC3,
+                                       AC_TRACKED_COMPUTE_PGM_RSRC3, config->rsrc3);
+         gfx12_opt_push_compute_sh_reg(R_00B860_COMPUTE_TMPRING_SIZE,
+                                       AC_TRACKED_COMPUTE_TMPRING_SIZE, sctx->compute_tmpring_size);
+      }
       if (config->scratch_bytes_per_wave) {
          gfx12_opt_push_compute_sh_reg(R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO,
                                        AC_TRACKED_COMPUTE_DISPATCH_SCRATCH_BASE_LO,
@@ -379,6 +403,7 @@ static bool si_switch_compute_shader(struct si_context *sctx, struct si_compute 
                                        sctx->compute_scratch_buffer->gpu_address >> 40);
       }
    } else if (sctx->screen->info.has_set_sh_pairs_packed) {
+      assert(sctx->gfx_level <= GFX11_5);
       gfx11_push_compute_sh_reg(R_00B830_COMPUTE_PGM_LO, shader_va >> 8);
       gfx11_opt_push_compute_sh_reg(R_00B848_COMPUTE_PGM_RSRC1,
                                     AC_TRACKED_COMPUTE_PGM_RSRC1, config->rsrc1);
@@ -586,14 +611,10 @@ static void si_emit_dispatch_packets(struct si_context *sctx, const struct pipe_
    struct radeon_cmdbuf *cs = &sctx->gfx_cs;
    bool render_cond_bit = sctx->render_cond_enabled;
    unsigned threads_per_threadgroup = info->block[0] * info->block[1] * info->block[2];
-   unsigned waves_per_threadgroup =
+   unsigned waves_per_workgroup =
       DIV_ROUND_UP(threads_per_threadgroup, sctx->cs_shader_state.program->shader.wave_size);
-   unsigned threadgroups_per_cu = 1;
 
-   if (sctx->gfx_level >= GFX10 && waves_per_threadgroup == 1)
-      threadgroups_per_cu = 2;
-
-   if (unlikely(sctx->sqtt_enabled)) {
+   if (unlikely(si_is_sqtt_active(sctx))) {
       if (info->indirect) {
          si_sqtt_write_event_marker(sctx, &sctx->gfx_cs,
                                     EventCmdDispatchIndirect,
@@ -607,9 +628,8 @@ static void si_emit_dispatch_packets(struct si_context *sctx, const struct pipe_
 
    radeon_begin(cs);
    unsigned compute_resource_limits =
-      ac_get_compute_resource_limits(&sscreen->info, waves_per_threadgroup,
-                                     sctx->cs_max_waves_per_sh,
-                                     threadgroups_per_cu);
+      ac_get_compute_resource_limits(&sscreen->info, waves_per_workgroup,
+                                     sctx->cs_max_waves_per_sh);
 
    if (sctx->gfx_level >= GFX12) {
       gfx12_opt_push_compute_sh_reg(R_00B854_COMPUTE_RESOURCE_LIMITS,
@@ -626,14 +646,17 @@ static void si_emit_dispatch_packets(struct si_context *sctx, const struct pipe_
    }
 
    unsigned dispatch_initiator = S_00B800_COMPUTE_SHADER_EN(1) | S_00B800_FORCE_START_AT_000(1) |
-                                 /* If the KMD allows it (there is a KMD hw register for it),
-                                  * allow launching waves out-of-order. (same as Vulkan)
-                                  * Not available in gfx940.
-                                  */
-                                 S_00B800_ORDER_MODE(!sctx->cs_shader_state.program->sel.info.uses_atomic_ordered_add &&
-                                                     sctx->gfx_level >= GFX6 &&
-                                                     (sctx->family < CHIP_GFX940 || sctx->screen->info.has_graphics)) |
                                  S_00B800_CS_W32_EN(sctx->cs_shader_state.program->shader.wave_size == 32);
+
+   /* If the KMD allows it (there is a KMD hw register for it), allow launching waves out-of-order. */
+   bool order_mode = !sctx->cs_shader_state.program->sel.info.uses_atomic_ordered_add;
+
+   if (sctx->gfx_level >= GFX13) {
+      dispatch_initiator |= S_00B800_ORDER_MODE_GFX13(order_mode);
+   } else if (sctx->gfx_level >= GFX6 &&
+              (sctx->family < CHIP_GFX940 || sctx->screen->info.has_graphics)) {
+      dispatch_initiator |= S_00B800_ORDER_MODE_GFX6(order_mode);
+   }
 
    const uint *last_block = info->last_block;
    bool partial_block_en = last_block[0] || last_block[1] || last_block[2];
@@ -721,18 +744,27 @@ static void si_emit_dispatch_packets(struct si_context *sctx, const struct pipe_
       if (sctx->is_gfx_queue && !partial_block_en &&
           (info->indirect || info->grid[1] >= 4) && MIN2(info->block[0], info->block[1]) >= 4 &&
           si_get_2d_interleave_size(info, &log_x, &log_y)) {
-         dispatch_interleave = S_00B8BC_INTERLEAVE_1D(1) || /* 1D is disabled */
-                               S_00B8BC_INTERLEAVE_2D_X_SIZE(log_x) |
-                               S_00B8BC_INTERLEAVE_2D_Y_SIZE(log_y);
+         if (sctx->gfx_level >= GFX13) { /* TODO: Benchmark for performance. */
+            dispatch_interleave = S_00B898_INTERLEAVE_1D(1) | /* 1D is disabled */
+                                  S_00B898_INTERLEAVE_2D_X_SIZE(log_x) |
+                                  S_00B898_INTERLEAVE_2D_Y_SIZE(log_y);
+         } else {
+            dispatch_interleave = S_00B8BC_INTERLEAVE_1D(1) | /* 1D is disabled */
+                                  S_00B8BC_INTERLEAVE_2D_X_SIZE(log_x) |
+                                  S_00B8BC_INTERLEAVE_2D_Y_SIZE(log_y);
+         }
          dispatch_initiator |= S_00B800_INTERLEAVE_2D_EN(1);
       }
 #endif
 
+      unsigned compute_dispatch_interleave_reg = sctx->gfx_level >= GFX13 ?
+                                                    R_00B898_COMPUTE_DISPATCH_INTERLEAVE :
+                                                    R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE;
       if (sctx->is_gfx_queue) {
-         radeon_opt_set_sh_reg_idx(R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE,
+         radeon_opt_set_sh_reg_idx(compute_dispatch_interleave_reg,
                                    AC_TRACKED_COMPUTE_DISPATCH_INTERLEAVE, 2, dispatch_interleave);
       } else {
-         gfx12_opt_push_compute_sh_reg(R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE,
+         gfx12_opt_push_compute_sh_reg(compute_dispatch_interleave_reg,
                                        AC_TRACKED_COMPUTE_DISPATCH_INTERLEAVE, dispatch_interleave);
       }
    }
@@ -795,7 +827,7 @@ static void si_emit_dispatch_packets(struct si_context *sctx, const struct pipe_
       radeon_emit(dispatch_initiator);
    }
 
-   if (unlikely(sctx->sqtt_enabled && sctx->gfx_level >= GFX9))
+   if (unlikely(si_is_sqtt_active(sctx) && sctx->gfx_level >= GFX9))
       radeon_event_write(V_028A90_THREAD_TRACE_MARKER);
 
    radeon_end();

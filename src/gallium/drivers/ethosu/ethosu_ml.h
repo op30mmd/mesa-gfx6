@@ -22,6 +22,7 @@
 #define SHRAM_LUT_BASE(lut)         ((SHRAM_TOTAL_BANKS - SHRAM_RESERVED_END_BANKS) * \
                                      SHRAM_BANK_SIZE_BYTES + (lut) * LUT8_SIZE)
 #define SOFTMAX_MAX_DEPTH           4095
+#define FEATURE_MAP_MAX_DIM         65536
 #define ACC_BITS                    32 /* Use for now always 32-bit accumulators */
 #define IFM_GRANULE                 8
 #define ACC_GRANULE                 16
@@ -47,6 +48,13 @@ enum ethosu_activation_storage {
    ETHOSU_ACTIVATION_STORAGE_TILE3X1 = 1,
    ETHOSU_ACTIVATION_STORAGE_CHAINED = 2,
    ETHOSU_ACTIVATION_STORAGE_NONE = 3,
+};
+
+enum ethosu_activation_transpose {
+   ETHOSU_ACTIVATION_TRANSPOSE_HWC = 0,
+   ETHOSU_ACTIVATION_TRANSPOSE_WHC = 1,
+   ETHOSU_ACTIVATION_TRANSPOSE_HCW = 2,
+   ETHOSU_ACTIVATION_TRANSPOSE_CWH = 7,
 };
 
 enum ethosu_operation_type {
@@ -104,6 +112,13 @@ enum ethosu_upscale_mode {
    ETHOSU_UPSCALE_NONE = 0,
    ETHOSU_UPSCALE_NEAREST = 1,
    ETHOSU_UPSCALE_ZEROS = 2,
+};
+
+enum ethosu_transpose_type {
+   ETHOSU_TRANSPOSE_NONE = 0,
+   ETHOSU_TRANSPOSE_HEIGHT_WIDTH,
+   ETHOSU_TRANSPOSE_WIDTH_DEPTH,
+   ETHOSU_TRANSPOSE_HEIGHT_DEPTH,
 };
 
 struct ethosu_stride {
@@ -217,8 +232,12 @@ struct ethosu_operation {
       struct {
          struct ethosu_address_range weights;
          struct ethosu_address_range scales;
+         uint8_t *weight_data;
+         unsigned weight_data_size;
+         int32_t *bias_data;
          bool depthwise;
          bool weight_sparse;
+         bool weights_in_sram;
          unsigned scale;
          unsigned shift;
          int activation_min;
@@ -228,6 +247,7 @@ struct ethosu_operation {
       struct {
          enum ethosu_pooling_type type;
          bool nop;
+         enum ethosu_transpose_type transpose;
       } pooling;
 
       struct {
@@ -252,6 +272,7 @@ struct ethosu_operation {
    struct ethosu_feature_map ifm2;
    struct ethosu_feature_map ofm;
    struct ethosu_address_range lut;
+   bool reuses_coefs;
 
    struct ethosu_kernel kernel;
    struct ethosu_padding pad;
@@ -268,14 +289,16 @@ struct ethosu_tensor {
    unsigned index;
    unsigned offset;
    unsigned size;
-   unsigned required_size;
    unsigned batches;
    uint8_t type_size;
+   uint8_t users;
+   bool is_external_output;
    struct ethosu_block shape;
    enum ethosu_layout layout;
 };
 
-#define NUM_HEADER_FIELDS  4
+#define SERIALIZED_SUBGRAPH_VERSION 1
+#define NUM_HEADER_FIELDS  5
 #define NUM_TENSOR_FIELDS  3
 
 struct ethosu_subgraph {
@@ -360,5 +383,61 @@ int ethosu_round_up_to_multiple(int a, int b);
 int ethosu_round_up_divide(int a, int b);
 
 int ethosu_quantize_scale(double scale, int32_t *shift, bool reduced);
+
+static inline bool
+ethosu_is_feature_map_in_io(const struct ethosu_feature_map *fm)
+{
+   if (fm->region != IO_REGION || !fm->tensor || fm->has_scalar)
+      return false;
+
+   if (fm->activation_storage == ETHOSU_ACTIVATION_STORAGE_CHAINED)
+      return false;
+
+   return true;
+}
+
+static inline bool
+ethosu_operation_is_matmul(const struct ethosu_operation *operation)
+{
+   return operation->type == ETHOSU_OPERATION_TYPE_CONVOLUTION &&
+          operation->ifm2.tensor;
+}
+
+static inline enum ethosu_transpose_type
+ethosu_operation_transpose(const struct ethosu_operation *operation)
+{
+   if (operation->type != ETHOSU_OPERATION_TYPE_POOLING)
+      return ETHOSU_TRANSPOSE_NONE;
+
+   return operation->pooling.transpose;
+}
+
+static inline struct ethosu_block
+ethosu_transpose_block(struct ethosu_block block,
+                       enum ethosu_transpose_type transpose)
+{
+   switch (transpose) {
+   case ETHOSU_TRANSPOSE_NONE:
+      break;
+   case ETHOSU_TRANSPOSE_HEIGHT_WIDTH:
+      SWAP(block.height, block.width);
+      break;
+   case ETHOSU_TRANSPOSE_WIDTH_DEPTH:
+      SWAP(block.width, block.depth);
+      break;
+   case ETHOSU_TRANSPOSE_HEIGHT_DEPTH:
+      SWAP(block.height, block.depth);
+      break;
+   }
+
+   return block;
+}
+
+static inline struct ethosu_block
+ethosu_untransposed_ofm_shape(const struct ethosu_operation *operation)
+{
+   return ethosu_transpose_block(operation->ofm.shape,
+                                 ethosu_operation_transpose(operation));
+}
 
 #endif /* ETHOSU_ML_H */

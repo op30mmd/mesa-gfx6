@@ -17,7 +17,7 @@
 #include <sys/utsname.h>
 
 #if AMD_LLVM_AVAILABLE
-#include <llvm-c/TargetMachine.h>
+#include <llvm-c/Target.h>
 #endif
 
 #include <xf86drm.h>
@@ -123,7 +123,7 @@ static void si_set_max_shader_compiler_threads(struct pipe_screen *screen, unsig
 
    /* This function doesn't allow a greater number of threads than
     * the queue had at its creation. */
-   util_queue_adjust_num_threads(&sscreen->shader_compiler_queue, max_threads, false);
+   util_queue_adjust_num_threads(&sscreen->shader_compiler_queue, max_threads);
    /* Don't change the number of threads on the low priority queue. */
 }
 
@@ -407,8 +407,6 @@ static void si_init_shader_caps(struct si_screen *sscreen)
       caps->supported_irs = (1 << PIPE_SHADER_IR_TGSI) | (1 << PIPE_SHADER_IR_NIR);
 
       /* Supported boolean features. */
-      caps->cont_supported = true;
-      caps->tgsi_sqrt_supported = true;
       caps->indirect_temp_addr = true;
       caps->indirect_const_addr = true;
       caps->integers = true;
@@ -645,7 +643,6 @@ static void si_init_gfx_caps(struct si_screen *sscreen)
    caps->allow_draw_out_of_order = true;
    caps->query_so_overflow = true;
    caps->glsl_tess_levels_as_inputs = true;
-   caps->device_reset_status_query = true;
    caps->texture_multisample = true;
    caps->allow_glthread_buffer_subdata_opt = true; /* TODO: remove if it's slow */
    caps->null_textures = true;
@@ -698,6 +695,7 @@ static void si_init_gfx_caps(struct si_screen *sscreen)
 
    caps->glsl_feature_level =
    caps->glsl_feature_level_compatibility = 460;
+   caps->fs_sample_variables = true;
 
    /* Optimal number for good TexSubImage performance on Polaris10. */
    caps->max_texture_upload_memory_budget = 64 * 1024 * 1024;
@@ -889,10 +887,9 @@ bool si_init_gfx_screen(struct si_screen *sscreen) {
       sscreen->info.use_display_dcc_with_retile_blit = false;
    }
 
-   if (sscreen->debug_flags & DBG(SAFE)) {
+   if (sscreen->debug_flags & DBG(SAFE))
       sscreen->options.inline_uniforms = false;
-      sscreen->options.zerovram = true;
-   }
+
    if (sscreen->debug_flags & DBG(SAFER)) {
       sscreen->shader_debug_flags |= DBG(NO_OPT_VARIANT);
       sscreen->shader_debug_flags |= DBG(CHECK_IR);
@@ -1023,9 +1020,6 @@ bool si_init_gfx_screen(struct si_screen *sscreen) {
       glsl_type_singleton_decref();
       return false;
    }
-
-   if (!debug_get_bool_option("RADEON_DISABLE_PERFCOUNTERS", false))
-      si_init_perfcounters(sscreen);
 
    if (sscreen->debug_flags & DBG(NO_OUT_OF_ORDER))
       sscreen->info.has_out_of_order_rast = false;

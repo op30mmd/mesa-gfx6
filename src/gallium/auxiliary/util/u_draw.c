@@ -150,7 +150,8 @@ util_draw_indirect_read(struct pipe_context *pipe,
          debug_printf("%s: failed to map indirect draw count buffer\n", __func__);
          return NULL;
       }
-      draw_count = dc_param[0];
+      /* indirect->draw_count is the max draw count (maxdrawcount) */
+      draw_count = MIN2(draw_count, dc_param[0]);
       pipe_buffer_unmap(pipe, dc_transfer);
    }
    if (!draw_count) {
@@ -277,4 +278,16 @@ util_draw_multi(struct pipe_context *pctx, const struct pipe_draw_info *info,
       if (info->increment_draw_id)
          drawid++;
    }
+}
+
+void
+util_draw_vbo_buffers(struct pipe_context *pipe,
+                      const struct pipe_draw_info *info,
+                      const struct pipe_vertex_buffer *buffers,
+                      unsigned buffer_count,
+                      const struct pipe_draw_start_count_bias *draws,
+                      unsigned num_draws)
+{
+   pipe->set_vertex_buffers(pipe, buffer_count, buffers);
+   pipe->draw_vbo(pipe, info, 0, NULL, draws, num_draws);
 }

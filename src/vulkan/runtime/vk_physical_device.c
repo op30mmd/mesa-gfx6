@@ -26,6 +26,7 @@
 #include "vk_common_entrypoints.h"
 #include "vk_device.h"
 #include "vk_util.h"
+#include "c11/time.h"
 
 VkResult
 vk_physical_device_init(struct vk_physical_device *pdevice,
@@ -93,7 +94,7 @@ vk_common_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
       if (!pdevice->supported_extensions.extensions[i])
          continue;
 
-#ifdef ANDROID_STRICT
+#ifdef MESA_ANDROID_STRICT
       if (!vk_android_allowed_device_extensions.extensions[i])
          continue;
 #endif

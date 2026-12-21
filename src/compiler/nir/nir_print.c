@@ -48,7 +48,7 @@ print_indentation(unsigned levels, FILE *fp)
 
 typedef struct {
    FILE *fp;
-   nir_shader *shader;
+   const nir_shader *shader;
 
    const char *def_prefix;
 
@@ -800,11 +800,7 @@ get_variable_mode_str(nir_variable_mode mode, bool want_local_global_mode)
       return "push_const";
    case nir_var_mem_constant:
       return "constant";
-   case nir_var_mem_pixel_local_in:
-      return "pixel_local_in";
-   case nir_var_mem_pixel_local_out:
-      return "pixel_local_out";
-   case nir_var_mem_pixel_local_inout:
+   case nir_var_mem_pixel_local:
       return "pixel_local";
    case nir_var_image:
       return "image";
@@ -812,8 +808,10 @@ get_variable_mode_str(nir_variable_mode mode, bool want_local_global_mode)
       return want_local_global_mode ? "shader_temp" : "";
    case nir_var_function_temp:
       return want_local_global_mode ? "function_temp" : "";
-   case nir_var_shader_call_data:
-      return "shader_call_data";
+   case nir_var_shader_call_data_in:
+      return "shader_call_data_in";
+   case nir_var_shader_call_data_out:
+      return "shader_call_data_out";
    case nir_var_ray_hit_attrib:
       return "ray_hit_attrib";
    case nir_var_mem_task_payload:
@@ -914,6 +912,7 @@ print_access(enum gl_access_qualifier access, print_state *state, const char *se
       { ACCESS_SPARSE, "sparse" },
       { ACCESS_ISTREAM_PAN, "istream-pan" },
       { ACCESS_ESTREAM_PAN, "estream-pan" },
+      { ACCESS_IS_SPECULATED, "is-speculated" },
    };
 
    bool first = true;
@@ -1218,12 +1217,26 @@ static const char *
 nir_descriptor_type_name(nir_descriptor_type type)
 {
    switch (type) {
+   case nir_descriptor_type_invalid:
+      return "invalid";
    case nir_descriptor_type_uniform_buffer:
       return "UBO";
    case nir_descriptor_type_storage_buffer:
       return "SSBO";
    case nir_descriptor_type_acceleration_structure:
       return "accel-struct";
+   case nir_descriptor_type_sampler:
+      return "sampler";
+   case nir_descriptor_type_storage_texel_buffer:
+      return "storage-texel-buffer";
+   case nir_descriptor_type_uniform_texel_buffer:
+      return "uniform-texel-buffer";
+   case nir_descriptor_type_input_attachment:
+      return "input-attachment";
+   case nir_descriptor_type_storage_image:
+      return "storage-image";
+   case nir_descriptor_type_sampled_image:
+      return "sampled-image";
    default:
       return "unknown";
    }
@@ -1586,7 +1599,7 @@ print_intrinsic_instr(nir_intrinsic_instr *instr, print_state *state)
 
          case nir_intrinsic_load_pixel_local:
          case nir_intrinsic_store_pixel_local:
-            mode = nir_var_mem_pixel_local_inout;
+            mode = nir_var_mem_pixel_local;
             break;
 
          default:
@@ -1939,234 +1952,33 @@ print_tex_instr(nir_tex_instr *instr, print_state *state)
 
    fprintf(fp, " = (");
    print_alu_type(instr->dest_type, state);
-   fprintf(fp, ")");
+   fprintf(fp, ")%s ", nir_texop_name(instr->op));
 
-   switch (instr->op) {
-   case nir_texop_tex:
-      fprintf(fp, "tex ");
-      break;
-   case nir_texop_txb:
-      fprintf(fp, "txb ");
-      break;
-   case nir_texop_txl:
-      fprintf(fp, "txl ");
-      break;
-   case nir_texop_txd:
-      fprintf(fp, "txd ");
-      break;
-   case nir_texop_txf:
-      fprintf(fp, "txf ");
-      break;
-   case nir_texop_txf_ms:
-      fprintf(fp, "txf_ms ");
-      break;
-   case nir_texop_txf_ms_fb:
-      fprintf(fp, "txf_ms_fb ");
-      break;
-   case nir_texop_txf_ms_mcs_intel:
-      fprintf(fp, "txf_ms_mcs_intel ");
-      break;
-   case nir_texop_txs:
-      fprintf(fp, "txs ");
-      break;
-   case nir_texop_lod:
-      fprintf(fp, "lod ");
-      break;
-   case nir_texop_tg4:
-      fprintf(fp, "tg4 ");
-      break;
-   case nir_texop_query_levels:
-      fprintf(fp, "query_levels ");
-      break;
-   case nir_texop_texture_samples:
-      fprintf(fp, "texture_samples ");
-      break;
-   case nir_texop_samples_identical:
-      fprintf(fp, "samples_identical ");
-      break;
-   case nir_texop_tex_prefetch:
-      fprintf(fp, "tex (pre-dispatchable) ");
-      break;
-   case nir_texop_lod_bias:
-      fprintf(fp, "lod_bias ");
-      break;
-   case nir_texop_fragment_fetch_amd:
-      fprintf(fp, "fragment_fetch_amd ");
-      break;
-   case nir_texop_fragment_mask_fetch_amd:
-      fprintf(fp, "fragment_mask_fetch_amd ");
-      break;
-   case nir_texop_descriptor_amd:
-      fprintf(fp, "descriptor_amd ");
-      break;
-   case nir_texop_sampler_descriptor_amd:
-      fprintf(fp, "sampler_descriptor_amd ");
-      break;
-   case nir_texop_image_min_lod_agx:
-      fprintf(fp, "image_min_lod_agx ");
-      break;
-   case nir_texop_has_custom_border_color_agx:
-      fprintf(fp, "has_custom_border_color_agx ");
-      break;
-   case nir_texop_custom_border_color_agx:
-      fprintf(fp, "custom_border_color_agx ");
-      break;
-   case nir_texop_hdr_dim_nv:
-      fprintf(fp, "hdr_dim_nv ");
-      break;
-   case nir_texop_tex_type_nv:
-      fprintf(fp, "tex_type_nv ");
-      break;
-   case nir_texop_sample_pos_nv:
-      fprintf(fp, "sample_pos_nv ");
-      break;
-   case nir_texop_gradient_pan:
-      fprintf(fp, "gradient_pan ");
-      break;
-   case nir_texop_sample_weighted_qcom:
-      fprintf(fp, "sample_weighted_qcom ");
-      break;
-   case nir_texop_box_filter_qcom:
-      fprintf(fp, "box_filter_qcom ");
-      break;
-   case nir_texop_block_match_sad_qcom:
-      fprintf(fp, "block_match_sad_qcom ");
-      break;
-   case nir_texop_block_match_ssd_qcom:
-      fprintf(fp, "block_match_ssd_qcom ");
-      break;
-   case nir_texop_resinfo_intel:
-      fprintf(fp, "resinfo_intel ");
-      break;
-   case nir_texop_sparse_residency_intel:
-      fprintf(fp, "sparse_residency_intel ");
-      break;
-   case nir_texop_sparse_residency_txf_intel:
-      fprintf(fp, "sparse_residency_txf_intel ");
-      break;
-   default:
-      UNREACHABLE("Invalid texture operation");
-      break;
-   }
-
-   bool has_texture_deref = false, has_sampler_deref = false;
+   bool has_texture_deref = false, has_sampler_deref = false,
+        has_sampler_2_deref = false;
    for (unsigned i = 0; i < instr->num_srcs; i++) {
       if (i > 0) {
          fprintf(fp, ", ");
       }
 
-      print_src(&instr->src[i].src, state, nir_tex_instr_src_type(instr, i));
-      fprintf(fp, " ");
-
       switch (instr->src[i].src_type) {
-      case nir_tex_src_backend1:
-         fprintf(fp, "(backend1)");
-         break;
-      case nir_tex_src_backend2:
-         fprintf(fp, "(backend2)");
-         break;
-      case nir_tex_src_coord:
-         fprintf(fp, "(coord)");
-         break;
-      case nir_tex_src_ref_coord:
-         fprintf(fp, "(ref_coord)");
-         break;
-      case nir_tex_src_projector:
-         fprintf(fp, "(projector)");
-         break;
-      case nir_tex_src_comparator:
-         fprintf(fp, "(comparator)");
-         break;
-      case nir_tex_src_offset:
-         fprintf(fp, "(offset)");
-         break;
-      case nir_tex_src_bias:
-         fprintf(fp, "(bias)");
-         break;
-      case nir_tex_src_lod:
-         fprintf(fp, "(lod)");
-         break;
-      case nir_tex_src_min_lod:
-         fprintf(fp, "(min_lod)");
-         break;
-      case nir_tex_src_max_lod_kk:
-         fprintf(fp, "(max_lod_kk)");
-         break;
-      case nir_tex_src_ms_index:
-         fprintf(fp, "(ms_index)");
-         break;
-      case nir_tex_src_ms_mcs_intel:
-         fprintf(fp, "(ms_mcs_intel)");
-         break;
-      case nir_tex_src_lod_bias_min_agx:
-         fprintf(fp, "(lod_bias_min_agx)");
-         break;
-      case nir_tex_src_ddx:
-         fprintf(fp, "(ddx)");
-         break;
-      case nir_tex_src_ddy:
-         fprintf(fp, "(ddy)");
-         break;
-      case nir_tex_src_sampler_deref_intrinsic:
-         has_texture_deref = true;
-         fprintf(fp, "(sampler_deref_intrinsic)");
-         break;
       case nir_tex_src_texture_deref_intrinsic:
-         has_texture_deref = true;
-         fprintf(fp, "(texture_deref_intrinsic)");
-         break;
       case nir_tex_src_texture_deref:
          has_texture_deref = true;
-         fprintf(fp, "(texture_deref)");
          break;
-      case nir_tex_src_texture_2_deref:
-         fprintf(fp, "(texture_2_deref)");
-         break;
+      case nir_tex_src_sampler_deref_intrinsic:
       case nir_tex_src_sampler_deref:
          has_sampler_deref = true;
-         fprintf(fp, "(sampler_deref)");
          break;
       case nir_tex_src_sampler_2_deref:
-         fprintf(fp, "(sampler_2_deref)");
+         has_sampler_2_deref = true;
          break;
-      case nir_tex_src_texture_offset:
-         fprintf(fp, "(texture_offset)");
-         break;
-      case nir_tex_src_sampler_offset:
-         fprintf(fp, "(sampler_offset)");
-         break;
-      case nir_tex_src_texture_handle:
-         fprintf(fp, "(texture_handle)");
-         break;
-      case nir_tex_src_texture_2_handle:
-         fprintf(fp, "(texture_2_handle)");
-         break;
-      case nir_tex_src_sampler_handle:
-         fprintf(fp, "(sampler_handle)");
-         break;
-      case nir_tex_src_sampler_2_handle:
-         fprintf(fp, "(ref_sampler_handle)");
-         break;
-      case nir_tex_src_block_size:
-         fprintf(fp, "(block_size)");
-         break;
-      case nir_tex_src_box_size:
-         fprintf(fp, "(box_size)");
-         break;
-      case nir_tex_src_texture_heap_offset:
-         fprintf(fp, "(texture_heap_offset)");
-         break;
-      case nir_tex_src_sampler_heap_offset:
-         fprintf(fp, "(sampler_heap_offset)");
-         break;
-      case nir_tex_src_plane:
-         fprintf(fp, "(plane)");
-         break;
-
       default:
-         UNREACHABLE("Invalid texture source type");
          break;
       }
+
+      print_src(&instr->src[i].src, state, nir_tex_instr_src_type(instr, i));
+      fprintf(fp, " (%s)", nir_tex_src_type_name(instr->src[i].src_type));
    }
 
    if (instr->is_gather_implicit_lod)
@@ -2184,12 +1996,30 @@ print_tex_instr(nir_tex_instr *instr, print_state *state)
       fprintf(fp, " } (offsets)");
    }
 
-   if (instr->op != nir_texop_txf_ms_fb && !has_texture_deref) {
+   if (instr->op != nir_texop_txf_ms_fb &&
+       (!has_texture_deref || instr->input_attachment_index)) {
       fprintf(fp, ", %u (texture)", instr->texture_index);
+   }
+
+   if (instr->input_attachment_index) {
+      fprintf(fp, ", %u (texture array size), input attachment",
+              instr->texture_array_size);
+   }
+
+   if (instr->input_attachment_depth) {
+      fprintf(fp, ", input attachment depth");
+   }
+
+   if (instr->input_attachment_stencil) {
+      fprintf(fp, ", input attachment stencil");
    }
 
    if (nir_tex_instr_need_sampler(instr) && !has_sampler_deref) {
       fprintf(fp, ", %u (sampler)", instr->sampler_index);
+   }
+
+   if (nir_tex_instr_need_texture_2(instr) && !has_sampler_2_deref) {
+      fprintf(fp, ", %u (sampler_2)", instr->sampler_2_index);
    }
 
    if (instr->texture_non_uniform) {
@@ -2748,7 +2578,7 @@ print_function(nir_function *function, print_state *state)
 }
 
 static void
-init_print_state(print_state *state, nir_shader *shader, FILE *fp)
+init_print_state(print_state *state, const nir_shader *shader, FILE *fp)
 {
    state->fp = fp;
    state->shader = shader;
@@ -3102,6 +2932,14 @@ print_shader_info(const struct shader_info *info, FILE *fp)
       print_nz_bool(fp, "nv", info->mesh.nv);
       break;
 
+   case MESA_SHADER_RAYGEN:
+   case MESA_SHADER_ANY_HIT:
+   case MESA_SHADER_CLOSEST_HIT:
+   case MESA_SHADER_MISS:
+   case MESA_SHADER_INTERSECTION:
+   case MESA_SHADER_CALLABLE:
+      break;
+
    default:
       fprintf(fp, "Unhandled stage %d\n", info->stage);
    }
@@ -3118,7 +2956,7 @@ nir_print_function_body(nir_function_impl *impl, FILE *fp)
 }
 
 static void
-_nir_print_shader_annotated(nir_shader *shader, FILE *fp,
+_nir_print_shader_annotated(const nir_shader *shader, FILE *fp,
                             struct hash_table *annotations,
                             bool gather_debug_info)
 {
@@ -3187,14 +3025,14 @@ _nir_print_shader_annotated(nir_shader *shader, FILE *fp,
 }
 
 void
-nir_print_shader_annotated(nir_shader *shader, FILE *fp,
+nir_print_shader_annotated(const nir_shader *shader, FILE *fp,
                            struct hash_table *annotations)
 {
    _nir_print_shader_annotated(shader, fp, annotations, false);
 }
 
 void
-nir_print_shader_dbg(nir_shader *shader, FILE *fp)
+nir_print_shader_dbg(const nir_shader *shader, FILE *fp)
 {
    nir_print_shader_annotated(shader, fp, NULL);
    fflush(fp);

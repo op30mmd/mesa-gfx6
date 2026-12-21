@@ -42,6 +42,7 @@ extern "C" {
 struct vk_acceleration_structure_build_ops;
 struct vk_command_buffer_ops;
 struct vk_device_shader_ops;
+struct vk_frame_pacer;
 struct vk_sync_signal;
 struct vk_sync_wait;
 
@@ -137,6 +138,9 @@ struct vk_device {
     */
    const struct vk_device_dispatch_table *command_dispatch_table;
 
+   /** App workarounds dispatch table */
+   struct vk_device_dispatch_table *app_workarounds_dispatch_table;
+
    /** Command buffer vtable when using the common command pool */
    const struct vk_command_buffer_ops *command_buffer_ops;
 
@@ -145,22 +149,6 @@ struct vk_device {
 
    /** Acceleration structure build vtable for common BVH building. */
    const struct vk_acceleration_structure_build_ops *as_build_ops;
-
-   /**
-    * Write data to a buffer from the command processor. This is simpler than
-    * setting up a staging buffer and faster for small writes, but is not
-    * meant for larger amounts of data. \p data is owned by the caller and the
-    * driver is expected to write it out directly to the command stream as
-    * part of an immediate write packet.
-    */
-   void (*write_buffer_cp)(VkCommandBuffer cmdbuf, VkDeviceAddress addr,
-                           void *data, uint32_t size);
-
-   /* Flush data written via write_buffer_cp. Users must use a normal pipeline
-    * barrier in order to read this data, with the appropriate destination
-    * access, but this replaces the source access mask.
-    */
-   void (*flush_buffer_write_cp)(VkCommandBuffer cmdbuf);
 
    /* An unaligned dispatch function. This launches a number of threads that
     * may not be a multiple of the workgroup size, which may result in partial
@@ -311,6 +299,8 @@ struct vk_device {
    struct hash_table *swapchain_private;
    mtx_t swapchain_name_mtx;
    struct hash_table *swapchain_name;
+
+   struct vk_frame_pacer *frame_pacer;
 
    /* For VK_KHR_pipeline_binary */
    bool disable_internal_cache;

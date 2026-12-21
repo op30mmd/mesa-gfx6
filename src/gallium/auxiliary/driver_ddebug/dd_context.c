@@ -29,6 +29,7 @@
 #include "tgsi/tgsi_parse.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
+#include "compiler/nir/nir.h"
 
 
 static void
@@ -283,8 +284,10 @@ DD_CSO_DELETE(vertex_elements)
       struct dd_state *hstate = state; \
    \
       pipe->delete_##name##_state(pipe, hstate->cso); \
-      if (hstate->state.shader.type == PIPE_SHADER_IR_TGSI) \
-         tgsi_free_tokens(hstate->state.shader.tokens); \
+      if (hstate->state.shader.cso.type == PIPE_SHADER_IR_TGSI) \
+         tgsi_free_tokens(hstate->state.shader.cso.tokens); \
+      else \
+         ralloc_free(hstate->state.shader.cso.ir.nir); \
       FREE(hstate); \
    }
 
@@ -298,10 +301,15 @@ DD_CSO_DELETE(vertex_elements)
  \
       if (!hstate) \
          return NULL; \
+      hstate->state.shader.uses_multiple_viewports = \
+         dd_shader_uses_multiple_viewports(state); \
+      hstate->state.shader.cso = *state; \
+      if (hstate->state.shader.cso.type == PIPE_SHADER_IR_TGSI) \
+         hstate->state.shader.cso.tokens = tgsi_dup_tokens(state->tokens); \
+      else \
+         hstate->state.shader.cso.ir.nir = \
+            nir_shader_clone(NULL, hstate->state.shader.cso.ir.nir); \
       hstate->cso = pipe->create_##name##_state(pipe, state); \
-      hstate->state.shader = *state; \
-      if (hstate->state.shader.type == PIPE_SHADER_IR_TGSI) \
-         hstate->state.shader.tokens = tgsi_dup_tokens(state->tokens); \
       return hstate; \
    } \
     \
@@ -324,12 +332,16 @@ dd_context_create_compute_state(struct pipe_context *_pipe,
 
    if (!hstate)
       return NULL;
+
+   if (state->ir_type == PIPE_SHADER_IR_NIR)
+      hstate->state.shader.cso.ir.nir = nir_shader_clone(NULL, state->prog);
+
    hstate->cso = pipe->create_compute_state(pipe, state);
 
-   hstate->state.shader.type = state->ir_type;
+   hstate->state.shader.cso.type = state->ir_type;
 
    if (state->ir_type == PIPE_SHADER_IR_TGSI)
-      hstate->state.shader.tokens = tgsi_dup_tokens(state->prog);
+      hstate->state.shader.cso.tokens = tgsi_dup_tokens(state->prog);
 
    return hstate;
 }
@@ -699,6 +711,15 @@ dd_context_resource_commit(struct pipe_context *_pipe,
 }
 
 static void
+dd_context_resource_release(struct pipe_context *_pipe,
+                            struct pipe_resource *resource)
+{
+   struct pipe_context *pipe = dd_context(_pipe)->pipe;
+
+   pipe->resource_release(pipe, resource);
+}
+
+static void
 dd_context_set_global_binding(struct pipe_context *_pipe,
 			      unsigned first, unsigned count,
 			      struct pipe_resource **resources,
@@ -839,6 +860,16 @@ dd_context_set_inlinable_constants(struct pipe_context *_pipe,
    pipe->set_inlinable_constants(pipe, shader, num_values, values);
 }
 
+static struct pipe_context *
+dd_get_driver_pipe_context(struct pipe_context *_pipe)
+{
+   struct pipe_context *pipe = dd_context(_pipe)->pipe;
+
+   if (pipe->get_driver_pipe_context)
+      return pipe->get_driver_pipe_context(pipe);
+   return pipe;
+}
+
 struct pipe_context *
 dd_context_create(struct dd_screen *dscreen, struct pipe_context *pipe)
 {
@@ -858,6 +889,7 @@ dd_context_create(struct dd_screen *dscreen, struct pipe_context *pipe)
    dctx->base.const_uploader = pipe->const_uploader;
 
    dctx->base.destroy = dd_context_destroy;
+   dctx->base.get_driver_pipe_context = dd_get_driver_pipe_context;
 
    CTX_INIT(render_condition);
    CTX_INIT(create_query);
@@ -935,6 +967,7 @@ dd_context_create(struct dd_screen *dscreen, struct pipe_context *pipe)
    CTX_INIT(texture_barrier);
    CTX_INIT(memory_barrier);
    CTX_INIT(resource_commit);
+   CTX_INIT(resource_release);
    CTX_INIT(set_global_binding);
    /* create_video_codec */
    /* create_video_buffer */

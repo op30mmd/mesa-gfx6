@@ -10,8 +10,8 @@
 #include "aco_interface.h"
 #include "aco_opcodes.h"
 #include "aco_shader_info.h"
-#include "aco_util.h"
 
+#include "util/aco_util.h"
 #include "util/bitset.h"
 #include "util/compiler.h"
 #include "util/shader_stats.h"
@@ -22,7 +22,6 @@
 #include "ac_shader_util.h"
 #include "amd_family.h"
 #include <algorithm>
-#include <bitset>
 #include <memory>
 #include <vector>
 
@@ -148,8 +147,8 @@ struct float_mode {
    /* matches encoding of the MODE register */
    union {
       struct {
-         fp_round round32 : 2;
-         fp_round round16_64 : 2;
+         unsigned round32 : 2; /* fp_round */
+         unsigned round16_64 : 2; /* fp_round */
          unsigned denorm32 : 2;
          unsigned denorm16_64 : 2;
       };
@@ -435,7 +434,6 @@ struct PhysReg {
 };
 
 /* helper expressions for special registers */
-static constexpr PhysReg m0{124};
 static constexpr PhysReg flat_scr_lo{102}; /* GFX8-GFX9, encoded differently on GFX6-7 */
 static constexpr PhysReg flat_scr_hi{103}; /* GFX8-GFX9, encoded differently on GFX6-7 */
 static constexpr PhysReg vcc{106};
@@ -456,7 +454,8 @@ static constexpr PhysReg ttmp8{120};
 static constexpr PhysReg ttmp9{121};
 static constexpr PhysReg ttmp10{122};
 static constexpr PhysReg ttmp11{123};
-static constexpr PhysReg sgpr_null{125}; /* GFX10+ */
+static constexpr PhysReg sgpr_null{124}; /* GFX10+, uses GFX11 encoding */
+static constexpr PhysReg m0{125};        /* uses GFX11 encoding */
 static constexpr PhysReg exec{126};
 static constexpr PhysReg exec_lo{126};
 static constexpr PhysReg exec_hi{127};
@@ -1141,26 +1140,23 @@ struct ABI {
    /* Maximum number of registers allowed to be used by parameters */
    RegisterDemand max_param_demand;
 
-   void preservedRegisters(BITSET_DECLARE(regs, 512),
+   void preservedRegisters(bitset<512>& regs,
                            RegisterDemand reg_limit = RegisterDemand(256, 128)) const
    {
-      unsigned size = DIV_ROUND_UP(512, BITSET_WORDBITS) * sizeof(BITSET_WORD);
-      memset(regs, 0, size);
-
       /* Fill out preserved ranges by repeating the register block across the register file */
 
       /* SGPR ranges */
       unsigned gpr_offset = block_size.clobbered_first ? block_size.clobbered_size.sgpr : 0;
       while (gpr_offset < (unsigned)reg_limit.sgpr) {
          unsigned end = MIN2((unsigned)reg_limit.sgpr, gpr_offset + block_size.preserved_size.sgpr);
-         BITSET_SET_RANGE(regs, gpr_offset, end - 1);
+         regs.set_range(gpr_offset, end - 1);
          gpr_offset = end + block_size.clobbered_size.sgpr;
       }
       /* VGPR ranges */
       gpr_offset = block_size.clobbered_first ? block_size.clobbered_size.vgpr : 0;
       while (gpr_offset < (unsigned)reg_limit.vgpr) {
          unsigned end = MIN2((unsigned)reg_limit.vgpr, gpr_offset + block_size.preserved_size.vgpr);
-         BITSET_SET_RANGE(regs, 256 + gpr_offset, 256 + end - 1);
+         regs.set_range(256 + gpr_offset, 256 + end - 1);
          gpr_offset = end + block_size.clobbered_size.vgpr;
       }
    }
@@ -1247,8 +1243,8 @@ struct Instruction {
       RegisterDemand register_demand;
    };
 
-   aco::span<Operand> operands;
-   aco::span<Definition> definitions;
+   span<Operand, uint16_t, relative_pointer<uint16_t>> operands;
+   span<Definition, uint16_t, relative_pointer<uint16_t>> definitions;
 
    constexpr bool usesModifiers() const noexcept;
 
@@ -1791,15 +1787,15 @@ static_assert(sizeof(MUBUF_instruction) == sizeof(Instruction) + 8, "Unexpected 
 struct MTBUF_instruction : public Instruction {
    memory_sync_info sync;
    ac_hw_cache_flags cache;
-   uint8_t dfmt : 4;         /* Data Format of data in memory buffer */
-   uint8_t nfmt : 3;         /* Numeric format of data in memory */
-   bool offen : 1;           /* Supply an offset from VGPR (VADDR) */
-   bool idxen : 1;           /* Supply an index from VGPR (VADDR) */
-   bool tfe : 1;             /* texture fail enable */
-   bool disable_wqm : 1;     /* Require an exec mask without helper invocations */
+   uint8_t dfmt : 4;     /* Data Format of data in memory buffer */
+   uint8_t nfmt : 3;     /* Numeric format of data in memory */
+   bool offen : 1;       /* Supply an offset from VGPR (VADDR) */
+   bool idxen : 1;       /* Supply an index from VGPR (VADDR) */
+   bool tfe : 1;         /* texture fail enable */
+   bool disable_wqm : 1; /* Require an exec mask without helper invocations */
    uint8_t padding0 : 5;
    uint16_t padding1;
-   uint32_t offset : 23;     /* Unsigned byte offset */
+   uint32_t offset : 23; /* Unsigned byte offset */
    uint32_t padding2 : 9;
 };
 static_assert(sizeof(MTBUF_instruction) == sizeof(Instruction) + 12, "Unexpected padding");
@@ -2069,7 +2065,7 @@ SubdwordCaps get_subdword_definition_caps(Program* program, const Instruction* i
 
 bool opcode_supports_dpp(amd_gfx_level gfx_level, aco_opcode opcode, bool vop3p);
 bool can_use_DPP(amd_gfx_level gfx_level, const aco_ptr<Instruction>& instr, bool dpp8);
-bool can_write_m0(const aco_ptr<Instruction>& instr);
+bool can_write_m0(const Instruction* instr);
 /* updates "instr" and returns the old instruction (or NULL if no update was needed) */
 aco_ptr<Instruction> convert_to_SDWA(amd_gfx_level gfx_level, aco_ptr<Instruction>& instr);
 aco_ptr<Instruction> convert_to_DPP(amd_gfx_level gfx_level, aco_ptr<Instruction>& instr,
@@ -2079,7 +2075,6 @@ bool needs_exec_mask(const Instruction* instr);
 aco_opcode get_vcmp_inverse(aco_opcode op);
 aco_opcode get_vcmp_swapped(aco_opcode op);
 aco_opcode get_vcmpx(aco_opcode op);
-bool is_cmpx(aco_opcode op);
 
 aco_opcode get_swapped_opcode(aco_opcode opcode, unsigned idx0, unsigned idx1);
 bool can_swap_operands(aco_ptr<Instruction>& instr, aco_opcode* new_op, unsigned idx0 = 0,
@@ -2163,8 +2158,7 @@ enum block_kind {
    block_kind_uses_discard = 1 << 11,
    block_kind_resume = 1 << 12,
    block_kind_export_end = 1 << 13,
-   block_kind_end_with_regs = 1 << 14,
-   block_kind_contains_call = 1 << 15,
+   block_kind_contains_call = 1 << 14,
 };
 
 /* CFG */
@@ -2306,6 +2300,7 @@ struct DeviceInfo {
    bool has_point_sample_accel = false;
    bool has_gfx6_mrt_export_bug = false;
    bool has_desc_resource_level = false;
+   bool has_unpacked_d16 = false;
 
    int32_t scratch_global_offset_min;
    int32_t scratch_global_offset_max;
@@ -2338,8 +2333,8 @@ public:
    unsigned wave_size;
    RegClass lane_mask;
    Stage stage;
-   bool needs_exact = false; /* there exists an instruction with disable_wqm = true */
-   bool needs_wqm = false;   /* there exists a p_wqm instruction */
+   bool needs_exact = false;             /* there exists an instruction with disable_wqm = true */
+   bool needs_wqm = false;               /* there exists a p_wqm instruction */
    bool needs_fp_mode_insertion = false; /* insert_fp_mode should be run */
    bool has_smem_buffer_or_global_loads = false;
    bool has_pops_overlapped_waves_wait = false;
@@ -2395,8 +2390,9 @@ public:
    struct {
       FILE* output = stderr;
       bool shorten_messages = false;
-      void (*func)(void* private_data, enum aco_compiler_debug_level level, const char* message);
-      void* private_data;
+      void (*func)(void* private_data, enum aco_compiler_debug_level level,
+                   const char* message) = nullptr;
+      void* private_data = nullptr;
    } debug;
 
    void allocateRange(unsigned amount)
@@ -2546,7 +2542,7 @@ void aco_print_program(const Program* program, FILE* output, unsigned flags = 0)
 
 void _aco_err(Program* program, const char* file, unsigned line, const char* fmt, ...);
 
-#define aco_err(program, ...)      _aco_err(program, __FILE__, __LINE__, __VA_ARGS__)
+#define aco_err(program, ...) _aco_err(program, __FILE__, __LINE__, __VA_ARGS__)
 
 /* Returns the indices of operands to which definitions are tied to. */
 aco::small_vec<uint32_t, 2> get_tied_defs(Instruction* instr);
@@ -2635,6 +2631,20 @@ struct aco_alu_opcode_info {
    aco_type def_types[3];
    fixed_reg op_fixed_reg[4];
    fixed_reg def_fixed_reg[3];
+
+   aco_type get_def_type(unsigned idx) const
+   {
+      /* v_cmpx instructions before GFX10 have 2 definitions but only one def_type. */
+      return def_types[MIN2(idx, num_defs - 1u)];
+   }
+
+   fixed_reg get_def_fixed_reg(Instruction* instr, enum amd_gfx_level gfx_level, unsigned idx) const
+   {
+      if (gfx_level < GFX10 && def_fixed_reg[0] == fixed_exec && instr->isVOPC())
+         return idx == 0 ? not_fixed : fixed_exec;
+      else
+         return def_fixed_reg[idx];
+   }
 };
 
 typedef struct {
@@ -2644,7 +2654,7 @@ typedef struct {
    const int16_t opcode_gfx11[static_cast<int>(aco_opcode::num_opcodes)];
    const int16_t opcode_gfx11_7[static_cast<int>(aco_opcode::num_opcodes)];
    const int16_t opcode_gfx12[static_cast<int>(aco_opcode::num_opcodes)];
-   const std::bitset<static_cast<int>(aco_opcode::num_opcodes)> is_atomic;
+   const bitset<static_cast<int>(aco_opcode::num_opcodes)> is_atomic;
    const char* name[static_cast<int>(aco_opcode::num_opcodes)];
    const aco::Format format[static_cast<int>(aco_opcode::num_opcodes)];
    const instr_class classes[static_cast<int>(aco_opcode::num_opcodes)];

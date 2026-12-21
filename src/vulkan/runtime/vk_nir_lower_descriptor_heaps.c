@@ -677,6 +677,49 @@ get_deref_embedded_sampler(nir_deref_instr *sampler,
 }
 
 static bool
+lower_heaps_tex_deref(nir_builder *b, nir_tex_instr *tex, unsigned src_idx,
+                      nir_tex_src_type new_type, bool *non_uniform_out,
+                      struct heap_mapping_ctx *ctx)
+{
+   bool non_uniform = false;
+   bool is_sampler = new_type == nir_tex_src_sampler_heap_offset;
+   nir_deref_instr *deref = nir_src_as_deref(tex->src[src_idx].src);
+   nir_def *heap_offset = build_deref_heap_offset(b, deref, is_sampler, ctx,
+                                                  &non_uniform);
+   if (heap_offset != NULL) {
+      nir_src_rewrite(&tex->src[src_idx].src, heap_offset);
+      tex->src[src_idx].src_type = new_type;
+      *non_uniform_out |= non_uniform;
+      return true;
+   }
+
+   return false;
+}
+
+static bool
+lower_heaps_samp_deref(nir_builder *b, nir_tex_instr *tex, unsigned src_idx,
+                       nir_tex_src_type new_type, bool *non_uniform_out,
+                       bool *embedded_sampler_out,
+                       unsigned *sampler_index_out,
+                       struct heap_mapping_ctx *ctx)
+{
+   nir_deref_instr *sampler = nir_src_as_deref(tex->src[src_idx].src);
+
+   const VkSamplerCreateInfo *embedded_sampler =
+      get_deref_embedded_sampler(sampler, ctx);
+   if (embedded_sampler == NULL) {
+      return lower_heaps_tex_deref(b, tex, src_idx, new_type, non_uniform_out,
+                                   ctx);
+   } else {
+      nir_tex_instr_remove_src(tex, src_idx);
+      *embedded_sampler_out = true;
+      *sampler_index_out = add_embedded_sampler(ctx, embedded_sampler);
+      b->shader->info.uses_embedded_samplers = true;
+      return true;
+   }
+}
+
+static bool
 lower_heaps_tex(nir_builder *b, nir_tex_instr *tex,
                 struct heap_mapping_ctx *ctx)
 {
@@ -686,47 +729,36 @@ lower_heaps_tex(nir_builder *b, nir_tex_instr *tex,
       nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
    bool progress = false;
 
-   nir_deref_instr *texture = nir_src_as_deref(tex->src[texture_src_idx].src);
-   assert(texture != NULL);
-
-   {
-      bool texture_non_uniform = false;
-      nir_def *heap_offset = build_deref_heap_offset(b, texture, false, ctx,
-                                                     &texture_non_uniform);
-      if (heap_offset != NULL) {
-         nir_src_rewrite(&tex->src[texture_src_idx].src, heap_offset);
-         tex->src[texture_src_idx].src_type = nir_tex_src_texture_heap_offset;
-         tex->texture_non_uniform |= texture_non_uniform;
-         progress = true;
-      }
-   }
+   progress |=
+      lower_heaps_tex_deref(b, tex, texture_src_idx,
+                           nir_tex_src_texture_heap_offset,
+                           &tex->texture_non_uniform, ctx);
 
    if (nir_tex_instr_need_sampler(tex)) {
-      /* If this is a combined image/sampler, we may only have an image deref
-       * source and it's also the sampler deref.
-       */
-      nir_deref_instr *sampler = sampler_src_idx < 0 ? texture :
-                                 nir_src_as_deref(tex->src[sampler_src_idx].src);
+      progress |=
+         lower_heaps_samp_deref(b, tex, sampler_src_idx,
+                                nir_tex_src_sampler_heap_offset,
+                                &tex->sampler_non_uniform,
+                                &tex->embedded_sampler,
+                                &tex->sampler_index, ctx);
+   }
 
-      const VkSamplerCreateInfo *embedded_sampler =
-         get_deref_embedded_sampler(sampler, ctx);
-      if (embedded_sampler == NULL) {
-         bool sampler_non_uniform = false;
-         nir_def *heap_offset = build_deref_heap_offset(b, sampler, true, ctx,
-                                                        &sampler_non_uniform);
-         if (heap_offset != NULL) {
-            nir_src_rewrite(&tex->src[sampler_src_idx].src, heap_offset);
-            tex->src[sampler_src_idx].src_type = nir_tex_src_sampler_heap_offset;
-            tex->sampler_non_uniform |= sampler_non_uniform;
-            progress = true;
-         }
-      } else {
-         nir_tex_instr_remove_src(tex, sampler_src_idx);
-         tex->embedded_sampler = true;
-         tex->sampler_index = add_embedded_sampler(ctx, embedded_sampler);
-         b->shader->info.uses_embedded_samplers = true;
-         progress = true;
-      }
+   if (nir_tex_instr_need_texture_2(tex)) {
+      const int texture_2_src_idx =
+         nir_tex_instr_src_index(tex, nir_tex_src_texture_2_deref);
+      const int sampler_2_src_idx =
+         nir_tex_instr_src_index(tex, nir_tex_src_sampler_2_deref);
+
+      progress |=
+         lower_heaps_tex_deref(b, tex, texture_2_src_idx,
+                              nir_tex_src_texture_2_heap_offset,
+                              &tex->texture_2_non_uniform, ctx);
+      progress |=
+         lower_heaps_samp_deref(b, tex, sampler_2_src_idx,
+                                nir_tex_src_sampler_2_heap_offset,
+                                &tex->sampler_2_non_uniform,
+                                &tex->embedded_sampler_2,
+                                &tex->sampler_2_index, ctx);
    }
 
    /* Remove unused sampler sources so we don't accidentally reference things
@@ -762,6 +794,20 @@ lower_heaps_image(nir_builder *b, nir_intrinsic_instr *intrin,
    }
 
    return true;
+}
+
+static void
+get_heap_data_align(nir_deref_instr *deref,
+                    uint32_t *align_mul, uint32_t *align_offset)
+{
+   if (!nir_get_explicit_deref_align(deref, true, align_mul, align_offset)) {
+      /* If we don't have an alignment from the deref, assume scalar */
+      assert(glsl_type_is_vector_or_scalar(deref->type) ||
+             glsl_type_is_matrix(deref->type));
+      *align_mul = glsl_type_is_boolean(deref->type) ?
+                   4 : glsl_get_bit_size(deref->type) / 8;
+      *align_offset = 0;
+   }
 }
 
 static bool
@@ -804,13 +850,44 @@ try_lower_heaps_deref_access(nir_builder *b, nir_intrinsic_instr *intrin,
       offset = build_buffer_addr_for_deref(b, offset, deref,
                                            nir_address_format_32bit_offset);
 
-      const uint32_t range = mapping->sourceData.pushDataOffset +
-                             glsl_get_explicit_size(root_cast->type, false);
+      const struct glsl_type *type = root_cast->type;
+      uint32_t range;
+
+      /* Use the maximum push data size range for unsized arrays. */
+      if (glsl_type_is_unsized_array(type) ||
+          (glsl_type_is_struct_or_ifc(type) &&
+           glsl_type_is_unsized_array(glsl_get_struct_field(type, glsl_get_length(type) - 1)))) {
+         range = ctx->options ? ctx->options->max_push_data_size : 0;
+         assert(range > 0);
+      } else {
+         range = mapping->sourceData.pushDataOffset +
+                 glsl_get_explicit_size(type, false);
+      }
+
+      uint32_t vec_stride = glsl_get_explicit_stride(deref->type);
+      uint32_t scalar_size = intrin->def.bit_size / 8;
+      bool scalarize = vec_stride > scalar_size;
+      nir_def *val;
 
       b->cursor = nir_before_instr(&intrin->instr);
-      nir_def *val = nir_load_push_constant(b, intrin->def.num_components,
-                                            intrin->def.bit_size,
-                                            offset, .range = range);
+
+      if (scalarize) {
+         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+
+         for (unsigned i = 0; i < intrin->num_components; i++) {
+            nir_def *comp_offset = nir_iadd_imm(b, offset, i * vec_stride);
+
+            comps[i] = nir_load_push_constant(b, 1, intrin->def.bit_size,
+                                              comp_offset, .range = range);
+         }
+
+         val = nir_vec(b, comps, intrin->num_components);
+      } else {
+         val = nir_load_push_constant(b, intrin->def.num_components,
+                                      intrin->def.bit_size,
+                                      offset, .range = range);
+      }
+
       nir_def_replace(&intrin->def, val);
       return true;
    }
@@ -832,22 +909,37 @@ try_lower_heaps_deref_access(nir_builder *b, nir_intrinsic_instr *intrin,
                                                 nir_address_format_32bit_offset);
 
       uint32_t align_mul, align_offset;
-      if (!nir_get_explicit_deref_align(deref, true, &align_mul,
-                                        &align_offset)) {
-         /* If we don't have an alignment from the deref, assume scalar */
-         assert(glsl_type_is_vector_or_scalar(deref->type) ||
-                glsl_type_is_matrix(deref->type));
-         align_mul = glsl_type_is_boolean(deref->type) ?
-                     4 : glsl_get_bit_size(deref->type) / 8;
-         align_offset = 0;
-      }
+      get_heap_data_align(deref, &align_mul, &align_offset);
+
+      uint32_t vec_stride = glsl_get_explicit_stride(deref->type);
+      uint32_t scalar_size = intrin->def.bit_size / 8;
+      bool scalarize = vec_stride > scalar_size;
+      nir_def *val;
 
       b->cursor = nir_before_instr(&intrin->instr);
-      nir_def *val = nir_load_resource_heap_data(b, intrin->def.num_components,
-                                                 intrin->def.bit_size,
-                                                 heap_offset,
-                                                 .align_mul = align_mul,
-                                                 .align_offset = align_offset);
+
+      if (scalarize) {
+         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+
+         for (unsigned i = 0; i < intrin->num_components; i++) {
+            uint32_t comp_align_offset = (align_offset + i * vec_stride) % align_mul;
+            nir_def *comp_offset = nir_iadd_imm(b, heap_offset, i * vec_stride);
+
+            comps[i] = nir_load_resource_heap_data(b, 1, intrin->def.bit_size,
+                                                   comp_offset,
+                                                   .align_mul = align_mul,
+                                                   .align_offset = comp_align_offset);
+         }
+
+         val = nir_vec(b, comps, intrin->num_components);
+      } else {
+         val = nir_load_resource_heap_data(b, intrin->def.num_components,
+                                           intrin->def.bit_size,
+                                           heap_offset,
+                                           .align_mul = align_mul,
+                                           .align_offset = align_offset);
+      }
+
       nir_def_replace(&intrin->def, val);
       return true;
    }
@@ -882,7 +974,7 @@ try_lower_heaps_deref_access(nir_builder *b, nir_intrinsic_instr *intrin,
 }
 
 static bool
-try_lower_heaps_load_accel_struct(nir_builder *b, nir_intrinsic_instr *load)
+try_lower_heaps_load_data(nir_builder *b, nir_intrinsic_instr *load)
 {
    assert(load->intrinsic == nir_intrinsic_load_deref);
    nir_deref_instr *deref = nir_src_as_deref(load->src[0]);
@@ -892,8 +984,9 @@ try_lower_heaps_load_accel_struct(nir_builder *b, nir_intrinsic_instr *load)
       return false;
 
    /* The root cast must come from a resource-heap variable, not a descriptor
-    * load. This is the "untyped" path where the shader loads a raw uint64_t
-    * AS handle directly from the heap array.
+    * load. This is the "untyped" path where the shader loads raw data
+    * directly from the heap. Descriptors are loaded with
+    * load_heap_descriptor_deref.
     */
    nir_deref_instr *root_parent = nir_src_as_deref(root_cast->parent);
    if (!root_parent ||
@@ -906,20 +999,23 @@ try_lower_heaps_load_accel_struct(nir_builder *b, nir_intrinsic_instr *load)
    heap_offset = build_buffer_addr_for_deref(b, heap_offset, deref,
                                              nir_address_format_32bit_offset);
 
+   uint32_t align_mul, align_offset;
+   get_heap_data_align(deref, &align_mul, &align_offset);
+
    b->cursor = nir_before_instr(&load->instr);
-   nir_def *desc = nir_load_heap_descriptor(b, load->def.num_components,
-                                            load->def.bit_size,
-                                            heap_offset,
-                                            .resource_type = nir_resource_type_acceleration_structure);
-   nir_def_replace(&load->def, desc);
+   nir_def *val = nir_load_resource_heap_data(b, load->def.num_components,
+                                              load->def.bit_size, heap_offset,
+                                              .align_mul = align_mul,
+                                              .align_offset = align_offset);
+   nir_def_replace(&load->def, val);
    return true;
 }
 
 static bool
-lower_heaps_load_buffer_ptr(nir_builder *b, nir_intrinsic_instr *ptr_load,
-                            struct heap_mapping_ctx *ctx)
+lower_load_heap_descriptor_deref(nir_builder *b, nir_intrinsic_instr *ptr_load,
+                                 struct heap_mapping_ctx *ctx)
 {
-   assert(ptr_load->intrinsic == nir_intrinsic_load_buffer_ptr_deref);
+   assert(ptr_load->intrinsic == nir_intrinsic_load_heap_descriptor_deref);
    nir_deref_instr *deref = nir_src_as_deref(ptr_load->src[0]);
 
    nir_deref_instr *root_cast = deref_get_root_cast(deref);
@@ -1009,6 +1105,9 @@ lower_heaps_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
 {
    switch (intrin->intrinsic) {
    case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_input_attachment_load:
+   case nir_intrinsic_image_deref_depth_input_attachment_load:
+   case nir_intrinsic_image_deref_stencil_input_attachment_load:
    case nir_intrinsic_image_deref_sparse_load:
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_deref_atomic:
@@ -1021,6 +1120,9 @@ lower_heaps_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_intrinsic_image_deref_store_block_agx:
       return lower_heaps_image(b, intrin, ctx, true);
    case nir_intrinsic_image_heap_load:
+   case nir_intrinsic_image_heap_input_attachment_load:
+   case nir_intrinsic_image_heap_depth_input_attachment_load:
+   case nir_intrinsic_image_heap_stencil_input_attachment_load:
    case nir_intrinsic_image_heap_sparse_load:
    case nir_intrinsic_image_heap_store:
    case nir_intrinsic_image_heap_atomic:
@@ -1034,7 +1136,7 @@ lower_heaps_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
       return lower_heaps_image(b, intrin, ctx, false);
 
    case nir_intrinsic_load_deref:
-      if (try_lower_heaps_load_accel_struct(b, intrin))
+      if (try_lower_heaps_load_data(b, intrin))
          return true;
       FALLTHROUGH;
    case nir_intrinsic_store_deref:
@@ -1045,8 +1147,8 @@ lower_heaps_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_intrinsic_deref_buffer_address:
       return try_lower_heaps_deref_access(b, intrin, ctx);
 
-   case nir_intrinsic_load_buffer_ptr_deref:
-      return lower_heaps_load_buffer_ptr(b, intrin, ctx);
+   case nir_intrinsic_load_heap_descriptor_deref:
+      return lower_load_heap_descriptor_deref(b, intrin, ctx);
 
    case nir_intrinsic_load_vulkan_descriptor:
       return lower_heaps_load_descriptor(b, intrin, ctx);

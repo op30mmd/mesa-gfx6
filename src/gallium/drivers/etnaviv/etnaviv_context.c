@@ -46,11 +46,13 @@
 #include "etnaviv_transfer.h"
 #include "etnaviv_translate.h"
 #include "etnaviv_zsa.h"
+#include "layout/eil.h"
 
 #include "nir/nir_xfb_info.h"
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"
 #include "util/hash_table.h"
+#include "util/perf/cpu_trace.h"
 #include "util/u_blitter.h"
 #include "util/u_draw.h"
 #include "util/u_helpers.h"
@@ -109,8 +111,7 @@ etna_context_destroy(struct pipe_context *pctx)
    if (VIV_FEATURE(ctx->screen, ETNA_FEATURE_HWTFB))
       pipe_resource_reference(&ctx->streamout.context_buffer, NULL);
 
-   if (ctx->pending_resources)
-      _mesa_hash_table_destroy(ctx->pending_resources, NULL);
+   util_dynarray_fini(&ctx->pending_status);
 
    if (ctx->updated_resources)
       _mesa_set_destroy(ctx->updated_resources, NULL);
@@ -147,6 +148,91 @@ etna_shader_key_set_tex_swizzle(struct etna_shader_key *key, unsigned i,
    key->tex_swizzle[i].swizzle_g = view->swizzle_g;
    key->tex_swizzle[i].swizzle_b = view->swizzle_b;
    key->tex_swizzle[i].swizzle_a = view->swizzle_a;
+}
+
+/* Update the key if we need to run nir_lower_tex_shadow(..).
+ * halti < 2 has no HW shadow compare. halti >= 2 has it, but depth32f is
+ * emulated as D24S8 and the float compare ref must not be clamped to the
+ * D24 range, so it must compare in the shader (and not clamp the ref).
+ */
+static void
+etna_shader_key_set_tex_compare(const struct etna_context *ctx,
+                                struct etna_shader_key *key,
+                                const struct etna_shader *shader,
+                                unsigned first)
+{
+   u_foreach_bit(i, shader->textures_used) {
+      const struct pipe_sampler_state *sampler = ctx->sampler[first + i];
+      const struct pipe_sampler_view *view = ctx->sampler_view[first + i];
+
+      if (!sampler || !view)
+         continue;
+
+      if (sampler->compare_mode == PIPE_TEX_COMPARE_NONE)
+         continue;
+
+      const bool emulated_z32f = eil_format_is_emulated_z32f(view->format);
+
+      if (ctx->screen->info->halti >= 2 && !emulated_z32f)
+         continue;
+
+      if (emulated_z32f)
+         key->tex_compare_no_clamp |= BITFIELD_BIT(i);
+
+      key->tex_lower_compare |= BITFIELD_BIT(i);
+
+      etna_shader_key_set_tex_swizzle(key, i, view);
+
+      key->tex_compare_func[i] = sampler->compare_func;
+   }
+}
+
+/* Mark the samplers that need lower_tg4_border_depth(..). */
+static void
+etna_shader_key_set_tex_border(const struct etna_context *ctx,
+                               struct etna_shader_key *key,
+                               const struct etna_shader *shader,
+                               unsigned first)
+{
+   u_foreach_bit(i, shader->tex_tg4_samplers) {
+      const struct pipe_sampler_state *sampler = ctx->sampler[first + i];
+      const struct pipe_sampler_view *view = ctx->sampler_view[first + i];
+
+      if (!sampler || !view)
+         continue;
+
+      /* Cube maps ignore the wrap modes */
+      if (view->target != PIPE_TEXTURE_2D &&
+          view->target != PIPE_TEXTURE_2D_ARRAY)
+         continue;
+
+      if (!eil_format_is_emulated_z32f(view->format))
+         continue;
+
+      if (sampler->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
+         key->tex_border_s |= BITFIELD_BIT(i);
+      if (sampler->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
+         key->tex_border_t |= BITFIELD_BIT(i);
+   }
+}
+
+/* Mark the samplers that need lower_tg4_halves(..). */
+static void
+etna_shader_key_set_tex_gather(const struct etna_context *ctx,
+                               struct etna_shader_key *key,
+                               const struct etna_shader *shader,
+                               unsigned first)
+{
+   u_foreach_bit(i, shader->tex_tg4_samplers) {
+      const struct pipe_sampler_view *view = ctx->sampler_view[first + i];
+
+      if (!view || !texture_gathers_halves(view->format))
+         continue;
+
+      key->tex_gather_halves |= BITFIELD_BIT(i);
+
+      etna_shader_key_set_tex_swizzle(key, i, view);
+   }
 }
 
 static unsigned
@@ -194,11 +280,15 @@ etna_get_vs(struct etna_context *ctx, struct etna_shader_key* const key)
    const struct etna_shader_variant *old = ctx->shader.vs;
    struct etna_shader *vs = ctx->shader.bind_vs;
 
+   const unsigned offset = ctx->screen->specs.vertex_sampler_offset;
+
+   etna_shader_key_set_tex_compare(ctx, key, vs, offset);
+   etna_shader_key_set_tex_border(ctx, key, vs, offset);
+   etna_shader_key_set_tex_gather(ctx, key, vs, offset);
+
    key->tex_is_128bit = ctx->tex_is_128bit[MESA_SHADER_VERTEX];
 
    if (key->tex_is_128bit) {
-      const unsigned offset = ctx->screen->specs.vertex_sampler_offset;
-
       for (unsigned i = 0; i < ctx->screen->specs.vertex_sampler_count; i++)
          key->sampler_companion[i] = ctx->sampler_companion[MESA_SHADER_VERTEX][i];
 
@@ -206,8 +296,7 @@ etna_get_vs(struct etna_context *ctx, struct etna_shader_key* const key)
          etna_shader_key_set_tex_swizzle(key, i, ctx->sampler_view[offset + i]);
    }
 
-   key->tex_mag_switchover = etna_tex_mag_switchover(ctx, vs->tex_lod_samplers,
-                                                     ctx->screen->specs.vertex_sampler_offset);
+   key->tex_mag_switchover = etna_tex_mag_switchover(ctx, vs->tex_lod_samplers, offset);
 
    ctx->shader.vs = etna_shader_variant(vs, key, &ctx->base.debug, true);
 
@@ -229,32 +318,9 @@ etna_get_fs(struct etna_context *ctx, struct etna_shader_key* const key)
    key->use_xfb_emu = false;
    key->rt_pack_rgba16 = ctx->framebuffer_s.rt_pack_rgba16;
 
-   /* update the key if we need to run nir_lower_sample_tex_compare(..).
-    * halti < 2 has no HW shadow compare. halti >= 2 has it, but depth32f is
-    * emulated as D24S8 and the float compare ref must not be clamped to the
-    * D24 range, so it must compare in the shader (and not clamp the ref). */
-   for (unsigned int i = 0; i < ctx->num_fragment_sampler_views; i++) {
-      if (!ctx->sampler[i] || !ctx->sampler_view[i])
-         continue;
-
-      if (ctx->sampler[i]->compare_mode == PIPE_TEX_COMPARE_NONE)
-         continue;
-
-      const bool emulated_z32f = format_is_emulated_z32f(ctx->sampler_view[i]->format);
-
-      if (ctx->screen->info->halti >= 2 && !emulated_z32f)
-         continue;
-
-      if (emulated_z32f)
-         key->shadow_compare_no_clamp = 1;
-
-      key->has_sample_tex_compare = 1;
-      key->num_texture_states = ctx->num_fragment_sampler_views;
-
-      etna_shader_key_set_tex_swizzle(key, i, ctx->sampler_view[i]);
-
-      key->tex_compare_func[i] = ctx->sampler[i]->compare_func;
-   }
+   etna_shader_key_set_tex_compare(ctx, key, fs, 0);
+   etna_shader_key_set_tex_border(ctx, key, fs, 0);
+   etna_shader_key_set_tex_gather(ctx, key, fs, 0);
 
    key->tex_is_128bit = ctx->tex_is_128bit[MESA_SHADER_FRAGMENT];
 
@@ -435,7 +501,12 @@ etna_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                          ctx->streamout.num_targets > 0 &&
                          bind_vs->nir->xfb_info;
 
-      if (!etna_get_vs(ctx, key) || !etna_get_fs(ctx, key)) {
+      /* Each stage has its own sampler state, so the vertex shader gets a
+       * copy of the key.
+       */
+      struct etna_shader_key vs_key = *key;
+
+      if (!etna_get_vs(ctx, &vs_key) || !etna_get_fs(ctx, key)) {
          BUG("compiled shaders are not okay");
          return;
       }
@@ -450,16 +521,25 @@ etna_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       ctx->dirty |= ETNA_DIRTY_STREAMOUT;
    }
 
-   /* Update any derived state */
-   if (ctx->dirty && !etna_state_update(ctx))
-      return;
+   const struct etna_shader *bind_vs = ctx->shader.bind_vs;
+   const struct etna_shader *bind_fs = ctx->shader.bind_fs;
+   uint32_t used_views = 0;
 
-   u_foreach_bit(i, ctx->active_sampler_views) {
+   if (bind_fs)
+      used_views |= bind_fs->textures_used;
+   if (bind_vs)
+      used_views |= bind_vs->textures_used << ctx->screen->specs.vertex_sampler_offset;
+
+   u_foreach_bit(i, ctx->active_sampler_views & used_views) {
       /* If a texture was modified since the last update, we need to clear the
        * texture cache and possibly resolve TS or a sampler compatible sibling.
        */
       etna_update_sampler_source(ctx->sampler_view[i], i);
    }
+
+   /* Update any derived state */
+   if (ctx->dirty && !etna_state_update(ctx))
+      return;
 
    /* Now that we know which states need to be emitted for this draw, reserve
     * the space for them in the cmdstream. This will possibly cause a flush of
@@ -549,12 +629,15 @@ etna_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
 
    if (ctx->dirty & (ETNA_DIRTY_SHADER | ETNA_DIRTY_CONSTBUF)) {
-      /* Mark constant buffers as being read */
-      u_foreach_bit(i, ctx->constant_buffer[MESA_SHADER_VERTEX].enabled_mask)
-         resource_read(ctx, ctx->constant_buffer[MESA_SHADER_VERTEX].cb[i].buffer);
+      const struct etna_constbuf_state *vs_cb = &ctx->constant_buffer[MESA_SHADER_VERTEX];
+      const struct etna_constbuf_state *fs_cb = &ctx->constant_buffer[MESA_SHADER_FRAGMENT];
 
-      u_foreach_bit(i, ctx->constant_buffer[MESA_SHADER_FRAGMENT].enabled_mask)
-         resource_read(ctx, ctx->constant_buffer[MESA_SHADER_FRAGMENT].cb[i].buffer);
+      /* Mark constant buffers the shaders load from as being read */
+      u_foreach_bit(i, vs_cb->enabled_mask & ctx->shader.vs->ubo_mask)
+         resource_read(ctx, vs_cb->cb[i].buffer);
+
+      u_foreach_bit(i, fs_cb->enabled_mask & ctx->shader.fs->ubo_mask)
+         resource_read(ctx, fs_cb->cb[i].buffer);
    }
 
    if (ctx->dirty & ETNA_DIRTY_VERTEX_BUFFERS) {
@@ -699,6 +782,7 @@ void
 etna_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
            enum pipe_flush_flags flags, bool internal)
 {
+   MESA_TRACE_FUNC();
    struct etna_context *ctx = etna_context(pctx);
    int out_fence_fd = -1;
 
@@ -747,7 +831,7 @@ etna_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
    if (fence)
       *fence = etna_fence_create(pctx, out_fence_fd);
 
-   _mesa_hash_table_clear(ctx->pending_resources, NULL);
+   util_dynarray_clear(&ctx->pending_status);
 
    list_for_each_entry(struct etna_acc_query, aq, &ctx->active_acc_queries, node)
       etna_acc_query_resume(aq, ctx);
@@ -822,9 +906,7 @@ etna_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    if (ctx->stream == NULL)
       goto fail;
 
-   ctx->pending_resources = _mesa_pointer_hash_table_create(NULL);
-   if (!ctx->pending_resources)
-      goto fail;
+   util_dynarray_init(&ctx->pending_status, NULL);
 
    ctx->flush_resources = _mesa_set_create(NULL, _mesa_hash_pointer,
                                            _mesa_key_pointer_equal);
@@ -849,6 +931,7 @@ etna_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
 
    pctx->destroy = etna_context_destroy;
    pctx->draw_vbo = etna_draw_vbo;
+   pctx->draw_vbo_buffers = util_draw_vbo_buffers;
    pctx->ml_subgraph_invoke = etna_ml_subgraph_invoke;
    pctx->ml_subgraph_read_output = etna_ml_subgraph_read_outputs;
    pctx->flush = etna_context_flush;

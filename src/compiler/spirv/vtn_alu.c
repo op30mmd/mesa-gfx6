@@ -51,6 +51,15 @@ matrix_multiply(struct vtn_builder *b,
    struct vtn_ssa_value *src0_transpose = wrap_matrix(b, _src0->transposed);
    struct vtn_ssa_value *src1_transpose = wrap_matrix(b, _src1->transposed);
 
+   const bool transpose_result = src0_transpose && src1_transpose;
+   if (transpose_result) {
+      /* transpose(A) * transpose(B) = transpose(B * A) */
+      src1 = src0_transpose;
+      src0 = src1_transpose;
+      src0_transpose = NULL;
+      src1_transpose = NULL;
+   }
+
    unsigned src0_rows = glsl_get_vector_elements(src0->type);
    unsigned src0_columns = glsl_get_matrix_columns(src0->type);
    unsigned src1_columns = glsl_get_matrix_columns(src1->type);
@@ -65,16 +74,6 @@ matrix_multiply(struct vtn_builder *b,
    struct vtn_ssa_value *dest = vtn_create_ssa_value(b, dest_type);
 
    dest = wrap_matrix(b, dest);
-
-   bool transpose_result = false;
-   if (src0_transpose && src1_transpose) {
-      /* transpose(A) * transpose(B) = transpose(B * A) */
-      src1 = src0_transpose;
-      src0 = src1_transpose;
-      src0_transpose = NULL;
-      src1_transpose = NULL;
-      transpose_result = true;
-   }
 
    for (unsigned i = 0; i < src1_columns; i++) {
       /* dest[i] = sum(src0[j] * src1[i][j] for all j) */
@@ -111,6 +110,25 @@ mat_times_scalar(struct vtn_builder *b,
    }
 
    return dest;
+}
+
+void
+vtn_collect_ssa_sources(struct vtn_builder *b,
+                        const uint32_t *w_srcs,
+                        struct vtn_ssa_value **vtn_src,
+                        unsigned num_srcs)
+{
+   for (unsigned i = 0; i < num_srcs; i++)
+      vtn_src[i] = vtn_ssa_value(b, w_srcs[i]);
+}
+
+void
+vtn_downconvert_ssa_sources(struct vtn_builder *b,
+                            struct vtn_ssa_value **vtn_src,
+                            unsigned num_srcs)
+{
+   for (unsigned i = 0; i < num_srcs; i++)
+      vtn_src[i] = vtn_mediump_downconvert_value(b, vtn_src[i]);
 }
 
 nir_def *
@@ -325,6 +343,8 @@ vtn_nir_alu_op_for_spirv_opcode(struct vtn_builder *b,
    case SpvOpIMul32x16INTEL:        return nir_op_imul_32x16;
    case SpvOpUMul32x16INTEL:        return nir_op_umul_32x16;
 
+   case SpvOpBFloat16MulAddQCOM:    return nir_op_bffmad_mixed_ir3;
+
    /* The ordered / unordered operators need special implementation besides
     * the logical operator to use since they also need to check if operands are
     * ordered.
@@ -521,8 +541,7 @@ handle_conversion_opts(struct vtn_builder *b, UNUSED struct vtn_value *val,
 static bool
 vtn_alu_op_mediump_16bit(struct vtn_builder *b, SpvOp opcode, struct vtn_value *dest_val)
 {
-   if (!b->options->mediump_16bit_alu ||
-       !vtn_has_decoration(b, dest_val, SpvDecorationRelaxedPrecision))
+   if (!vtn_value_needs_mediump_16bit(b, dest_val))
       return false;
 
    switch (opcode) {
@@ -759,16 +778,14 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
       return;
    }
 
-   bool mediump_16bit = vtn_alu_op_mediump_16bit(b, opcode, dest_val);
-
-   /* Collect the various SSA sources */
    const unsigned num_inputs = count - 3;
    struct vtn_ssa_value *vtn_src[4] = { NULL, };
-   for (unsigned i = 0; i < num_inputs; i++) {
-      vtn_src[i] = vtn_ssa_value(b, w[i + 3]);
-      if (mediump_16bit)
-         vtn_src[i] = vtn_mediump_downconvert_value(b, vtn_src[i]);
-   }
+
+   vtn_collect_ssa_sources(b, &w[3], vtn_src, num_inputs);
+
+   const bool mediump_16bit = vtn_alu_op_mediump_16bit(b, opcode, dest_val);
+   if (mediump_16bit)
+      vtn_downconvert_ssa_sources(b, vtn_src, num_inputs);
 
    if (glsl_type_is_matrix(vtn_src[0]->type) ||
        (num_inputs >= 2 && glsl_type_is_matrix(vtn_src[1]->type))) {
@@ -815,13 +832,17 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
    case SpvOpIAddCarry:
       vtn_assert(glsl_type_is_struct_or_ifc(dest_type));
       dest->elems[0]->def = nir_iadd(&b->nb, src[0], src[1]);
-      dest->elems[1]->def = nir_uadd_carry(&b->nb, src[0], src[1]);
+      dest->elems[1]->def = nir_b2iN(&b->nb,
+                                     nir_ult(&b->nb, dest->elems[0]->def, src[0]),
+                                     src[0]->bit_size);
       break;
 
    case SpvOpISubBorrow:
       vtn_assert(glsl_type_is_struct_or_ifc(dest_type));
       dest->elems[0]->def = nir_isub(&b->nb, src[0], src[1]);
-      dest->elems[1]->def = nir_usub_borrow(&b->nb, src[0], src[1]);
+      dest->elems[1]->def = nir_b2iN(&b->nb,
+                                     nir_ult(&b->nb, src[0], src[1]),
+                                     src[0]->bit_size);
       break;
 
    case SpvOpUMulExtended: {

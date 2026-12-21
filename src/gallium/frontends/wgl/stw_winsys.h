@@ -65,6 +65,9 @@ struct stw_winsys_framebuffer
    void
    (*set_latency)(struct stw_winsys_framebuffer *fb,
                   int latency);
+
+   void
+   (*invalidate_background)(struct stw_winsys_framebuffer *fb);
 };
 
 struct stw_winsys
@@ -135,6 +138,12 @@ struct stw_winsys
     */
    const char *
    (*get_name)(void);
+
+   /**
+    * Get the driconf options of the screen that was created (optional)
+    */
+   const struct driOptionDescription *
+   (*get_driconf)(unsigned *count);
 };
 
 bool

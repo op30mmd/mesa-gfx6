@@ -105,7 +105,6 @@ nv30_init_screen_caps(struct nv30_screen *screen)
    caps->device_type = dev->info.type == NV_DEVICE_TYPE_DIS
       ? PIPE_DEVICE_TYPE_DISCRETE_GPU
       : PIPE_DEVICE_TYPE_INTEGRATED_GPU;
-   caps->endianness = PIPE_ENDIAN_LITTLE;
    caps->constant_buffer_offset_alignment = 16;
    caps->min_map_buffer_alignment = NOUVEAU_MIN_BUFFER_MAP_ALIGN;
    caps->max_viewports = 1;
@@ -360,10 +359,10 @@ nv30_screen_is_format_supported(struct pipe_screen *pscreen,
    .lower_fdiv = true,\
    .lower_insert_byte = true,\
    .lower_insert_word = true,\
-   .lower_fdph = true,\
    .lower_flrp64 = true,\
    .lower_fmod = true, \
    .lower_fceil = true, \
+   .lower_fsqrt = true, \
    .lower_uniforms_to_ubo = true,\
    .force_indirect_unrolling = nir_var_all,\
    .force_indirect_unrolling_sampler = true,\

@@ -38,6 +38,36 @@ static constexpr uint8_t av1_quantizer_to_qindex[64] = {
    224, 228, 232, 236, 240, 244, 249, 255,
 };
 
+enum pipe_format
+ConvertAVEncVProfileToPipeFormat( enum eAVEncAV1VProfile profile )
+{
+   switch( profile )
+   {
+      case eAVEncAV1VProfile_Main_420_8:
+         return PIPE_FORMAT_NV12;
+      case eAVEncAV1VProfile_Main_420_10:
+         return PIPE_FORMAT_P010;
+      default:
+         UNREACHABLE( "Unsupported H.265 profile" );
+         return PIPE_FORMAT_NONE;
+   }
+}
+
+GUID
+ConvertAVEncVProfileToSubtype( enum eAVEncAV1VProfile profile )
+{
+   switch( profile )
+   {
+      case eAVEncAV1VProfile_Main_420_8:
+         return MFVideoFormat_NV12;
+      case eAVEncAV1VProfile_Main_420_10:
+         return MFVideoFormat_P010;
+      default:
+         UNREACHABLE( "Unsupported AV1 profile" );
+         return GUID_NULL;
+   }
+}
+
 // utility function to compute the cropping rectangle given texture and output dimensions
 static void
 ComputeCroppingRect( const UINT32 textureWidth,
@@ -290,15 +320,12 @@ CDX12EncHMFT::PrepareForEncodeHelper( LPDX12EncodeContext pDX12EncodeContext,
                                       uint32_t moveRegionFrameNum )
 {
    HRESULT hr = S_OK;
-   hr;
    pipe_av1_enc_picture_desc *pPicInfo = &pDX12EncodeContext->encoderPicInfo.av1enc;
    // Initialize raw headers array
    pPicInfo->raw_headers = UTIL_DYNARRAY_INIT;
 
    const reference_frames_tracker_frame_descriptor_av1 *cur_frame_desc = nullptr;
 
-   uint32_t height_in_blocks = 0;
-   uint32_t width_in_blocks = 0;
    uint32_t rate_ctrl_active_layer_index = 0;
 
    pPicInfo->requested_metadata = m_EncoderCapabilities.m_HWSupportedMetadataFlags;
@@ -347,10 +374,6 @@ CDX12EncHMFT::PrepareForEncodeHelper( LPDX12EncodeContext pDX12EncodeContext,
       pPicInfo->roi.region[0].height =
          ( pDX12EncodeContext->video_roi_area.rect.bottom - pDX12EncodeContext->video_roi_area.rect.top );
    }
-
-   // Slices data
-   height_in_blocks = ( ( pDX12EncodeContext->pPipeVideoBuffer->height + 15 ) >> 4 );
-   width_in_blocks = ( ( pDX12EncodeContext->pPipeVideoBuffer->width + 15 ) >> 4 );
 
    // Rate control
    // Currently frame_descriptor_h26x decides which temporal layer the current frame is on (e.g temporal_id)
@@ -628,10 +651,12 @@ CDX12EncHMFT::CreateGOPTracker( uint32_t textureWidth, uint32_t textureHeight )
    // Validate logic expression (m_uiMaxLongTermReferences != 0) => (m_uiBFrameCount == 0)
    CHECKBOOL_GOTO( ( m_uiMaxLongTermReferences == 0 ) || ( m_uiBFrameCount == 0 ), MF_E_OUT_OF_RANGE, done );
 
-   // Ensure that the number of long term references is <= than the max supported by HW
-   CHECKBOOL_GOTO( ( m_uiMaxLongTermReferences <= m_EncoderCapabilities.m_uiMaxHWSupportedLongTermReferences ),
-                   MF_E_OUT_OF_RANGE,
-                   done );
+   if( m_uiMaxLongTermReferences > 0 )
+   {
+      CHECKBOOL_GOTO( m_EncoderCapabilities.m_uiMaxHWSupportedLongTermReferences >= 1,
+                      E_INVALIDARG,
+                      done );
+   }
 
    assert( m_uiBFrameCount == 0 );
    assert( m_uiMaxNumRefFrame == m_pPipeVideoCodec->max_references );
@@ -677,4 +702,80 @@ done:
    return hr;
 }
 
+// utility to convert from AVEncVProfile to pipe_video_profile
+enum pipe_video_profile
+CDX12EncHMFT::ConvertAVEncVProfileToPipeVideoProfile( struct vl_screen *vlScreen, eAVEncAV1VProfile profile )
+{
+   enum pipe_video_profile pipeProfile = PIPE_VIDEO_PROFILE_UNKNOWN;
+
+   switch( profile )
+   {
+      case eAVEncAV1VProfile_Main_420_8:
+         pipeProfile = PIPE_VIDEO_PROFILE_AV1_MAIN;
+         break;
+      case eAVEncAV1VProfile_Main_420_10:
+         pipeProfile = PIPE_VIDEO_PROFILE_AV1_MAIN;
+         break;
+      default:
+         break;
+   }
+
+   if( !vlScreen->pscreen->get_video_param( vlScreen->pscreen, pipeProfile, PIPE_VIDEO_ENTRYPOINT_ENCODE, PIPE_VIDEO_CAP_SUPPORTED ) )
+   {
+      return PIPE_VIDEO_PROFILE_UNKNOWN;
+   }
+
+   return pipeProfile;
+}
+
+HRESULT
+CDX12EncHMFT::CheckOutputMediaSubType( IMFMediaType *pmt, enum pipe_video_profile &videoProfile )
+{
+   HRESULT hr;
+   enum eAVEncAV1VProfile AVEncProfile = eAVEncAV1VProfile_Main_420_8; // default value when user don't set profile explicitly
+   GUID subType;
+
+   videoProfile = PIPE_VIDEO_PROFILE_UNKNOWN;
+   CHECKHR_GOTO( pmt->GetGUID( MF_MT_SUBTYPE, &subType ), done );
+   CHECKBOOL_GOTO( subType.Data1 == FOURCC_AV01, MF_E_INVALIDMEDIATYPE, done );
+   (void) ( pmt->GetUINT32( MF_MT_VIDEO_PROFILE, (UINT32 *) &AVEncProfile ) ); // use default value if not set by user
+   CHECKBOOL_GOTO( ( AVEncProfile == eAVEncAV1VProfile_Main_420_8 ) || ( AVEncProfile == eAVEncAV1VProfile_Main_420_10 ),
+                   MF_E_INVALIDMEDIATYPE,
+                   done );
+   CHECKNULL_GOTO( m_pVlScreen, MF_E_INVALIDMEDIATYPE, done );
+   videoProfile = ConvertAVEncVProfileToPipeVideoProfile( m_pVlScreen, AVEncProfile );
+
+done:
+   if( FAILED( hr ) )
+   {
+      MFE_ERROR( "[dx12 hmft 0x%p] Invalid media subtype - hr=0x%x", this, hr );
+   }
+   return hr;
+}
+
+HRESULT
+CDX12EncHMFT::CheckInputMediaSubType( IMFMediaType *pmt )
+{
+   HRESULT hr;
+   GUID subType;
+
+   CHECKHR_GOTO( pmt->GetGUID( MF_MT_SUBTYPE, &subType ), done );
+
+   switch( subType.Data1 )
+   {
+      case FOURCC_NV12:
+      case FOURCC_P010:
+         hr = S_OK;
+         break;
+      default:
+         hr = MF_E_INVALIDMEDIATYPE;
+         break;
+   }
+done:
+   if( FAILED( hr ) )
+   {
+      MFE_ERROR( "[dx12 hmft 0x%p] Invalid media subtype - hr=0x%x", this, hr );
+   }
+   return hr;
+}
 #endif

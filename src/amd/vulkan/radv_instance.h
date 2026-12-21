@@ -17,7 +17,7 @@
 #include "radv_radeon_winsys.h"
 #include "vk_instance.h"
 
-#ifdef ANDROID_STRICT
+#ifdef MESA_ANDROID_STRICT
 #define RADV_API_VERSION VK_MAKE_VERSION(1, 1, VK_HEADER_VERSION)
 #else
 #define RADV_API_VERSION     VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION)
@@ -33,9 +33,7 @@ enum radv_debug_flag {
    RADV_DEBUG_DUMP_SHADER_STATS,
    RADV_DEBUG_NO_HIZ,
    RADV_DEBUG_ALL_BOS,
-   RADV_DEBUG_NO_IB_CHAINING,
    RADV_DEBUG_DUMP_SPIRV,
-   RADV_DEBUG_ZERO_VRAM,
    RADV_DEBUG_SYNC_SHADERS,
    RADV_DEBUG_DUMP_PREOPT_IR,
    RADV_DEBUG_INFO,
@@ -93,6 +91,7 @@ enum radv_debug_flag {
    RADV_DEBUG_FULL_SYNC,
    RADV_DEBUG_NO_TMZ,
    RADV_DEBUG_NO_HEAP,
+   RADV_DEBUG_BLIT,
    RADV_DEBUG_NO_FLUSH_POSTAMBLE,
    RADV_DEBUG_NO_FLUSH_PERIP,
    RADV_DEBUG_NO_FLUSH_L2,
@@ -164,6 +163,9 @@ enum radv_trace_mode {
    RADV_TRACE_MODE_CTX_ROLLS = 1 << (VK_TRACE_MODE_COUNT + 3),
 
    RADV_TRACE_MODE_RANGES = 1 << (VK_TRACE_MODE_COUNT + 4),
+
+   /** Radeon Developer Panel connection */
+   RADV_TRACE_MODE_RDP = 1 << (VK_TRACE_MODE_COUNT + 5),
 };
 
 struct radv_instance {
@@ -182,6 +184,11 @@ struct radv_instance {
    enum radeon_ctx_pstate profile_pstate;
 
    FILE *pso_history_logfile;
+
+   /* DevDriver for RDP connection - opaque pointer to ac_devdriver_server */
+   void *devdriver;
+   /* Serializes DevDriver late device init when several devices are created concurrently. */
+   simple_mtx_t devdriver_mtx;
 };
 
 VK_DEFINE_HANDLE_CASTS(radv_instance, vk.base, VkInstance, VK_OBJECT_TYPE_INSTANCE)

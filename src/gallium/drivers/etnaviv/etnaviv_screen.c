@@ -27,6 +27,7 @@
 
 #include "etnaviv_screen.h"
 
+#include "layout/eil.h"
 #include "hw/common.xml.h"
 
 #include "etnaviv_compiler.h"
@@ -181,10 +182,8 @@ etna_init_single_shader_caps(struct etna_screen *screen, mesa_shader_stage shade
    caps->max_outputs = screen->specs.max_vs_outputs;
    caps->max_temps = 64; /* Max native temporaries. */
    caps->max_const_buffers = ubo_enable ? ETNA_MAX_CONST_BUF : 1;
-   caps->cont_supported = true;
    caps->indirect_temp_addr = true;
    caps->indirect_const_addr = true;
-   caps->tgsi_sqrt_supported = VIV_FEATURE(screen, ETNA_FEATURE_HAS_SQRT_TRIG);
    caps->integers = screen->info->halti >= 2;
 
    caps->max_texture_samplers =
@@ -258,15 +257,16 @@ etna_init_screen_caps(struct etna_screen *screen)
    caps->string_marker = true;
    caps->frontend_noop = true;
    caps->framebuffer_no_attachment = true;
-   caps->vertex_input_alignment = PIPE_VERTEX_INPUT_ALIGNMENT_4BYTE;
+   caps->vertex_input_alignment = screen->info->halti >= 0 ?
+      PIPE_VERTEX_INPUT_ALIGNMENT_NONE : PIPE_VERTEX_INPUT_ALIGNMENT_4BYTE;
    caps->native_fence_fd = screen->drm_version >= ETNA_DRM_VERSION_FENCE_FD;
    caps->fs_position_is_sysval = true;
    caps->fs_face_is_integer_sysval = true; /* note: not integer */
    caps->fs_point_is_sysval = false;
    caps->native_fp32_depth = false;
    caps->generate_mipmap =
-   caps->clear_scissored = screen->specs.use_blt;
-   caps->clear_masked = screen->specs.use_blt &&
+   caps->clear_scissored = VIV_FEATURE(screen, ETNA_FEATURE_BLT_ENGINE);
+   caps->clear_masked = VIV_FEATURE(screen, ETNA_FEATURE_BLT_ENGINE) &&
                         VIV_FEATURE(screen, ETNA_FEATURE_BLT_64BPP_MASKED_CLEAR_FIX);
    caps->blend_equation_advanced =
       VIV_FEATURE(screen, ETNA_FEATURE_PE_ADVANCE_BLEND_PART0) ?
@@ -275,6 +275,7 @@ etna_init_screen_caps(struct etna_screen *screen)
    /* Memory */
    caps->constant_buffer_offset_alignment = 256;
    caps->min_map_buffer_alignment = 4096;
+   caps->invalidate_buffer = true;
 
    caps->npot_textures = true; /* VIV_FEATURE(priv->dev, chipMinorFeatures1, NON_POWER_OF_TWO); */
 
@@ -303,7 +304,8 @@ etna_init_screen_caps(struct etna_screen *screen)
    caps->max_stream_output_interleaved_components = 64;
 
    caps->max_vertex_attrib_stride = screen->info->halti >= 2 ? 2048 : 128;
-   caps->max_vertex_element_src_offset = 255;
+   caps->max_vertex_element_src_offset =
+      VIV_FEATURE(screen, ETNA_FEATURE_NEW_GPIPE) ? 2047 : 255;
    caps->max_vertex_buffers = screen->info->gpu.stream_count;
    caps->vs_instanceid =
    caps->vertex_element_instance_divisor = VIV_FEATURE(screen, ETNA_FEATURE_HALTI2);
@@ -322,8 +324,7 @@ etna_init_screen_caps(struct etna_screen *screen)
 
    caps->min_texel_offset = -8;
    caps->max_texel_offset = 7;
-   caps->max_texture_gather_components =
-      (VIV_FEATURE(screen, ETNA_FEATURE_HALTI5) && DBG_ENABLED(ETNA_DBG_DEQP)) ? 4 : 0;
+   caps->max_texture_gather_components = VIV_FEATURE(screen, ETNA_FEATURE_HALTI5) ? 4 : 0;
    caps->seamless_cube_map_per_texture =
    caps->seamless_cube_map = VIV_FEATURE(screen, ETNA_FEATURE_SEAMLESS_CUBE_MAP);
    caps->texture_multisample = gpu_supports_msaa(screen, ETNA_MAX_SAMPLES) &&
@@ -428,57 +429,18 @@ gpu_supports_texture_target(struct etna_screen *screen,
 }
 
 static bool
-gpu_supports_texture_format(struct etna_screen *screen, uint32_t fmt,
+gpu_supports_texture_format(struct etna_screen *screen,
                             enum pipe_format format)
 {
-   bool supported = true;
-
-   if (fmt == TEXTURE_FORMAT_ETC1)
-      supported = VIV_FEATURE(screen, ETNA_FEATURE_ETC1_TEXTURE_COMPRESSION);
-
-   if (fmt >= TEXTURE_FORMAT_DXT1 && fmt <= TEXTURE_FORMAT_DXT4_DXT5)
-      supported = VIV_FEATURE(screen, ETNA_FEATURE_DXT_TEXTURE_COMPRESSION);
+   if (!eil_format_supports_sampling(screen->info, util_format_linear(format)))
+      return false;
 
    if (util_format_is_srgb(format))
-      supported = VIV_FEATURE(screen, ETNA_FEATURE_HALTI0);
-
-   if (fmt & EXT_FORMAT)
-      supported = VIV_FEATURE(screen, ETNA_FEATURE_HALTI0);
-
-   if (fmt & ASTC_FORMAT) {
-      supported = screen->specs.tex_astc;
-   }
-
-   if (util_format_is_snorm(format))
-      supported = VIV_FEATURE(screen, ETNA_FEATURE_HALTI1);
-
-   if (format != PIPE_FORMAT_S8_UINT_Z24_UNORM &&
-       (util_format_is_pure_integer(format) || util_format_is_float(format)))
-      supported = VIV_FEATURE(screen, ETNA_FEATURE_HALTI2);
-
-   /* 128-bit formats sample as paired planes: G32R32F via the half-float pipe,
-    * G32R32I only on halti5+.
-    */
-   if (format_is_128bit(format))
-      supported = util_format_is_pure_integer(format)
-         ? VIV_FEATURE(screen, ETNA_FEATURE_HALTI5)
-         : VIV_FEATURE(screen, ETNA_FEATURE_HALF_FLOAT);
-
-   if (format == PIPE_FORMAT_S8_UINT)
-      supported = VIV_FEATURE(screen, ETNA_FEATURE_S8);
+      return VIV_FEATURE(screen, ETNA_FEATURE_HALTI0);
 
    if (format == PIPE_FORMAT_S8X24_UINT ||
        format == PIPE_FORMAT_X32_S8X24_UINT)
-      supported = gpu_supports_texture_desc(screen);
-
-   if (etna_format_needs_yuv_tiler(format))
-      supported = VIV_FEATURE(screen, ETNA_FEATURE_YUV420_TILER);
-
-   if (!supported)
-      return false;
-
-   if (texture_format_needs_swiz(format))
-      return VIV_FEATURE(screen, ETNA_FEATURE_HALTI0);
+      return gpu_supports_texture_desc(screen);
 
    return true;
 }
@@ -495,10 +457,16 @@ gpu_supports_multisampled_blitter_resolve(const struct etna_screen *screen,
    case PIPE_FORMAT_R16_FLOAT:
    case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R11G11B10_FLOAT:
+   case PIPE_FORMAT_R32_FLOAT:
       /* handled by u_blitter */
       return true;
+   case PIPE_FORMAT_R32G32_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R32G32B32A32_FLOAT:
+      /* handled by u_blitter, rendering needs 64 bit float MSAA in the PE */
+      return VIV_FEATURE(screen, ETNA_FEATURE_MSAA_FLOAT_64BIT);
    default:
-      return !screen->specs.use_blt &&
+      return !VIV_FEATURE(screen, ETNA_FEATURE_BLT_ENGINE) &&
              util_format_get_blocksize(format) <= 4 &&
              (util_format_is_unorm(format) ||
               util_format_is_pure_integer(format));
@@ -509,13 +477,14 @@ static bool
 gpu_supports_render_format(struct etna_screen *screen, enum pipe_format format,
                            unsigned sample_count)
 {
-   const uint32_t fmt = translate_pe_format(format, screen);
+   if (!eil_format_supports_rendering(screen->info, util_format_linear(format)))
+      return false;
 
-   if (fmt == ETNA_NO_MATCH)
+   if (util_format_is_srgb(format) && !VIV_FEATURE(screen, ETNA_FEATURE_HALTI3))
       return false;
 
    if (sample_count > 1) {
-      if (screen->specs.use_blt) {
+      if (VIV_FEATURE(screen, ETNA_FEATURE_BLT_ENGINE)) {
          if (translate_blt_format(format) == ETNA_NO_MATCH &&
              !gpu_supports_multisampled_blitter_resolve(screen, format, sample_count))
             return false;
@@ -525,35 +494,11 @@ gpu_supports_render_format(struct etna_screen *screen, enum pipe_format format,
             return false;
 
          /* RS format or u_blitter fallback support */
-         if (translate_rs_format(format, screen->info->halti >= 5) == ETNA_NO_MATCH &&
+         if (translate_rs_format(format, screen->info) == ETNA_NO_MATCH &&
              !gpu_supports_multisampled_blitter_resolve(screen, format, sample_count))
             return false;
       }
    }
-
-   if (format == PIPE_FORMAT_R8_UNORM)
-      return VIV_FEATURE(screen, ETNA_FEATURE_HALTI5);
-
-   /* figure out 8bpp RS clear to enable these formats */
-   if (format == PIPE_FORMAT_R8_SINT || format == PIPE_FORMAT_R8_UINT)
-      return VIV_FEATURE(screen, ETNA_FEATURE_HALTI5);
-
-   if (util_format_is_srgb(format))
-      return VIV_FEATURE(screen, ETNA_FEATURE_HALTI3);
-
-   /* 128-bit formats render as paired G32R32F targets via the half-float pipe. */
-   if (format_is_128bit(format))
-      return VIV_FEATURE(screen, ETNA_FEATURE_HALF_FLOAT);
-
-   if (util_format_is_pure_integer(format) || util_format_is_float(format))
-      return VIV_FEATURE(screen, ETNA_FEATURE_HALTI2);
-
-   if (format == PIPE_FORMAT_R8G8_UNORM)
-      return VIV_FEATURE(screen, ETNA_FEATURE_HALTI2);
-
-   /* any other extended format is HALTI0 (only R10G10B10A2?) */
-   if (fmt >= PE_FORMAT_R16F)
-      return VIV_FEATURE(screen, ETNA_FEATURE_HALTI0);
 
    return true;
 }
@@ -561,33 +506,7 @@ gpu_supports_render_format(struct etna_screen *screen, enum pipe_format format,
 static bool
 gpu_supports_vertex_format(struct etna_screen *screen, enum pipe_format format)
 {
-   if (translate_vertex_format_type(format) == ETNA_NO_MATCH)
-      return false;
-
-   if (util_format_is_pure_integer(format))
-      return VIV_FEATURE(screen, ETNA_FEATURE_HALTI2);
-
-   /* ARB_vertex_type_2_10_10_10_rev */
-   if (format == PIPE_FORMAT_R10G10B10A2_UNORM ||
-       format == PIPE_FORMAT_B10G10R10A2_UNORM ||
-       format == PIPE_FORMAT_R10G10B10A2_SNORM ||
-       format == PIPE_FORMAT_B10G10R10A2_SNORM ||
-       format == PIPE_FORMAT_R10G10B10A2_USCALED ||
-       format == PIPE_FORMAT_B10G10R10A2_USCALED ||
-       format == PIPE_FORMAT_R10G10B10A2_SSCALED ||
-       format == PIPE_FORMAT_B10G10R10A2_SSCALED)
-      return VIV_FEATURE(screen, ETNA_FEATURE_HALTI2);
-
-   return true;
-}
-
-static bool
-gpu_supports_depth_stencil_format(struct etna_screen *screen, enum pipe_format format)
-{
-   if (format == PIPE_FORMAT_S8_UINT)
-      return VIV_FEATURE(screen, ETNA_FEATURE_S8);
-
-   return true;
+   return eil_format_supports_vertex_fetch(screen->info, format);
 }
 
 static bool
@@ -620,20 +539,12 @@ etna_screen_is_format_supported(struct pipe_screen *pscreen,
    }
 
    if (usage & PIPE_BIND_DEPTH_STENCIL) {
-      uint32_t fmt = translate_depth_format(format);
-
-      if (!gpu_supports_depth_stencil_format(screen, format))
-         fmt = ETNA_NO_MATCH;
-
-      if (fmt != ETNA_NO_MATCH)
+      if (eil_format_supports_depth_stencil(screen->info, format))
          allowed |= PIPE_BIND_DEPTH_STENCIL;
    }
 
    if (usage & PIPE_BIND_SAMPLER_VIEW) {
-      uint32_t fmt = translate_texture_format(format, screen);
-
-      if (!gpu_supports_texture_format(screen, fmt, format))
-         fmt = ETNA_NO_MATCH;
+      bool supported = gpu_supports_texture_format(screen, format);
 
       /* lower_txf_ms_dynamic(..) always fetches four samples, so 4x is the
        * only multisample layout that can be sampled.
@@ -641,9 +552,9 @@ etna_screen_is_format_supported(struct pipe_screen *pscreen,
       if (sample_count > 1 &&
           (sample_count != ETNA_MAX_SAMPLES ||
            !gpu_supports_texture_desc(screen)))
-         fmt = ETNA_NO_MATCH;
+         supported = false;
 
-      if (fmt != ETNA_NO_MATCH)
+      if (supported)
          allowed |= PIPE_BIND_SAMPLER_VIEW;
    }
 
@@ -704,6 +615,16 @@ etna_screen_query_dmabuf_modifiers(struct pipe_screen *pscreen,
    int mods_multiplier = 1;
    int i, j;
 
+   /* The YUV tiler reads linear planes only. */
+   if (etna_format_needs_yuv_tiler(format)) {
+      if (max && modifiers)
+         modifiers[0] = DRM_FORMAT_MOD_LINEAR;
+      if (max && external_only)
+         external_only[0] = 1;
+      *count = 1;
+      return;
+   }
+
    if (DBG_ENABLED(ETNA_DBG_SHARED_TS) &&
        VIV_FEATURE(screen, ETNA_FEATURE_FAST_CLEAR)) {
       /* If TS is supported expose the TS modifiers. GPUs with feature
@@ -711,7 +632,7 @@ etna_screen_query_dmabuf_modifiers(struct pipe_screen *pscreen,
        * older cores support exactly one TS layout.
        */
       if (VIV_FEATURE(screen, ETNA_FEATURE_CACHE128B256BPERLINE))
-         if (screen->specs.v4_compression &&
+         if (VIV_FEATURE(screen, ETNA_FEATURE_V4_COMPRESSION) &&
              translate_ts_format(format) != ETNA_NO_MATCH)
             mods_multiplier += 4;
          else
@@ -775,12 +696,17 @@ etna_screen_is_dmabuf_modifier_supported(struct pipe_screen *pscreen,
    uint64_t ts_mod = modifier & VIVANTE_MOD_TS_MASK;
    int i;
 
+   if (etna_format_needs_yuv_tiler(format) &&
+       modifier != DRM_FORMAT_MOD_LINEAR)
+      return false;
+
    for (i = 0; i < num_base_mods; i++) {
       if (base_mod != supported_modifiers[i])
          continue;
 
       if ((modifier & VIVANTE_MOD_COMP_DEC400) &&
-          (!screen->specs.v4_compression || translate_ts_format(format) == ETNA_NO_MATCH))
+          (!VIV_FEATURE(screen, ETNA_FEATURE_V4_COMPRESSION) ||
+           translate_ts_format(format) == ETNA_NO_MATCH))
          return false;
 
       if (ts_mod) {
@@ -907,31 +833,25 @@ etna_get_specs(struct etna_screen *screen)
    if (etna_core_has_feature(info, ETNA_FEATURE_CORE_GPU)) {
       instruction_count = info->gpu.max_instructions;
       screen->specs.pixel_pipes = info->gpu.pixel_pipes;
-
-      if (screen->npu)
-         info = etna_gpu_get_core_info(screen->npu);
    }
 
-   if (etna_core_has_feature(info, ETNA_FEATURE_CORE_NPU)) {
-      if (etna_core_has_feature(info, ETNA_FEATURE_NN_XYDP0))
+   if (screen->npu) {
+      const struct etna_core_info *npu_info = etna_gpu_get_core_info(screen->npu);
+
+      if (etna_core_has_feature(npu_info, ETNA_FEATURE_NN_XYDP0))
          screen->specs.nn_core_version = 8;
-      else if (etna_core_has_feature(info, ETNA_FEATURE_VIP_V7))
+      else if (etna_core_has_feature(npu_info, ETNA_FEATURE_VIP_V7))
          screen->specs.nn_core_version = 7;
       else
          screen->specs.nn_core_version = 6;
    }
 
-   screen->info->halti = info->halti;
-   if (screen->info->halti >= 0)
-      DBG("etnaviv: GPU arch: HALTI%d", screen->info->halti);
+   if (info->halti >= 0)
+      DBG("etnaviv: GPU arch: HALTI%d", info->halti);
    else
       DBG("etnaviv: GPU arch: pre-HALTI");
 
-   screen->specs.can_supertile =
-      VIV_FEATURE(screen, ETNA_FEATURE_SUPER_TILED);
-   screen->specs.bits_per_tile =
-      !VIV_FEATURE(screen, ETNA_FEATURE_2BITPERTILE) ||
-      VIV_FEATURE(screen, ETNA_FEATURE_CACHE128B256BPERLINE) ? 4 : 2;
+   screen->specs.bits_per_tile = eil_ts_bits_per_tile(info);
 
    screen->specs.ts_clear_value =
       VIV_FEATURE(screen, ETNA_FEATURE_DEC400) ? 0xffffffff :
@@ -940,12 +860,6 @@ etna_get_specs(struct etna_screen *screen)
    screen->specs.vs_need_z_div =
       screen->info->model < 0x1000 && screen->info->model != 0x880;
    screen->specs.has_unified_instmem = instruction_count > 256;
-   screen->specs.has_new_transcendentals =
-      VIV_FEATURE(screen, ETNA_FEATURE_HAS_FAST_TRANSCENDENTALS);
-   screen->specs.has_no_oneconst_limit =
-      VIV_FEATURE(screen, ETNA_FEATURE_SH_NO_ONECONST_LIMIT);
-   screen->specs.v4_compression =
-      VIV_FEATURE(screen, ETNA_FEATURE_V4_COMPRESSION);
 
    /* XXX: The feature bit gating the bugfix is an educated guess */
    screen->specs.correct_stencil_valuemask = VIV_FEATURE(screen, ETNA_FEATURE_PE_DITHER_FIX);
@@ -1027,18 +941,14 @@ etna_get_specs(struct etna_screen *screen)
    screen->specs.max_rendertarget_size =
       VIV_FEATURE(screen, ETNA_FEATURE_RENDERTARGET_8K) ? 8192 : 2048;
 
-   screen->specs.single_buffer = VIV_FEATURE(screen, ETNA_FEATURE_SINGLE_BUFFER);
-   if (screen->specs.single_buffer)
+   if (VIV_FEATURE(screen, ETNA_FEATURE_SINGLE_BUFFER))
       DBG("etnaviv: Single buffer mode enabled with %d pixel pipes", screen->specs.pixel_pipes);
-   screen->specs.pe_multitiled = screen->specs.pixel_pipes > 1 &&
-                                 !screen->specs.single_buffer;
+   screen->specs.pe_multitiled = eil_pe_multitiled(info);
 
-   if (VIV_FEATURE(screen, ETNA_FEATURE_TEXTURE_ASTC) &&
-       !VIV_FEATURE(screen, ETNA_FEATURE_NO_ASTC))
+   if (VIV_FEATURE(screen, ETNA_FEATURE_TEXTURE_ASTC)) {
       perf_debug_ctx(NULL, "Hardware ASTC disabled, ASTC is decoded on the CPU");
-   screen->specs.tex_astc = false;
-
-   screen->specs.use_blt = VIV_FEATURE(screen, ETNA_FEATURE_BLT_ENGINE);
+      etna_core_disable_feature(screen->info, ETNA_FEATURE_TEXTURE_ASTC);
+   }
 
    /* Only allow fast clear with MC2.0 or MMUv2, as the TS unit bypasses the
     * memory offset for the MMUv1 linear window on MC1.0 and we have no way to
@@ -1076,10 +986,7 @@ etna_screen_bo_from_handle(struct pipe_screen *pscreen,
 static struct disk_cache *
 etna_get_disk_shader_cache(struct pipe_screen *pscreen)
 {
-   struct etna_screen *screen = etna_screen(pscreen);
-   struct etna_compiler *compiler = screen->compiler;
-
-   return compiler->disk_cache;
+   return etna_screen(pscreen)->disk_cache;
 }
 
 static int

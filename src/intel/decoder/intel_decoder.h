@@ -262,6 +262,15 @@ struct intel_batch_decode_hash {
    uint64_t hash;
 };
 
+struct intel_compute_walker {
+   /* Compute walker data that is going to be used in intel_hang_replay.
+    */
+   bool emit_inline_parameter;
+   bool btd_mode;
+   uint32_t inline_data[8];
+   unsigned inline_data_count;
+};
+
 struct intel_batch_decode_ctx {
    /**
     * Return information about the buffer containing the given address.
@@ -280,6 +289,9 @@ struct intel_batch_decode_ctx {
                          const void *data,
                          unsigned data_length);
 
+   void (*compute_walker)(void *user_data,
+                          const struct intel_compute_walker *walker);
+
    void *user_data;
 
    FILE *fp;
@@ -294,6 +306,7 @@ struct intel_batch_decode_ctx {
    uint64_t bt_pool_base;
    uint64_t dynamic_base;
    uint64_t instruction_base;
+   uint64_t workaround_address;
 
    int max_vbo_decoded_lines;
 
@@ -306,6 +319,9 @@ struct intel_batch_decode_ctx {
    struct hash_table *filters;
    struct hash_table *stats;
    struct intel_batch_decode_hash shader_hash;
+
+   uint64_t jump_edit_location;
+   uint64_t jump_edit_address;
 
    void (*disassemble_program)(struct intel_batch_decode_ctx *ctx,
                                uint64_t ksp,

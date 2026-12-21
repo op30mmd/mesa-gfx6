@@ -6,7 +6,7 @@ comm: deqp-vk
 cmdline: ./deqp-vk --deqp-log-images=enable --deqp-log-filename=/home/anholt/TestResults.qpa --deqp-surface-type=pbuffer --deqp-surface-width=256 --deqp-surface-height=256 --deqp-gl-config-name=rgba8888d24s8ms0 --deqp-case=dEQP-VK.renderpass2.dedicated_allocation.attachment_allocation.roll.46
 gpu-initialized: 1
 revision: 618 (6.1.8.0)
-Got chip_id=0x6010800
+Got chip_id=0x6010800 (FD618)
 rbbm-status: 0x00000000
 ringbuffer:
   - id: 0
@@ -309,7 +309,7 @@ registers:
 	00010000	RBBM_STATUS2: 0x10000
 	00620001	RBBM_STATUS3: { 0x620001 }
 	8107471e	CP_STATUS_1: 0x8107471e
-	00020001	0x3c00: 00020001
+	00020001	GBIF_CX_CONFIG: 0x20001
 	00000000	GBIF_SCACHE_CNTL0: 0
 	00000000	GBIF_SCACHE_CNTL1: 0
 	00070600	GBIF_QSB_SIDE0: 0x70600

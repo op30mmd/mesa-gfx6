@@ -25,6 +25,8 @@ typedef union {
    };
    uint64_t key; /* use with hash_table_u64 */
 } ac_ps_resolve_key;
+static_assert(sizeof(ac_ps_resolve_key) == sizeof(uint64_t),
+              "ac_ps_resolve_key: bitfields must fit in key");
 
 /* Only immutable settings. */
 struct ac_ps_resolve_options {
@@ -46,13 +48,24 @@ ac_create_resolve_ps(const struct ac_ps_resolve_options *options,
 /* This describes all possible variants of the compute blit shader. */
 typedef union {
    struct {
-      bool use_aco:1;
       /* Workgroup settings. */
-      uint8_t wg_dim:2; /* 1, 2, or 3 */
+      bool wave32:1;
+      uint8_t log_num_waves:2; /* The workgroup size is wave_size << log_num_waves. */
+      uint8_t invoc_dim:2; /* How many components of local invocation IDs are non-zero: 1-3 */
+      uint8_t wg_dim:2; /* How many components of workgroup IDs are non-zero: 1-3 */
       bool has_start_xyz:1;
       bool format_is_96bit:1;
       bool addr_math_64bit:1;
-      /* The size of a block of pixels that a single thread will process. */
+      /* How many lanes process all samples.
+       * 0 = all samples are processed by 1 lane.
+       * 1 = 1/2 samples are processed by 1 lane.
+       * 2 = 1/4 samples are processed by 1 lane.
+       * 3 = 1/8 samples are processed by 1 lane.
+       */
+      uint8_t log_num_lanes_divide_samples:2;
+      /* The pixel block size each lane processes if log_num_lanes_divide_samples == 0.
+       * If log_num_lanes_divide_samples > 0, these must all be 0.
+       */
       uint8_t log_lane_width:3;
       uint8_t log_lane_height:2;
       uint8_t log_lane_depth:2;
@@ -66,20 +79,24 @@ typedef union {
       bool src_has_z:1;
       bool dst_has_z:1;
       bool src_has_non_identity_fmask:1;
+      bool dst_store_fmask:1;
+      bool copy_physical_samples:1;
       bool dst_is_rgb5:1;
       bool a16:1;
       bool d16:1;
+      bool force_f2f16_rtz:1;
       uint8_t log_samples:2;
-      /* If clearing, dst is MSAA, and only sample 0 is cleared to the clear value.
-       * If resolving, src is MSAA, dst is not MSAA, and only sample 0 is copied to dst.
-       * log2_samples is set to 0 in both cases.
-       */
-      bool sample0_only:1;
+      bool clear_sample0_only:1;
+      uint8_t resolve_mode:3; /* AC_NIR_RESOLVE_* */
+      bool dst_non_temporal:1;
       /* Source coordinate modifiers. */
+      uint8_t num_scaled_coords:2;
       bool x_clamp_to_edge:1;
       bool y_clamp_to_edge:1;
+      bool z_clamp_to_edge:1;
       bool flip_x:1;
       bool flip_y:1;
+      bool flip_z:1;
       /* Output modifiers. */
       bool sint_to_uint:1;
       bool uint_to_sint:1;
@@ -90,6 +107,8 @@ typedef union {
    };
    uint64_t key;
 } ac_cs_blit_key;
+static_assert(sizeof(ac_cs_blit_key) == sizeof(uint64_t),
+              "ac_cs_blit_key: bitfields must fit in key");
 
 typedef struct {
    /* Global options. */
@@ -97,7 +116,7 @@ typedef struct {
    const struct radeon_info *info;
    bool use_aco;        /* global driver setting */
    bool print_key;      /* print ac_ps_resolve_key into stderr */
-   bool fail_if_slow;   /* fail if a gfx blit is faster, set to false on compute queues */
+   bool is_compute_queue;
 
    bool is_nested;      /* for internal use, don't set */
 } ac_cs_blit_options;
@@ -109,6 +128,7 @@ typedef struct {
       bool is_array;          /* array or cube texture */
       unsigned width0;        /* level 0 width */
       unsigned height0;       /* level 0 height */
+      unsigned depth0;        /* level 0 depth for 3D images only */
       uint8_t num_samples;
       uint8_t level;
       struct pipe_box box;       /* negative width, height only legal for src */
@@ -118,10 +138,27 @@ typedef struct {
    bool src_is_sampler;
    bool src_has_non_identity_fmask;
 
+   /* When clearing, clear FMASK to 0. sample0_only must be true.
+    * When copying, FMASK is copied from src to dst.
+    */
+   bool dst_store_fmask;
+
+   /* Copy only the samples referenced by FMASK without the FMASK sample remapping. */
+   bool copy_physical_samples;
+
    /* When clearing, clear only sample 0. Only useful when FMASK is enabled.
     * When resolving, copy sample 0 to the single-sample destination.
     */
    bool sample0_only;
+
+   /* Whether the MIN or MAX resolve mode should be used. */
+   bool resolve_min_mode;
+   bool resolve_max_mode;
+
+   /* Whether linear filtering is enabled for the sampler. This only affects optional validation
+    * of other fields.
+    */
+   bool linear_filter;
 
    /* Whether src and dst are 96-bit formats.
     * The bindings should be storage buffers, whose 64-bit address is extracted to get >4GB
@@ -132,6 +169,24 @@ typedef struct {
 
    /* If src.surf == NULL, this is the clear color. */
    union pipe_color_union clear_color;
+
+   /* Fail if a draw-based clear/copy/blit/resolve operations is faster.
+    * Set to false on compute queues.
+    */
+   bool fail_if_slow;
+
+   /* Simulate the conversions done by certain fragment shaders for formats that use the FP16
+    * fragment shader export format:
+    * - VMEM upconverts UNORM4-10, SNORM4-10, FLOAT9-16 to FP32 (using D16=0).
+    * - ALU then downconverts the VMEM result using f2f16_rtz.
+    *
+    * These conversions are useless and RTZ rounding is unnecessary. This will be removed
+    * in the future.
+    */
+   bool force_f2f16_rtz;
+
+   /* Set ACCESS_NON_TEMPORAL for dst. */
+   bool dst_non_temporal;
 } ac_cs_blit_description;
 
 /* Dispatch parameters generated by the blit. */
@@ -155,6 +210,9 @@ nir_shader *
 ac_create_blit_cs(const ac_cs_blit_options *options, const ac_cs_blit_key *key);
 
 bool
+ac_should_use_compute_blit(const ac_cs_blit_options *options, const ac_cs_blit_description *blit);
+
+void
 ac_prepare_compute_blit(const ac_cs_blit_options *options,
                         const ac_cs_blit_description *blit,
                         ac_cs_blit_dispatches *dispatches);
@@ -162,29 +220,31 @@ ac_prepare_compute_blit(const ac_cs_blit_options *options,
 /* clear_buffer/copy_buffer compute shader. */
 typedef union {
    struct {
-      bool is_clear:1;
+      unsigned is_clear:1;
       unsigned dwords_per_thread:3; /* 1..4 allowed */
-      bool clear_value_size_is_12:1;
-      bool clear_value_size_is_4:1;
-      bool src_scalarize_for_sparse:1;
+      unsigned clear_value_size_is_12:1;
+      unsigned clear_value_size_is_4:1;
+      unsigned src_scalarize_for_sparse:1;
       /* Unaligned clears and copies. */
       unsigned src_align_offset:2; /* how much is the source address unaligned */
       unsigned dst_align_offset:4; /* the first thread shouldn't write this many bytes */
       unsigned dst_last_thread_bytes:4; /* if non-zero, the last thread should write this many bytes */
-      bool dst_single_thread_unaligned:1; /* only 1 thread executes, both previous fields apply */
-      bool has_start_thread:1; /* whether the first few threads should be skipped, making later
-                                  waves start on a 256B boundary */
-      bool addr_user_data:1;   /* pass src/dst addresses in user data SGPRs */
+      unsigned dst_single_thread_unaligned:1; /* only 1 thread executes, both previous fields apply */
+      unsigned has_start_thread:1; /* whether the first few threads should be skipped, making later
+                                      waves start on a 256B boundary */
+      unsigned addr_user_data:1;   /* pass src/dst addresses in user data SGPRs */
    };
    uint64_t key;
 } ac_cs_clear_copy_buffer_key;
+static_assert(sizeof(ac_cs_clear_copy_buffer_key) == sizeof(uint64_t),
+              "ac_cs_clear_copy_buffer_key: bitfields must fit in key");
 
 typedef struct {
    const nir_shader_compiler_options *nir_options;
    const struct radeon_info *info;
-   uint64_t prefer_cp_dma_threshold; /* prefer CP DMA below the threshold when usable, even when slower */
    bool print_key;      /* print the shader key into stderr */
-   bool fail_if_slow;   /* fail if a gfx blit is faster, set to false on compute queues */
+   bool is_compute_queue;
+   bool fail_if_slow;   /* allow failing if CP DMA is faster */
    bool addr_user_data; /* pass src/dst addresses in user data SGPRs */
 } ac_cs_clear_copy_buffer_options;
 
@@ -210,6 +270,7 @@ typedef struct {
    unsigned workgroup_size;
    unsigned num_threads;
    unsigned dispatch_interleave; /* COMPUTE_DISPATCH_INTERLEAVE.INTERLEAVE/INTERLEAVE_1D */
+   bool cpdma_supported;
 
    struct {
       uint64_t offset;

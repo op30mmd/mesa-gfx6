@@ -89,6 +89,19 @@
     - !reference [.anv-rules, rules]
     - !reference [.zink-common-rules, rules]
 
+.zink-anv-vaapi-rules:
+  stage: layered-backends
+  rules:
+    - !reference [.enforce-hw-jobs-zink-rules, rules]
+    - !reference [.enforce-hw-jobs-anv-rules, rules]
+    - !reference [.test, rules]
+    - !reference [.anv-rules, rules]
+    - !reference [.zink-common-rules, rules]
+    - changes: &zink_vaapi_file_list
+        - src/gallium/frontends/va/**/*
+        - src/gallium/targets/va/**/*
+      when: on_success
+
 .zink-nvk-rules:
   stage: layered-backends
   rules:
@@ -167,6 +180,18 @@
     - !reference [.radv-collabora-manual-rules, rules]
     - !reference [.zink-common-manual-rules, rules]
 
+.zink-radv-collabora-vaapi-rules:
+  stage: layered-backends
+  rules:
+    - !reference [.enforce-hw-jobs-zink-rules, rules]
+    - !reference [.enforce-hw-jobs-radv-rules, rules]
+    - !reference [.test, rules]
+    - !reference [.radv-collabora-rules, rules]
+    - !reference [.zink-common-rules, rules]
+    - changes:
+        *zink_vaapi_file_list
+      when: on_success
+
 .zink-radv-valve-rules:
   stage: layered-backends
   rules:
@@ -186,11 +211,43 @@
     - !reference [.radv-valve-manual-rules, rules]
     - !reference [.zink-common-manual-rules, rules]
 
+.zink-radv-rusticl-valve-rules:
+  extends: .zink-radv-valve-rules
+  rules:
+    - !reference [.enforce-hw-jobs-zink-rules, rules]
+    - !reference [.enforce-hw-jobs-radv-rules, rules]
+    - !reference [.test, rules]
+    - !reference [.radv-valve-rules, rules]
+    - !reference [.zink-common-rules, rules]
+    - !reference [.rusticl-rules, rules]
+
+.zink-radv-rusticl-valve-manual-rules:
+  stage: layered-backends-nightly
+  extends: .no-auto-retry
+  rules:
+    - !reference [.enforce-hw-jobs-zink-rules, rules]
+    - !reference [.enforce-hw-jobs-radv-rules, rules]
+    - !reference [.test, rules]
+    - !reference [.radv-valve-manual-rules, rules]
+    - !reference [.zink-common-manual-rules, rules]
+    - !reference [.rusticl-manual-rules, rules]
+
+.zink-imagination-manual-rules:
+  stage: layered-backends-nightly
+  extends: .no-auto-retry
+  rules:
+    - !reference [.enforce-hw-jobs-zink-rules, rules]
+    - !reference [.enforce-hw-jobs-imagination-rules, rules]
+    - !reference [.test, rules]
+    - !reference [.imagination-manual-rules, rules]
+    - !reference [.zink-common-manual-rules, rules]
+
 .zink-test:
   variables:
     MESA_LOADER_DRIVER_OVERRIDE: "zink"
     FLAKES_CHANNEL: "#zink-ci"
     MESA_VK_ABORT_ON_DEVICE_LOSS: 0
+    LIBVA_DRIVER_NAME: "zink"
 
 .zink-trace-test:
   extends:
@@ -273,14 +330,19 @@
 
 .zink-nvk-test-valve:
   extends:
-    - .ci-tron-x86_64-test-gl-manual
+    - .ci-tron-x86_64-test-gl
     - .nvk-vkcts
     - .test-piglit
     - .zink-test
   variables:
+    DRIVER_NAME: zink-nvk
     DEQP_SUITE: zink-nvk
-    # Disable reporting, since DUTs don't have internet access
-    FLAKES_CHANNEL: ""
+
+.zink-nvk-test-valve-full:
+  extends:
+    - .zink-nvk-test-valve
+  variables:
+    DEQP_SUITE: zink-nvk-full
 
 .tu-zink-test-valve:
   extends:
@@ -288,8 +350,6 @@
     - .zink-test
   variables:
     VK_DRIVER: freedreno
-    # Disable reporting, since DUTs don't have internet access
-    FLAKES_CHANNEL: ""
 
 .radv-zink-test-valve:
   extends:
@@ -301,18 +361,20 @@
   variables:
     DRIVER_NAME: zink-radv
     DEQP_SUITE: zink-radv
-    # Disable reporting, since DUTs don't have internet access
-    FLAKES_CHANNEL: ""
+
+.radv-zink-test-valve-nocl:
+  extends:
+    - .radv-zink-test-valve
+  variables:
+    DEQP_SUITE: zink-radv-nocl
 
 .radv-zink-test-valve-asan:
   extends:
     - .ci-tron-test-amdgpu
-    - .ci-tron-x86_64-test-gl-asan-manual
+    - .ci-tron-x86_64-test-gl-asan-manual-only
     - .zink-test
     - .test-piglit
     - .ci-tron-test-radv
   variables:
     DRIVER_NAME: zink-radv
     DEQP_SUITE: zink-radv-asan
-    # Disable reporting, since DUTs don't have internet access
-    FLAKES_CHANNEL: ""

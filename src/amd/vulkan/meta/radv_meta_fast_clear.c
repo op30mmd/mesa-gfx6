@@ -506,7 +506,7 @@ radv_decompress_dcc_compute(struct radv_cmd_buffer *cmd_buffer, struct radv_imag
                                  .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
                                  .image = radv_image_to_handle(image),
                                  .viewType = VK_IMAGE_VIEW_TYPE_2D,
-                                 .format = image->vk.format,
+                                 .format = vk_format_no_srgb(image->vk.format),
                                  .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                                                       .baseMipLevel = subresourceRange->baseMipLevel + l,
                                                       .levelCount = 1,
@@ -527,7 +527,7 @@ radv_decompress_dcc_compute(struct radv_cmd_buffer *cmd_buffer, struct radv_imag
                                  .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
                                  .image = radv_image_to_handle(image),
                                  .viewType = VK_IMAGE_VIEW_TYPE_2D,
-                                 .format = image->vk.format,
+                                 .format = vk_format_no_srgb(image->vk.format),
                                  .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                                                       .baseMipLevel = subresourceRange->baseMipLevel + l,
                                                       .levelCount = 1,
@@ -564,9 +564,6 @@ radv_decompress_dcc_compute(struct radv_cmd_buffer *cmd_buffer, struct radv_imag
          radv_image_view_finish(&store_iview);
       }
    }
-
-   /* Mark this image as actually being decompressed. */
-   radv_update_dcc_metadata(cmd_buffer, image, subresourceRange, false);
 }
 
 void
@@ -576,13 +573,16 @@ radv_decompress_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image
    struct radv_barrier_data barrier = {0};
 
    if (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE &&
-       !radv_cmd_buffer_is_transfer_gang(cmd_buffer))
+       cmd_buffer->qf != RADV_QUEUE_TRANSFER)
       return;
+
+   assert(cmd_buffer->qf != RADV_QUEUE_TRANSFER || cmd_buffer->gang.compute_active);
 
    barrier.layout_transitions.dcc_decompress = 1;
    radv_describe_layout_transition(cmd_buffer, &barrier);
 
-   if (cmd_buffer->qf == RADV_QUEUE_GENERAL) {
+   /* We can only do draw-based decompression outside render passes. */
+   if (cmd_buffer->qf == RADV_QUEUE_GENERAL && !cmd_buffer->state.render.active) {
       radv_process_color_image(cmd_buffer, image, subresourceRange, DCC_DECOMPRESS);
 
       cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META;
@@ -597,6 +597,9 @@ radv_decompress_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image
                                                             VK_ACCESS_2_SHADER_WRITE_BIT, 0, image, subresourceRange);
 
       /* Initialize the DCC metadata as "fully expanded". */
-      cmd_buffer->state.flush_bits |= radv_clear_dcc(cmd_buffer, image, subresourceRange, DCC_UNCOMPRESSED);
+      if (cmd_buffer->qf != RADV_QUEUE_TRANSFER) {
+         cmd_buffer->state.flush_bits |= radv_clear_dcc(cmd_buffer, image, subresourceRange, DCC_UNCOMPRESSED);
+         radv_update_dcc_metadata(cmd_buffer, image, subresourceRange, false);
+      }
    }
 }

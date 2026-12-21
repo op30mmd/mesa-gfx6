@@ -124,6 +124,33 @@ emit_query_eop_availability(struct anv_cmd_buffer *cmd_buffer,
    }
 }
 
+/**
+ * VK_INTEL_performance_query layout :
+ *
+ * ---------------------------------
+ * |          query data           |
+ * |        (variable size)        |
+ * |-------------------------------|
+ * |         some padding          |
+ * |-------------------------------|
+ * |       availability (64b)      |
+ * ---------------------------------
+ */
+
+static uint32_t
+intel_perf_query_availability_size(void)
+{
+   return 64;
+}
+
+static uint32_t
+intel_perf_query_availability_offset(struct anv_query_pool *pool)
+{
+   return pool->stride > intel_perf_query_availability_size() ?
+      pool->stride - intel_perf_query_availability_size() :
+      0;
+}
+
 VkResult genX(CreateQueryPool)(
     VkDevice                                    _device,
     const VkQueryPoolCreateInfo*                pCreateInfo,
@@ -185,12 +212,9 @@ VkResult genX(CreateQueryPool)(
       uint64s_per_slot = 1 + 4;
       break;
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_INTEL: {
-      uint64s_per_slot = pdevice->perf->metrics_library.gpu_report_size / sizeof(uint64_t);
-
-      metrics_library_query_pool = intel_perf_metrics_library_create_query_pool(pdevice->perf, pCreateInfo->queryCount);
-
-      if (!metrics_library_query_pool)
-         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      const uint32_t report_size = pdevice->perf->metrics_library.gpu_report_size;
+      assert(report_size % sizeof(uint64_t) == 0);
+      uint64s_per_slot = DIV_ROUND_UP(report_size, sizeof(uint64_t));
       break;
    }
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR: {
@@ -269,11 +293,19 @@ VkResult genX(CreateQueryPool)(
    vk_query_pool_init(&device->vk, &pool->vk, pCreateInfo);
    pool->stride = uint64s_per_slot * sizeof(uint64_t);
 
-   pool->metrics_library_query_pool = metrics_library_query_pool;
-
    if (pool->vk.query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_INTEL) {
-      pool->data_offset = data_offset;
-      pool->snapshot_size = (pool->stride - data_offset) / 2;
+      if (pool->stride < intel_perf_query_availability_size()) {
+         result = vk_error(device, VK_ERROR_UNKNOWN);
+         goto fail;
+      }
+      metrics_library_query_pool = intel_perf_metrics_library_create_query_pool(pdevice->perf, pool->vk.query_count);
+
+      if (!metrics_library_query_pool) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto fail;
+      }
+
+      pool->metrics_library_query_pool = metrics_library_query_pool;
    }
    else if (pool->vk.query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR) {
       pool->pass_size = pool->stride / n_passes;
@@ -337,6 +369,7 @@ VkResult genX(CreateQueryPool)(
       for (uint32_t p = 0; p < pool->n_passes; p++) {
          struct mi_builder b;
          struct anv_batch batch = {
+            .devinfo = device->info,
             .start = pool->bo->map + khr_perf_query_preamble_offset(pool, p),
             .end = pool->bo->map + khr_perf_query_preamble_offset(pool, p) + pool->khr_perf_preamble_stride,
          };
@@ -359,7 +392,10 @@ VkResult genX(CreateQueryPool)(
    if (pCreateInfo->flags & VK_QUERY_POOL_CREATE_RESET_BIT_KHR) {
       for (uint32_t q = 0; q < pool->vk.query_count; q++) {
          uint64_t *slot = query_slot(pool, q);
-         *slot = 0;
+         if (pool->vk.query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_INTEL)
+            memset((uint8_t *)slot + intel_perf_query_availability_offset(pool), 0, intel_perf_query_availability_size());
+         else
+            *slot = 0;
       }
    }
 
@@ -372,6 +408,10 @@ VkResult genX(CreateQueryPool)(
    return VK_SUCCESS;
 
  fail:
+   if (metrics_library_query_pool) {
+      intel_perf_metrics_library_destroy_query_pool(device->physical->perf, metrics_library_query_pool);
+   }
+
    anv_oag_free_query_ids(device, pool);
    vk_free2(&device->vk.alloc, pAllocator, pool);
 
@@ -498,39 +538,12 @@ khr_perf_query_push_reloc(struct anv_cmd_buffer *cmd_buffer,
 {
    struct mi_value addr =
       mi_iadd(b,
-              mi_imm(intel_canonical_address(pool->bo->offset + offset)),
+              mi_imm(intel_canonical_address(cmd_buffer->device->info,
+                                             pool->bo->offset + offset)),
               mi_reg64(ANV_PERF_QUERY_OFFSET_REG));
 
    cmd_buffer->self_mod_locations[(*reloc_idx)++] =
       mi_store_relocated_address_reg64(b, addr);
-}
-
-/**
- * VK_INTEL_performance_query layout :
- *
- * ---------------------------------
- * |       availability (8b)       |
- * |-------------------------------|
- * |          marker (8b)          |
- * |-------------------------------|
- * |       some padding (see       |
- * | query_field_layout:alignment) |
- * |-------------------------------|
- * |           query data          |
- * | (2 * query_field_layout:size) |
- * ---------------------------------
- */
-
-static uint32_t
-intel_perf_marker_offset(void)
-{
-   return 8;
-}
-
-static uint32_t
-intel_perf_query_data_offset(struct anv_query_pool *pool, bool end)
-{
-   return pool->data_offset + (end ? pool->snapshot_size : 0);
 }
 
 static void
@@ -1109,18 +1122,37 @@ emit_zero_queries(struct anv_cmd_buffer *cmd_buffer,
       break;
    }
 
-   case VK_QUERY_TYPE_PERFORMANCE_QUERY_INTEL:
+   case VK_QUERY_TYPE_PERFORMANCE_QUERY_INTEL: {
+      const uint32_t availability_offset = intel_perf_query_availability_offset(pool);
+      const uint32_t availability_size = intel_perf_query_availability_size();
       for (uint32_t i = 0; i < num_queries; i++) {
          struct anv_address slot_addr =
             anv_query_address(pool, first_index + i);
-         mi_memset(b, anv_address_add(slot_addr, 8), 0, pool->stride - 8);
-         emit_query_mi_availability(b, slot_addr, true);
+         mi_memset(b, slot_addr, 0, availability_offset);
+         mi_memset(b, anv_address_add(slot_addr, availability_offset), 1, availability_size);
       }
       break;
+   }
 
    default:
       UNREACHABLE("Unsupported query type");
    }
+}
+
+static bool
+append_query_copy_flush(struct anv_cmd_buffer *cmd_buffer,
+                        struct anv_query_pool *pool,
+                        const char *reason)
+{
+   if (cmd_buffer->state.queries.copy_bits == 0)
+      return false;
+
+   anv_add_pending_pipe_bits(cmd_buffer,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                             VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                             cmd_buffer->state.queries.copy_bits,
+                             reason);
+   return true;
 }
 
 void genX(CmdResetQueryPool)(
@@ -1132,6 +1164,10 @@ void genX(CmdResetQueryPool)(
    ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
    ANV_FROM_HANDLE(anv_query_pool, pool, queryPool);
    const struct anv_physical_device *pdevice = cmd_buffer->device->physical;
+
+   if (append_query_copy_flush(cmd_buffer, pool,
+                               "CmdResetQueryPool* flush query copies"))
+      genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
 
    /* Shader clearing is only possible on render/compute when not in protected
     * mode.
@@ -1236,8 +1272,14 @@ void genX(CmdResetQueryPool)(
       struct mi_builder b;
       mi_builder_init(&b, cmd_buffer->device->info, &cmd_buffer->batch);
 
-      for (uint32_t i = 0; i < queryCount; i++)
-         emit_query_mi_availability(&b, anv_query_address(pool, firstQuery + i), false);
+      const uint32_t availability_offset = intel_perf_query_availability_offset(pool);
+      const uint32_t availability_size = intel_perf_query_availability_size();
+
+      for (uint32_t i = 0; i < queryCount; i++) {
+         struct anv_address slot_addr =
+            anv_query_address(pool, firstQuery + i);
+         mi_memset(&b, anv_address_add(slot_addr, availability_offset), 0, availability_size);
+      }
       break;
    }
    case VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR:
@@ -1261,9 +1303,29 @@ void genX(ResetQueryPool)(
 {
    ANV_FROM_HANDLE(anv_query_pool, pool, queryPool);
 
-   for (uint32_t i = 0; i < queryCount; i++) {
-      uint32_t q = firstQuery + i;
-      if (pool->vk.query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR) {
+   switch (pool->vk.query_type) {
+   case VK_QUERY_TYPE_OCCLUSION:
+   case VK_QUERY_TYPE_TIMESTAMP:
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+#if GFX_VERx10 >= 125
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
+#endif
+   case VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR:
+   case VK_QUERY_TYPE_VIDEO_ENCODE_FEEDBACK_KHR:
+      for (uint32_t i = 0; i < queryCount; i++) {
+         uint64_t *slot = query_slot(pool, firstQuery + i);
+         *slot = 0;
+      }
+      break;
+   case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
+      for (uint32_t i = 0; i < queryCount; i++) {
+         uint32_t q = firstQuery + i;
          for (uint32_t p = 0; p < pool->n_passes; p++) {
             uint64_t *slot = pool->bo->map +
                khr_perf_query_availability_offset(pool, q, p);
@@ -1276,10 +1338,19 @@ void genX(ResetQueryPool)(
                }
             }
          }
-      } else {
-         uint64_t *slot = query_slot(pool, q);
-         *slot = 0;
       }
+      break;
+   case VK_QUERY_TYPE_PERFORMANCE_QUERY_INTEL: {
+      const uint32_t availability_offset = intel_perf_query_availability_offset(pool);
+      const uint32_t availability_size = intel_perf_query_availability_size();
+      for (uint32_t i = 0; i < queryCount; i++) {
+         uint8_t *slot = query_slot(pool, firstQuery + i);
+         memset(slot + availability_offset, 0, availability_size);
+      }
+      break;
+   }
+   default:
+      UNREACHABLE("Unsupported query type");
    }
 }
 
@@ -1394,52 +1465,6 @@ emit_perf_khr_oag_boundary(struct anv_cmd_buffer *cmd_buffer,
    }
 }
 
-static void
-emit_perf_intel_query(struct anv_cmd_buffer *cmd_buffer,
-                      struct anv_query_pool *pool,
-                      struct mi_builder *b,
-                      struct anv_address query_addr,
-                      bool end)
-{
-   const struct intel_perf_query_field_layout *layout =
-      &cmd_buffer->device->physical->perf->query_layout;
-   struct anv_address data_addr =
-      anv_address_add(query_addr, intel_perf_query_data_offset(pool, end));
-
-   for (uint32_t f = 0; f < layout->n_fields; f++) {
-      const struct intel_perf_query_field *field =
-         &layout->fields[end ? f : (layout->n_fields - 1 - f)];
-
-      switch (field->type) {
-      case INTEL_PERF_QUERY_FIELD_TYPE_MI_RPC:
-         anv_batch_emit(&cmd_buffer->batch, GENX(MI_REPORT_PERF_COUNT), rpc) {
-            rpc.MemoryAddress = anv_address_add(data_addr, field->location);
-         }
-         break;
-
-      case INTEL_PERF_QUERY_FIELD_TYPE_SRM_PERFCNT:
-      case INTEL_PERF_QUERY_FIELD_TYPE_SRM_RPSTAT:
-      case INTEL_PERF_QUERY_FIELD_TYPE_SRM_OA_A:
-      case INTEL_PERF_QUERY_FIELD_TYPE_SRM_OA_B:
-      case INTEL_PERF_QUERY_FIELD_TYPE_SRM_OA_C:
-      case INTEL_PERF_QUERY_FIELD_TYPE_SRM_OA_PEC: {
-         struct anv_address addr = anv_address_add(data_addr, field->location);
-         struct mi_value src = field->size == 8 ?
-            mi_reg64(field->mmio_offset) :
-            mi_reg32(field->mmio_offset);
-         struct mi_value dst = field->size == 8 ?
-            mi_mem64(addr) : mi_mem32(addr);
-         mi_store(b, dst, src);
-         break;
-      }
-
-      default:
-         UNREACHABLE("Invalid query field");
-         break;
-      }
-   }
-}
-
 static bool
 append_query_clear_flush(struct anv_cmd_buffer *cmd_buffer,
                          struct anv_query_pool *pool,
@@ -1455,7 +1480,6 @@ append_query_clear_flush(struct anv_cmd_buffer *cmd_buffer,
                              reason);
    return true;
 }
-
 
 void genX(CmdBeginQueryIndexedEXT)(
     VkCommandBuffer                             commandBuffer,
@@ -1480,7 +1504,7 @@ void genX(CmdBeginQueryIndexedEXT)(
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
       cmd_buffer->state.gfx.n_occlusion_queries++;
-      cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE;
+      anv_cmd_buffer_dirty_gfx(cmd_buffer, ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE, "begin query");
       emit_ps_depth_count(cmd_buffer, anv_address_add(query_addr, 8));
       break;
 
@@ -1667,7 +1691,8 @@ void genX(CmdBeginQueryIndexedEXT)(
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_INTEL: {
       bool success = false;
       uint32_t cmds_size = 0;
-      const uint64_t query_pool_gpu_addr = anv_address_physical(anv_query_address(pool, 0));
+      const uint64_t query_pool_gpu_addr =
+         anv_address_physical(cmd_buffer->device->info, anv_query_address(pool, 0));
       void* query_pool_cpu_addr = query_slot(pool, 0);
       if (intel_perf_metrics_library_get_perf_query_cmds(cmd_buffer->device->physical->perf,
                                                          pool->metrics_library_query_pool,
@@ -1733,7 +1758,7 @@ void genX(CmdEndQueryIndexedEXT)(
       emit_ps_depth_count(cmd_buffer, anv_address_add(query_addr, 16));
       emit_query_pc_availability(cmd_buffer, query_addr, true);
       cmd_buffer->state.gfx.n_occlusion_queries--;
-      cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE;
+      anv_cmd_buffer_dirty_gfx(cmd_buffer, ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE, "end query");
       break;
 
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
@@ -1911,7 +1936,8 @@ void genX(CmdEndQueryIndexedEXT)(
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_INTEL: {
       bool success = false;
       uint32_t cmds_size = 0;
-      const uint64_t query_pool_gpu_addr = anv_address_physical(anv_query_address(pool, 0));
+      const uint64_t query_pool_gpu_addr =
+         anv_address_physical(cmd_buffer->device->info, anv_query_address(pool, 0));
       void* query_pool_cpu_addr = query_slot(pool, 0);
       if (intel_perf_metrics_library_get_perf_query_cmds(cmd_buffer->device->physical->perf,
                                                          pool->metrics_library_query_pool,
@@ -2122,8 +2148,6 @@ gpu_write_query_result(struct anv_cmd_buffer *cmd_buffer,
     * write any value.
     */
    if (flags & VK_QUERY_RESULT_PARTIAL_BIT) {
-      mi_store(b, mi_reg64(MI_PREDICATE_SRC0), mi_mem64(poll_addr));
-
       gpu_write_query_on_predicate(cmd_buffer, b, dst_addr, value_index,
                                    flags & VK_QUERY_RESULT_64_BIT,
                                    query_result, 1);
@@ -2188,6 +2212,19 @@ copy_query_results_with_cs(struct anv_cmd_buffer *cmd_buffer,
       genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
    }
 
+
+#if GFX_VER >= 20
+   /* On Gfx20+, if we're waiting for the results but there is no CS stall, we
+    * need to fence the MI write emitted by previous vkCmdQuery(Begin|End)*
+    * commands so the results are visible by MI read commands.
+    */
+   if (needed_flushes == 0 && (flags & VK_QUERY_RESULT_WAIT_BIT)) {
+      anv_batch_emit(&cmd_buffer->batch, GENX(MI_MEM_FENCE), fence) {
+         fence.FenceType = FENCE_TYPE_MI_WRITE;
+      }
+   }
+#endif
+
    struct mi_builder b;
    mi_builder_init(&b, cmd_buffer->device->info, &cmd_buffer->batch);
    mi_builder_set_mocs(&b, anv_mocs_for_address(
@@ -2200,13 +2237,13 @@ copy_query_results_with_cs(struct anv_cmd_buffer *cmd_buffer,
 
       /* Wait for the availability write to land before we go read the data */
       if (flags & VK_QUERY_RESULT_WAIT_BIT) {
-         anv_batch_emit(&cmd_buffer->batch, GENX(MI_SEMAPHORE_WAIT), sem) {
-            sem.WaitMode            = PollingMode;
-            sem.CompareOperation    = COMPARE_SAD_EQUAL_SDD;
-            sem.SemaphoreDataDword  = true;
-            sem.SemaphoreAddress    = query_addr;
-         }
+         genX(batch_emit_semaphore_wait)(&cmd_buffer->batch, cmd_buffer->device,
+                                         COMPARE_SAD_EQUAL_SDD, false, true,
+                                         query_addr);
       }
+
+      if (flags & VK_QUERY_RESULT_PARTIAL_BIT)
+         mi_store(&b, mi_reg64(MI_PREDICATE_SRC0), mi_mem64(query_addr));
 
       uint32_t idx = 0;
       switch (pool->vk.query_type) {
@@ -2387,9 +2424,8 @@ copy_query_results_with_shader(struct anv_cmd_buffer *cmd_buffer,
    };
    genX(emit_simple_shader_init)(&state);
 
-   struct anv_state push_data_state =
-      genX(simple_shader_alloc_push)(&state,
-                                     sizeof(struct anv_query_copy_params));
+   struct anv_state push_data_state = anv_simple_shader_alloc_push(
+      &state, sizeof(struct anv_query_copy_params));
    if (push_data_state.map == NULL)
       return;
 
@@ -2449,10 +2485,11 @@ copy_query_results_with_shader(struct anv_cmd_buffer *cmd_buffer,
       .query_data_offset  = data_offset,
       .destination_stride = dest_stride,
       .query_data_addr    = anv_address_physical(
+         cmd_buffer->device->info,
          (struct anv_address) {
             .bo = pool->bo,
          }),
-      .destination_addr   = anv_address_physical(dest_addr),
+      .destination_addr   = anv_address_physical(cmd_buffer->device->info, dest_addr),
    };
 
    genX(emit_simple_shader_dispatch)(&state, query_count, push_data_state);
@@ -2461,7 +2498,8 @@ copy_query_results_with_shader(struct anv_cmd_buffer *cmd_buffer,
     * HDC/Data cache depending on the generation. Also stall at pixel
     * scoreboard in case we're doing the copy with a fragment shader.
     */
-   cmd_buffer->state.queries.buffer_write_bits |= ANV_QUERY_WRITES_DATA_FLUSH;
+   cmd_buffer->state.queries.copy_bits |=
+      anv_cmd_buffer_shader_query_sync_bits(cmd_buffer);
 
    trace_intel_end_query_copy_shader(&cmd_buffer->trace, query_count);
 }
@@ -2569,7 +2607,8 @@ genX(CmdWriteAccelerationStructuresPropertiesKHR)(
          UNREACHABLE("unhandled query type");
       }
 
-      mi_store(&b, mi_mem64(query_addr), mi_mem64(anv_address_from_u64(va)));
+      mi_store(&b, mi_mem64(query_addr),
+               mi_mem64(anv_address_from_u64(cmd_buffer->device->info, va)));
    }
 
    struct mi_builder b1;

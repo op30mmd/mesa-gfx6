@@ -319,11 +319,33 @@ enum pipe_map_flags
    PIPE_MAP_ONCE = 1 << 13,
 
    /**
+    * Mapping will support transfer_clientptr_range
+    */
+   PIPE_MAP_CLIENT_POINTER = 1 << 14,
+
+   /**
+    * Short lived internal mapping used for data upload/download.
+    *
+    * buffer_unmap must be called in finite time, as the driver may lock
+    * PIPE_MAP_CLIENT_POINTER maps until buffer_unmap is called, enabling
+    * the driver to remap the buffer into the client address range.
+    *
+    * Note for threaded context implementations: when set, buffer_map and
+    * buffer_unmap are called from the same thread.
+    */
+   PIPE_MAP_SHORT_LIVED = 1 << 15,
+
+   /**
     * This and higher bits are reserved for private use by drivers. Drivers
     * should use this as (PIPE_MAP_DRV_PRV << i).
     */
-   PIPE_MAP_DRV_PRV = 1 << 14,
+   PIPE_MAP_DRV_PRV = 1 << 16,
 };
+
+/*
+ * Return value for buffer_map
+ */
+#define PIPE_TRANSFER_CLIENT_POINTER (void *) -1
 
 /**
  * Flags for the flush function.
@@ -337,6 +359,8 @@ enum pipe_flush_flags
    PIPE_FLUSH_HINT_FINISH = (1 << 4),
    PIPE_FLUSH_TOP_OF_PIPE = (1 << 5),
    PIPE_FLUSH_BOTTOM_OF_PIPE = (1 << 6),
+   /* this is triggered internally and does not signal the end of commands */
+   PIPE_FLUSH_INTERMEDIATE = (1 << 7),
 };
 
 /**
@@ -518,7 +542,8 @@ enum pipe_flush_flags
 #define PIPE_RESOURCE_FLAG_FIXED_ADDRESS         (1 << 9) /* virtual memory address never changes */
 #define PIPE_RESOURCE_FLAG_FRONTEND_VM           (1 << 10) /* the frontend assigns addresses */
 #define PIPE_RESOURCE_FLAG_MAP_UNSYNCHRONIZED    (1 << 11) /* the texture can be mapped UNSYNCHRONIZED */
-#define PIPE_RESOURCE_FLAG_DRV_PRIV              (1 << 12) /* driver/winsys private */
+#define PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER    (1 << 12) /* the resource can be mapped to a client pointer range */
+#define PIPE_RESOURCE_FLAG_DRV_PRIV              (1 << 13) /* driver/winsys private */
 #define PIPE_RESOURCE_FLAG_FRONTEND_PRIV         (1 << 24) /* gallium frontend private */
 
 /**
@@ -643,6 +668,7 @@ enum pipe_vertex_input_alignment {
    PIPE_VERTEX_INPUT_ALIGNMENT_NONE,
    PIPE_VERTEX_INPUT_ALIGNMENT_4BYTE,
    PIPE_VERTEX_INPUT_ALIGNMENT_ELEMENT,
+   PIPE_VERTEX_INPUT_ALIGNMENT_FORMAT_MAX_4BYTE,
 };
 
 
@@ -800,7 +826,6 @@ struct pipe_shader_caps {
    unsigned max_hw_atomic_counter_buffers;
    unsigned supported_irs;
 
-   bool cont_supported;
    bool indirect_temp_addr;
    bool indirect_const_addr;
    bool subroutines; /* BGNSUB, ENDSUB, CAL, RET */
@@ -813,7 +838,6 @@ struct pipe_shader_caps {
    bool int16;
    bool glsl_16bit_consts;
    bool glsl_16bit_load_dst; /* fp16 or int16 is AND'ed with this */
-   bool tgsi_sqrt_supported;
    bool tgsi_any_inout_decl_range;
 };
 
@@ -918,6 +942,8 @@ struct pipe_caps {
    bool fake_sw_msaa;
    bool texture_query_lod;
    bool sample_shading;
+   /* Fragment shader support for the GLES sample-variable extensions. */
+   bool fs_sample_variables;
    bool texture_gather_offsets;
    bool vs_window_space_position;
    bool draw_indirect;
@@ -1035,6 +1061,7 @@ struct pipe_caps {
    bool viewport_mask;
    bool alpha_to_coverage_dither_control;
    bool map_unsynchronized_thread_safe;
+   bool map_unsynchronized_texture_thread_safe;
    bool nir_atomics_as_deref;
    bool no_clip_on_copy_tex;
    bool shader_atomic_int64;
@@ -1074,6 +1101,8 @@ struct pipe_caps {
    bool blit_3d;
    bool glsl_bindless_handles_are_32bit;
    bool polygon_stipple;
+   bool disable_custom_border_color_caching;
+   bool needs_split_planar_samplers;
 
    int accelerated;
    int min_texel_offset;
@@ -1177,6 +1206,7 @@ struct pipe_caps {
    unsigned multiview;
    unsigned max_label_length;
    uint64_t max_timeline_semaphore_difference;
+   unsigned map_client_pointer;
 
    /** for CL SVM */
    uint64_t min_vma;
@@ -1461,6 +1491,17 @@ enum pipe_perf_counter_data_type
 #define PIPE_ASTC_DECODE_FORMAT_FLOAT16 0
 #define PIPE_ASTC_DECODE_FORMAT_UNORM8  1
 #define PIPE_ASTC_DECODE_FORMAT_RGB9E5  2
+
+/**
+ * Location of the chroma samples of a subsampled YUV format relative to the
+ * luma samples, along one axis.
+ */
+enum pipe_chroma_siting
+{
+   PIPE_CHROMA_SITING_DEFAULT,
+   PIPE_CHROMA_SITING_0,
+   PIPE_CHROMA_SITING_0_5,
+};
 
 #define PIPE_UUID_SIZE 16
 #define PIPE_LUID_SIZE 8

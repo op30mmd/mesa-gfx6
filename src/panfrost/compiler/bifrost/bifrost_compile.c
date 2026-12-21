@@ -1408,28 +1408,17 @@ bi_clper(bi_builder *b, bi_index s0, bi_index s1, enum bi_lane_op lop)
 }
 
 static void
-bi_emit_derivative(bi_builder *b, bi_index dst, nir_intrinsic_instr *instr,
-                   unsigned axis, bool coarse)
+bi_emit_derivative(bi_builder *b, bi_index dst, nir_intrinsic_instr *instr)
 {
-   assert(axis == 1 || axis == 2);
-
-   bi_index left, right;
-   bi_index s0 = bi_src_index(&instr->src[0]);
-
    unsigned sz = instr->def.bit_size;
+   bool ddy = instr->intrinsic == nir_intrinsic_ddy ||
+              instr->intrinsic == nir_intrinsic_ddy_fine;
 
-   /* If all uses are fabs, the sign of the derivative doesn't matter. This is
-    * inherently based on fine derivatives so we can't do it for coarse.
-    */
-   if (coarse) {
-      left = bi_clper(b, s0, bi_imm_u8(0), BI_LANE_OP_NONE);
-      right = bi_clper(b, s0, bi_imm_u8(axis), BI_LANE_OP_NONE);
-   } else {
-      left = s0;
-      right = bi_clper(b, s0, bi_imm_u8(axis), BI_LANE_OP_XOR);
-   }
+   bi_index s0 = bi_src_index(&instr->src[0]);
+   bi_index left = s0;
+   bi_index right = bi_clper(b, s0, bi_imm_u8(ddy ? 2 : 1), BI_LANE_OP_XOR);
 
-   if (!coarse && !nir_def_all_uses_ignore_sign_bit(&instr->def)) {
+   if (!nir_def_all_uses_ignore_sign_bit(&instr->def)) {
       /* If the user cares about the sign, we need to take into account the fact
        * left/right (or top/bottom) might be inverted. Instead of using a couple
        * CSEL, we just invert the sign bit with
@@ -1438,12 +1427,12 @@ bi_emit_derivative(bi_builder *b, bi_index dst, nir_intrinsic_instr *instr,
        */
       bi_index res = bi_fadd(b, sz, right, bi_neg(left));
       bi_index lane = bi_fau(BIR_FAU_LANE_ID, false);
-      bi_index lane_shift = bi_imm_u8(sz - ffs(axis));
+      bi_index lane_shift = bi_imm_u8(sz - ffs(ddy ? 2 : 1));
 
       /* Clear the low bit before the shift if this is the Y-axis we want.
        * We skip it on the X-axis, because the lshift-by-31 will get us a
        * clean mask. */
-      if (axis == 2)
+      if (ddy)
          lane = bi_lshift_and_i32(b, lane, bi_imm_u32(2), bi_imm_u8(0));
 
       if (sz == 16)
@@ -1457,14 +1446,79 @@ bi_emit_derivative(bi_builder *b, bi_index dst, nir_intrinsic_instr *instr,
 }
 
 static enum bi_subgroup
-bi_subgroup_from_cluster_size(unsigned cluster_size)
+bi_subgroup_from_cluster_size(unsigned arch, unsigned cluster_size)
 {
    switch (cluster_size) {
-   case 2: return BI_SUBGROUP_SUBGROUP2;
-   case 4: return BI_SUBGROUP_SUBGROUP4;
-   case 8: return BI_SUBGROUP_SUBGROUP8;
-   case 16: return BI_SUBGROUP_SUBGROUP16;
-   default: UNREACHABLE("Unsupported cluster size");
+   case 2:
+      assert(arch >= 7);
+      return BI_SUBGROUP_SUBGROUP2;
+   case 4:
+      return BI_SUBGROUP_SUBGROUP4;
+   case 8:
+      assert(arch >= 7);
+      return BI_SUBGROUP_SUBGROUP8;
+   case 16:
+      assert(arch >= 9);
+      return BI_SUBGROUP_SUBGROUP16;
+   default:
+      UNREACHABLE("Unsupported cluster size");
+   }
+}
+
+static enum bi_inactive_result
+bi_inactive_result_from_src(nir_src src)
+{
+   if (nir_src_is_undef(src))
+      return BI_INACTIVE_RESULT_ZERO;
+
+   assert(nir_src_is_const(src));
+   switch (nir_src_as_uint(src)) {
+   case 0x00000000: return BI_INACTIVE_RESULT_ZERO;
+   case 0x80808080: return BI_INACTIVE_RESULT_V4SMIN;
+   case 0x7F7F7F7F: return BI_INACTIVE_RESULT_V4SMAX;
+   case 0x00010001: return BI_INACTIVE_RESULT_V2I1;
+   case 0x80008000: return BI_INACTIVE_RESULT_V2SMIN;
+   case 0x7FFF7FFF: return BI_INACTIVE_RESULT_V2SMAX;
+   case 0x3C003C00: return BI_INACTIVE_RESULT_V2F1;
+   case 0xFC00FC00: return BI_INACTIVE_RESULT_V2INFN;
+   case 0x7C007C00: return BI_INACTIVE_RESULT_V2INF;
+   case 0x00000001: return BI_INACTIVE_RESULT_I1;
+   case 0x80000000: return BI_INACTIVE_RESULT_SMIN;
+   case 0x7FFFFFFF: return BI_INACTIVE_RESULT_SMAX;
+   case 0xFFFFFFFF: return BI_INACTIVE_RESULT_UMAX;
+   case 0x3F800000: return BI_INACTIVE_RESULT_F1;
+   case 0xFF800000: return BI_INACTIVE_RESULT_INFN;
+   case 0x7F800000: return BI_INACTIVE_RESULT_INF;
+   default:
+      UNREACHABLE("Invalid inactive value for CLPER");
+   }
+}
+
+/* Introduced in Valhall, and we don't have a proper enum
+ * auto-generated for it. This should go away once we've
+ * ripped off Valhall support from the bifrost code base. */
+#define BI_LANE_OP_ROTATE 4
+
+static enum bi_lane_op
+bi_lane_op_from_intrinsic(unsigned arch, nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_clper_pan:
+      return BI_LANE_OP_NONE;
+   case nir_intrinsic_clper_xor_pan:
+      assert(arch >= 7);
+      return BI_LANE_OP_XOR;
+   case nir_intrinsic_clper_accum_pan:
+      assert(arch >= 7);
+      return BI_LANE_OP_ACCUMULATE;
+   case nir_intrinsic_clper_shift_pan:
+      assert(arch >= 7);
+      return BI_LANE_OP_SHIFT;
+   case nir_intrinsic_clper_rotate_pan:
+      assert(arch >= 9);
+      return BI_LANE_OP_ROTATE;
+   default:
+      UNREACHABLE("Invalid lane op");
    }
 }
 
@@ -1497,7 +1551,8 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       break;
 
    case nir_intrinsic_load_attr_pan:
-      assert(stage == MESA_SHADER_VERTEX);
+      assert(stage == MESA_SHADER_VERTEX ||
+             stage == MESA_SHADER_COMPUTE);
       bi_emit_load_attr(b, instr);
       break;
 
@@ -1636,6 +1691,7 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_store_global:
    case nir_intrinsic_store_global_psiz_pan: {
+      assert(!nir_intrinsic_has_base(instr) || nir_intrinsic_base(instr) == 0);
       bi_instr *I = bi_emit_store(b, instr, BI_SEG_NONE,
                                   va_memory_access_from_nir(instr));
       I->is_psiz_write = instr->intrinsic == nir_intrinsic_store_global_psiz_pan;
@@ -1849,10 +1905,12 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       break;
 
    case nir_intrinsic_load_global_cvt_pan:
+      assert(nir_intrinsic_base(instr) == 0);
       bi_emit_load_cvt(b, dst, instr, va_memory_access_from_nir(instr));
       break;
 
    case nir_intrinsic_store_global_cvt_pan:
+      assert(nir_intrinsic_base(instr) == 0);
       bi_emit_store_cvt(b, instr, va_memory_access_from_nir(instr));
       break;
 
@@ -1968,7 +2026,11 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
          bi_mmul_f32_to(b, dst, a, b_mat, c);
          break;
       case nir_type_float16:
-         bi_mmul_v2f16_to(b, dst, a, b_mat, c);
+         bi_mmul_v2f16_to(b, dst, a, b_mat, c,
+                          nir_intrinsic_submat_a(instr) ? BI_SUB_A_A1
+                                                        : BI_SUB_A_A0,
+                          nir_intrinsic_submat_b(instr) ? BI_SUB_B_B1
+                                                        : BI_SUB_B_B0);
          break;
       case nir_type_int8:
          bi_mmul_v4s8_to(b, dst, a, b_mat, c);
@@ -1985,22 +2047,44 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_ballot:
    case nir_intrinsic_ballot_relaxed: {
       assert(instr->src[0].ssa->bit_size == 32);
-      enum bi_subgroup subgroup =
-         bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
+      enum bi_subgroup subgroup = bi_subgroup_from_cluster_size(
+         b->shader->arch, pan_subgroup_size(b->shader->arch));
       bi_wmask_to(b, dst, bi_src_index(&instr->src[0]), subgroup, 0);
       break;
    }
 
-   case nir_intrinsic_read_invocation: {
-      assert(instr->src[0].ssa->bit_size <= 32);
-      enum bi_inactive_result inactive_result = BI_INACTIVE_RESULT_ZERO;
-      enum bi_lane_op lane_op = BI_LANE_OP_NONE;
+   case nir_intrinsic_clper_pan:
+   case nir_intrinsic_clper_xor_pan:
+   case nir_intrinsic_clper_accum_pan:
+   case nir_intrinsic_clper_shift_pan:
+   case nir_intrinsic_clper_rotate_pan: {
+      assert(instr->def.bit_size == 32 && instr->def.num_components == 1);
+      assert(instr->src[0].ssa->bit_size == 32 &&
+             instr->src[0].ssa->num_components == 1);
+      assert(instr->src[1].ssa->bit_size == 8 &&
+             instr->src[1].ssa->num_components == 1);
+      assert(instr->src[2].ssa->bit_size == 32 &&
+             instr->src[2].ssa->num_components == 1);
+
+      enum bi_inactive_result inactive_result =
+         bi_inactive_result_from_src(instr->src[2]);
+      enum bi_lane_op lane_op =
+         bi_lane_op_from_intrinsic(b->shader->arch, instr->intrinsic);
+      unsigned cluster_size = nir_intrinsic_cluster_size(instr)
+                                 ?: pan_subgroup_size(b->shader->arch);
       enum bi_subgroup subgroup =
-         bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
-      bi_clper_i32_to(b, dst,
-                      bi_src_index(&instr->src[0]),
-                      bi_byte(bi_src_index(&instr->src[1]), 0),
-                      inactive_result, lane_op, subgroup);
+         bi_subgroup_from_cluster_size(b->shader->arch, cluster_size);
+      bi_index val = bi_src_index(&instr->src[0]);
+
+      if (b->shader->quirks & BIFROST_LIMITED_CLPER) {
+         assert(subgroup == BI_SUBGROUP_SUBGROUP4);
+         assert(lane_op == BI_LANE_OP_NONE);
+         bi_clper_old_i32_to(b, dst, val,
+                             bi_byte(bi_src_index(&instr->src[1]), 0));
+      } else {
+         bi_clper_i32_to(b, dst, val, bi_byte(bi_src_index(&instr->src[1]), 0),
+                         inactive_result, lane_op, subgroup);
+      }
       break;
    }
 
@@ -2066,17 +2150,9 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddx_fine:
-      bi_emit_derivative(b, dst, instr, 1, false);
-      break;
-   case nir_intrinsic_ddx_coarse:
-      bi_emit_derivative(b, dst, instr, 1, true);
-      break;
    case nir_intrinsic_ddy:
    case nir_intrinsic_ddy_fine:
-      bi_emit_derivative(b, dst, instr, 2, false);
-      break;
-   case nir_intrinsic_ddy_coarse:
-      bi_emit_derivative(b, dst, instr, 2, true);
+      bi_emit_derivative(b, dst, instr);
       break;
 
    case nir_intrinsic_load_view_index:
@@ -2666,32 +2742,6 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       return;
    }
 
-   case nir_op_pack_uvec2_to_uint: {
-      bi_index src = bi_src_index(&instr->src[0].src);
-
-      assert(sz == 32 && src_sz == 32);
-      bi_mkvec_v2i16_to(
-         b, dst, bi_half(bi_extract(b, src, instr->src[0].swizzle[0]), false),
-         bi_half(bi_extract(b, src, instr->src[0].swizzle[1]), false));
-      return;
-   }
-
-   case nir_op_pack_uvec4_to_uint: {
-      bi_index src = bi_src_index(&instr->src[0].src);
-
-      assert(sz == 32 && src_sz == 32);
-
-      bi_index srcs[4] = {
-         bi_extract(b, src, instr->src[0].swizzle[0]),
-         bi_extract(b, src, instr->src[0].swizzle[1]),
-         bi_extract(b, src, instr->src[0].swizzle[2]),
-         bi_extract(b, src, instr->src[0].swizzle[3]),
-      };
-      unsigned channels[4] = {0};
-      bi_make_vec_to(b, dst, srcs, channels, 4, 8);
-      return;
-   }
-
    case nir_op_f2f16:
    case nir_op_f2f16_rtz:
    case nir_op_f2f16_rtne: {
@@ -2787,6 +2837,48 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       }
 
       bi_make_vec_to(b, dst, idxs, chan, comps, 8);
+      return;
+   }
+
+   case nir_op_extract_u8:
+   case nir_op_extract_i8: {
+      bi_index s0 = bi_alu_src_index(b, instr->src[0], comps);
+      if (sz == 32) {
+         assert(comps == 1 && "should be scalarized");
+         unsigned byte = nir_alu_src_as_uint(instr->src[1]);
+         if (instr->op == nir_op_extract_i8)
+            bi_s8_to_s32_to(b, dst, bi_byte(s0, byte));
+         else
+            bi_u8_to_u32_to(b, dst, bi_byte(s0, byte));
+      } else if (sz == 16) {
+         assert(comps <= 2);
+         const unsigned byte_x = nir_alu_src_comp_as_uint(instr->src[1], 0);
+         const unsigned byte_y = comps == 1 ? byte_x :
+                                 nir_alu_src_comp_as_uint(instr->src[1], 1);
+         assert(byte_x < 2 && byte_y < 2);
+
+         /* Construct the swizzle for the select.  We know it's valid because
+          * it's guaranteed to be a BXXYY swizzle, even when composed with
+          * s0.swizzle.
+          */
+         enum bi_swizzle swizzle = BI_SWIZZLE_H01;
+         const unsigned bytes[4] = { byte_x, byte_x, 2 + byte_y, 2 + byte_y };
+         bool valid = bi_swizzle_from_byte_channels(bytes, &swizzle);
+         assert(valid);
+
+         valid = bi_try_compose_swizzles(&swizzle, swizzle, s0.swizzle);
+         assert(valid);
+
+         bi_index src = s0;
+         src.swizzle = swizzle;
+
+         if (instr->op == nir_op_extract_i8)
+            bi_v2s8_to_v2s16_to(b, dst, src);
+         else
+            bi_v2u8_to_v2u16_to(b, dst, src);
+      } else {
+         UNREACHABLE("should be lowered");
+      }
       return;
    }
 
@@ -2904,47 +2996,6 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       assert(sz <= 32);
       bi_mux_to(b, sz, dst, s2, s1, s0, BI_MUX_INT_ZERO);
       break;
-
-   case nir_op_extract_u8:
-   case nir_op_extract_i8: {
-      if (sz == 32) {
-         assert(comps == 1 && "should be scalarized");
-         unsigned byte = nir_alu_src_as_uint(instr->src[1]);
-         if (instr->op == nir_op_extract_i8)
-            bi_s8_to_s32_to(b, dst, bi_byte(s0, byte));
-         else
-            bi_u8_to_u32_to(b, dst, bi_byte(s0, byte));
-      } else if (sz == 16) {
-         assert(comps <= 2);
-         const unsigned byte_x = nir_alu_src_comp_as_uint(instr->src[1], 0);
-         const unsigned byte_y = comps == 1 ? byte_x :
-                                 nir_alu_src_comp_as_uint(instr->src[1], 1);
-         assert(byte_x < 2 && byte_y < 2);
-
-         /* Construct the swizzle for the select.  We know it's valid because
-          * it's guaranteed to be a BXXYY swizzle, even when composed with
-          * s0.swizzle.
-          */
-         enum bi_swizzle swizzle = BI_SWIZZLE_H01;
-         const unsigned bytes[4] = { byte_x, byte_x, 2 + byte_y, 2 + byte_y };
-         bool valid = bi_swizzle_from_byte_channels(bytes, &swizzle);
-         assert(valid);
-
-         valid = bi_try_compose_swizzles(&swizzle, swizzle, s0.swizzle);
-         assert(valid);
-
-         bi_index src = s0;
-         src.swizzle = swizzle;
-
-         if (instr->op == nir_op_extract_i8)
-            bi_v2s8_to_v2s16_to(b, dst, src);
-         else
-            bi_v2u8_to_v2u16_to(b, dst, src);
-      } else {
-         UNREACHABLE("should be lowered");
-      }
-      break;
-   }
 
    case nir_op_extract_u16:
    case nir_op_extract_i16: {
@@ -3405,6 +3456,7 @@ valhall_tex_dimension(enum glsl_sampler_dim dim)
    case GLSL_SAMPLER_DIM_2D:
    case GLSL_SAMPLER_DIM_MS:
    case GLSL_SAMPLER_DIM_EXTERNAL:
+   case GLSL_SAMPLER_DIM_EXTERNAL_2D_Y2Y:
    case GLSL_SAMPLER_DIM_RECT:
    case GLSL_SAMPLER_DIM_SUBPASS:
    case GLSL_SAMPLER_DIM_SUBPASS_MS:
@@ -3870,6 +3922,19 @@ bi_shader_stage_name(bi_context *ctx)
 }
 
 static void
+bi_normalize_stats(struct bifrost_stats *stats, const bi_context *ctx)
+{
+   const struct pan_model *model = ctx->inputs->model;
+   if (model) {
+      assert(model->rates.fma && model->rates.texel);
+      stats->arith /= model->rates.fma;
+      stats->t /= model->rates.texel;
+   }
+   stats->v /= 16.0;
+   stats->ldst /= 1.0;
+}
+
+static void
 bi_gather_stats(bi_context *ctx, unsigned size, struct bifrost_stats *out)
 {
    struct bi_stats counts = {0};
@@ -3895,23 +3960,14 @@ bi_gather_stats(bi_context *ctx, unsigned size, struct bifrost_stats *out)
    /* Thread count and register pressure are traded off only on v7 */
    bool full_threads = (ctx->arch == 7 && ctx->info.work_reg_count <= 32);
 
-   const struct pan_model *model =
-      pan_get_model(ctx->inputs->gpu_id, ctx->inputs->gpu_variant);
-   if (model == NULL) {
-      /* Get G52 by default: */
-      model = pan_get_model(((uint64_t)0x7202) << 16, 0);
-      assert(model);
-   }
-   assert(model->rates.fma && model->rates.texel);
-
    *out = (struct bifrost_stats){
       .instrs = counts.nr_ins,
       .tuples = counts.nr_tuples,
       .clauses = counts.nr_clauses,
-      .arith = ((float)counts.nr_arith) / model->rates.fma,
-      .t = ((float)counts.nr_texture) / model->rates.texel,
-      .v = ((float)counts.nr_varying) / 16.0,
-      .ldst = ((float)counts.nr_ldst) / 1.0,
+      .arith = ((float)counts.nr_arith),
+      .t = ((float)counts.nr_texture),
+      .v = ((float)counts.nr_varying),
+      .ldst = ((float)counts.nr_ldst),
       .code_size = size,
       .preloads = ctx->arch == 7 ? bi_count_preload_cost(ctx) : 0,
       .threads = full_threads ? 2 : 1,
@@ -3922,7 +3978,7 @@ bi_gather_stats(bi_context *ctx, unsigned size, struct bifrost_stats *out)
       .registers_used = util_bitcount64(counts.reg_mask),
       .uniforms_used = counts.nr_fau_uniforms,
    };
-
+   bi_normalize_stats(out, ctx);
    out->cycles = MAX2(out->arith, MAX3(out->t, out->v, out->ldst));
 }
 
@@ -3973,19 +4029,29 @@ pan_va_compute_alu_bound(uint8_t arch, float fma, float cvt, float sfu)
 }
 
 static void
+va_normalize_stats(struct valhall_stats *stats, const bi_context *ctx)
+{
+   const struct pan_model *model = ctx->inputs->model;
+   if (!model)
+      return;
+
+   assert(model->rates.fma != 0 && model->rates.cvt != 0 &&
+          model->rates.sfu != 0 && model->rates.varying != 0 &&
+          model->rates.texel != 0);
+   stats->fma /= model->rates.fma;
+   stats->cvt /= model->rates.cvt;
+   stats->sfu /= model->rates.sfu;
+   stats->v /= model->rates.varying;
+   stats->t /= model->rates.texel;
+   stats->ls /= 1.0;
+}
+
+static void
 va_count_stats(bi_context *ctx, unsigned nr_ins, unsigned size,
                const struct va_stats *counts,
                struct valhall_stats *out)
 {
-   const struct pan_model *model =
-      pan_get_model(ctx->inputs->gpu_id, ctx->inputs->gpu_variant);
-
-   if (model == NULL) {
-      /* Get G57 by default: */
-      model = pan_get_model(((uint64_t)0x9001) << 16, 0);
-      assert(model);
-   }
-   unsigned arch = pan_arch(ctx->inputs->gpu_id);
+   assert(ctx->arch == ctx->inputs->arch);
 
    struct valhall_stats stats = {
       .instrs = nr_ins,
@@ -4008,21 +4074,12 @@ va_count_stats(bi_context *ctx, unsigned nr_ins, unsigned size,
 
    /* v14 doesn't have rates anymore */
    const bool output_normalized =
-      !(arch >= 14 || !!(bifrost_debug & BIFROST_DBG_STATSABS));
+      !(ctx->arch >= 14 || !!(bifrost_debug & BIFROST_DBG_STATSABS));
 
-   if (output_normalized) {
-      assert(model->rates.fma != 0 && model->rates.cvt != 0 &&
-             model->rates.sfu != 0 && model->rates.varying != 0 &&
-             model->rates.texel != 0);
-      stats.fma /= model->rates.fma;
-      stats.cvt /= model->rates.cvt;
-      stats.sfu /= model->rates.sfu;
-      stats.v /= model->rates.varying;
-      stats.t /= model->rates.texel;
-      stats.ls /= 1.0;
-   }
+   if (output_normalized)
+      va_normalize_stats(&stats, ctx);
 
-   stats.alu = pan_va_compute_alu_bound(arch, stats.fma, stats.cvt, stats.sfu);
+   stats.alu = pan_va_compute_alu_bound(ctx->arch, stats.fma, stats.cvt, stats.sfu);
    stats.cycles = MAX4(stats.alu, stats.v, stats.t, stats.ls);
 
    *out = stats;
@@ -4210,10 +4267,8 @@ bi_pack_clauses(bi_context *ctx, struct util_dynarray *binary, unsigned offset)
     * so the size remains 0) */
    unsigned prefetch_size = BIFROST_SHADER_PREFETCH - final_clause;
 
-   if (binary->size - offset) {
-      memset(util_dynarray_grow(binary, uint8_t, prefetch_size), 0,
-             prefetch_size);
-   }
+   if (binary->size - offset)
+      util_dynarray_grow_zero(binary, uint8_t, prefetch_size);
 }
 
 static int
@@ -4243,8 +4298,8 @@ bi_compile_variant_nir(nir_shader *nir,
    ctx->inputs = inputs;
    ctx->nir = nir;
    ctx->stage = nir->info.stage;
-   ctx->quirks = bifrost_get_quirks(inputs->gpu_id);
-   ctx->arch = pan_arch(inputs->gpu_id);
+   ctx->quirks = bifrost_get_quirks(inputs->arch, inputs->model);
+   ctx->arch = inputs->arch; // TODO: remove duplication
    ctx->info = info;
    ctx->idvs = idvs;
    ctx->malloc_idvs = (ctx->arch >= 9) && !inputs->no_idvs;
@@ -4530,7 +4585,7 @@ bi_compile_variant_nir(nir_shader *nir,
       va_gather_hsr_info(ctx, pinfo);
 
    /* update info struct */
-   pan_shader_update_info(pinfo, ctx->nir, inputs);
+   pan_shader_update_info(pinfo, ctx->nir, ctx->arch);
 
    if ((bifrost_debug & (BIFROST_DBG_SHADERDB|BIFROST_DBG_STATSFULL))
        && !skip_internal) {
@@ -4576,7 +4631,7 @@ bi_compile_variant(nir_shader *nir,
    uint64_t preload = first_block->reg_live_in;
 
    /* If multisampling is used with a blend shader, the blend shader needs
-    * to access the sample coverage mask in r60 and the sample ID in r61.
+    * to access the sample coverage mask and the sample ID.
     * Blend shaders run in the same context as fragment shaders, so if a
     * blend shader could run, we need to preload these registers
     * conservatively. There is believed to be little cost to doing so, so
@@ -4587,7 +4642,10 @@ bi_compile_variant(nir_shader *nir,
     * driver. We could unify the paths if the cost is acceptable.
     */
    if (nir->info.stage == MESA_SHADER_FRAGMENT && ctx->arch >= 9)
-      preload |= BITFIELD64_BIT(60) | BITFIELD64_BIT(61);
+      preload |=
+         BITFIELD64_BIT(
+            bi_preload_reg(BI_PRELOAD_CUMULATIVE_COVERAGE, ctx->arch)) |
+         BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_SAMPLE_ID, ctx->arch));
 
    info->ubo_mask |= ctx->ubo_mask;
    info->tls_size = MAX2(info->tls_size, ctx->info.tls_size);
@@ -4691,8 +4749,8 @@ static void
 pan_stats_verbose(FILE *f, const char *prefix, bi_context *ctx, const struct pan_stats *stats,
                   const struct pan_shader_info *info)
 {
-   pan_stats_verbose_prologue(f, prefix, ctx->inputs->gpu_id,
-                              ctx->inputs->gpu_variant, ctx->arch);
+   pan_stats_verbose_prologue(f, prefix, ctx->inputs->arch,
+                              ctx->inputs->model);
 
    switch (stats->isa) {
    case PAN_STAT_VALHALL: {

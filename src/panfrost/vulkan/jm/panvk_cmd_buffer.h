@@ -80,36 +80,19 @@ struct panvk_cmd_buffer {
    struct panvk_pool varying_pool;
    struct panvk_pool tls_pool;
    struct list_head batches;
-   struct list_head push_sets;
    struct panvk_batch *cur_batch;
 
    struct {
       struct panvk_cmd_graphics_state gfx;
       struct panvk_cmd_compute_state compute;
       struct panvk_push_constant_state push_constants;
+      uint64_t descriptor_buffers[MAX_SETS];
+      bool uses_poly_heap;
    } state;
 };
 
 VK_DEFINE_HANDLE_CASTS(panvk_cmd_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
-
-#define panvk_cmd_buffer_obj_list_init(cmdbuf, list_name)                      \
-   list_inithead(&(cmdbuf)->list_name)
-
-#define panvk_cmd_buffer_obj_list_cleanup(cmdbuf, list_name)                   \
-   do {                                                                        \
-      struct panvk_cmd_pool *__pool =                                          \
-         container_of(cmdbuf->vk.pool, struct panvk_cmd_pool, vk);             \
-      list_splicetail(&(cmdbuf)->list_name, &__pool->list_name);               \
-   } while (0)
-
-#define panvk_cmd_buffer_obj_list_reset(cmdbuf, list_name)                     \
-   do {                                                                        \
-      struct panvk_cmd_pool *__pool =                                          \
-         container_of(cmdbuf->vk.pool, struct panvk_cmd_pool, vk);             \
-      list_splicetail(&(cmdbuf)->list_name, &__pool->list_name);               \
-      list_inithead(&(cmdbuf)->list_name);                                     \
-   } while (0)
 
 static inline struct panvk_descriptor_state *
 panvk_cmd_get_desc_state(struct panvk_cmd_buffer *cmdbuf,
@@ -148,5 +131,10 @@ void panvk_per_arch(cmd_bind_shaders)(struct vk_command_buffer *vk_cmd,
                                       uint32_t stage_count,
                                       const mesa_shader_stage *stages,
                                       struct vk_shader **const shaders);
+
+/* If a job was added to reset the heap, it's job id is returned in 'job_id'
+ * so that it can be used in dependencies */
+VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
+                                            unsigned *job_id);
 
 #endif

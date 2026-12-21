@@ -170,7 +170,6 @@
         - src/gallium/drivers/*
         - src/gallium/include/**/*
         - src/gallium/frontends/dri/*
-        - src/gallium/frontends/glx/**/*
         - src/gallium/targets/**/*
         - src/gallium/winsys/*
       when: on_success
@@ -199,6 +198,20 @@
     - !reference [.core-manual-rules, rules]
     - changes:
         *mesa_core_file_list
+      when: manual
+    - changes:
+        *gallium_core_file_list
+      when: manual
+
+# Source file dependencies that may impact any ML test job.
+.ml-manual-rules:
+  extends: .no-auto-retry
+  rules:
+    - !reference [.no_scheduled_pipelines-rules, rules]
+    - !reference [.core-manual-rules, rules]
+    - changes:
+        - src/gallium/frontends/teflon/**/*
+        - src/gallium/frontends/torx/**/*
       when: manual
     - changes:
         *gallium_core_file_list

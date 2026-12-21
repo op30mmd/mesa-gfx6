@@ -74,11 +74,23 @@
  */
 #define PVR_MAX_VERTEX_INPUT_BINDINGS 16U
 
+#define PVR_XFB_MAX_STREAMS 1U
+#define PVR_XFB_MAX_BUFFERS 4U
+#define PVR_XFB_PTEMP_ENTRIES_PER_VARYING 3U
+/* Number of 64-bit persistent temps declared by the XFB PDS programs. */
+#define PVR_XFB_MAX_PTEMPS_SETS \
+   (PVR_XFB_MAX_BUFFERS * PVR_XFB_PTEMP_ENTRIES_PER_VARYING)
+#define PVR_XFB_MAX_TOTAL_VARYINGS 128U
+#define PVR_XFB_MAX_DATA_SIZE 512U
+#define PVR_XFB_MAX_DATA_STRIDE 2048U
+
 #define PVR_TEXEL_BUFFER_OFFSET_ALIGNMENT 16U
 #define PVR_UNIFORM_BUFFER_OFFSET_ALIGNMENT 4U
 #define PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT 4U
 
 #define PVR_MAX_USER_PLANES 8U
+
+#define PVR_BUFFER_VIEW_WIDTH 8192U
 
 /* We need one RenderTarget per supported MSAA mode as each render target
  * contains state that is dependent on the sample count of the render that is

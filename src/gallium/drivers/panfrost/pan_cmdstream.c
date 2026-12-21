@@ -37,7 +37,6 @@
 #include "pan_jm.h"
 #include "pan_job.h"
 #include "pan_pool.h"
-#include "pan_precomp.h"
 #include "libpan_copy.h"
 #include "pan_resource.h"
 #include "pan_samples.h"
@@ -48,6 +47,10 @@
 #include "pan_trace.h"
 #include "panfrost_tracepoints.h"
 #include "panfrost_perfetto.h"
+
+#if PAN_ARCH >= 6
+#include "pan_precomp.h"
+#endif
 
 /* JOBX() is used to select the job backend helpers to call from generic
  * functions. */
@@ -1160,7 +1163,9 @@ panfrost_upload_image_size_sysval(struct panfrost_batch *batch,
 
    if (image->resource->target == PIPE_BUFFER) {
       unsigned blocksize = util_format_get_blocksize(image->format);
-      uniform->i[0] = image->u.buf.size / blocksize;
+      uniform->i[0] =
+         MIN2(image->u.buf.size / blocksize,
+              pan_get_max_texel_buffer_elements(PAN_ARCH));
       return;
    }
 
@@ -1564,7 +1569,9 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
          ((user_ubo_mask & ~BITFIELD_MASK(PAN_UBO_SYSVALS + 1)) >> 1);
 
    u_foreach_bit(ubo_adj, user_ubo_mask_adj & buf->enabled_mask) {
+      assert(ubo_adj < ARRAY_SIZE(buf->cb));
       unsigned ubo = ubo_adj + (ubo_adj >= sysval_ubo ? 1 : 0);
+      assert(ubo < shader->info.ubo_count);
 
       size_t usz = buf->cb[ubo_adj].buffer_size;
       uint64_t address = 0;
@@ -1717,6 +1724,52 @@ panfrost_get_tex_desc(struct panfrost_batch *batch,
 }
 #endif
 
+#if PAN_ARCH >= 7
+static void
+panfrost_set_yuv_cr_siting(struct pan_image_view *iview,
+                           const struct pipe_sampler_view *pview)
+{
+   if (!pan_format_is_yuv(iview->format))
+      return;
+
+   const struct util_format_description *desc =
+      util_format_description(iview->format);
+   bool x_co_sited = pview->chroma_siting_x == PIPE_CHROMA_SITING_0;
+   bool y_co_sited = pview->chroma_siting_y == PIPE_CHROMA_SITING_0;
+
+   if (desc->subsampling == PIPE_VIDEO_CHROMA_FORMAT_420) {
+      /* Use a chroma location centered between the luma samples by
+       * default. Most codecs use co-siting (top-left) but using the center
+       * keeps the behavior expected by importers not setting the EGL dma-buf
+       * siting attribs. */
+      if (!x_co_sited && !y_co_sited)
+         return;
+
+      iview->yuv.override_cr_siting = true;
+      if (x_co_sited && y_co_sited) {
+         /* Chroma location is at the top-left luma sample. */
+         iview->yuv.cr_siting = MALI_YUV_CR_SITING_CO_SITED;
+      } else if (x_co_sited) {
+         /* Chroma location is vertically centered between the left luma
+          * samples. */
+         iview->yuv.cr_siting = MALI_YUV_CR_SITING_CENTER_Y;
+      } else {
+         /* Chroma location is horizontally centered between the top luma
+          * samples. */
+         iview->yuv.cr_siting = MALI_YUV_CR_SITING_CENTER_X;
+      }
+   } else if (desc->subsampling == PIPE_VIDEO_CHROMA_FORMAT_422) {
+      /* The horizontal chroma resolution is halved for YUV 4:2:2 so we can
+       * ignore the Y chroma siting hint. */
+      if (!x_co_sited)
+         return;
+
+      iview->yuv.override_cr_siting = true;
+      iview->yuv.cr_siting = MALI_YUV_CR_SITING_CO_SITED;
+   }
+}
+#endif
+
 static void
 panfrost_create_sampler_view_bo(struct panfrost_sampler_view *so,
                                 struct pipe_context *pctx,
@@ -1853,6 +1906,10 @@ panfrost_create_sampler_view_bo(struct panfrost_sampler_view *so,
 
    panfrost_set_image_view_planes(&iview, texture);
 
+#if PAN_ARCH >= 7
+   panfrost_set_yuv_cr_siting(&iview, &so->base);
+#endif
+
    unsigned size = (PAN_ARCH <= 5 ? pan_size(TEXTURE) : 0) +
                    GENX(pan_texture_estimate_payload_size)(&iview);
 
@@ -1914,6 +1971,10 @@ static void
 panfrost_emit_null_texture(struct mali_texture_packed *out)
 
 {
+#if PAN_ARCH >= 9
+   pan_cast_and_pack(out, NULL_DESCRIPTOR, cfg)
+      ;
+#else
    /* Annoyingly, an all zero texture descriptor is not valid and will raise
     * a DATA_INVALID_FAULT if you try to texture it, instead of returning
     * 0000s! Fill in with sometthing that will behave robustly.
@@ -1929,6 +1990,7 @@ panfrost_emit_null_texture(struct mali_texture_packed *out)
       cfg.texel_ordering = MALI_TEXTURE_LAYOUT_LINEAR;
 #endif
    }
+#endif
 }
 #endif
 
@@ -3518,7 +3580,7 @@ prepare_draw(struct pipe_context *pipe, enum mesa_prim prim)
    struct panfrost_device *dev = pan_device(pipe->screen);
 
    /* Do some common setup */
-   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+   struct panfrost_batch *batch = panfrost_get_render_batch(ctx);
    if (!batch)
       return NULL;
 
@@ -3529,7 +3591,7 @@ prepare_draw(struct pipe_context *pipe, enum mesa_prim prim)
     * (arbitrary) to avoid the risk of timeouts. This might not be a good
     * idea. */
    if (unlikely(batch->draw_count > 10000)) {
-      batch = panfrost_get_fresh_batch_for_fbo(ctx, "Too many draws");
+      batch = panfrost_get_fresh_render_batch(ctx, "Too many draws");
       if (!batch)
          return NULL;
    }
@@ -3537,7 +3599,7 @@ prepare_draw(struct pipe_context *pipe, enum mesa_prim prim)
    enum mesa_prim reduced_prim = u_reduced_prim(prim);
 
    if (unlikely(!panfrost_compatible_batch_state(batch, reduced_prim))) {
-      batch = panfrost_get_fresh_batch_for_fbo(ctx, "State change");
+      batch = panfrost_get_fresh_render_batch(ctx, "State change");
       if (!batch)
          return NULL;
 
@@ -3831,7 +3893,12 @@ panfrost_launch_grid(struct pipe_context *pipe,
     * test: KHR-GLES31.core.compute_shader.pipeline-post-xfb */
    panfrost_flush_all_batches(ctx, "Launch grid pre-barrier");
 
-   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+   struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+   if (!batch) {
+      mesa_loge("panfrost_launch_grid failed");
+      return;
+   }
+
    panfrost_launch_grid_on_batch(pipe, batch, info);
 
    panfrost_flush_all_batches(ctx, "Launch grid post-barrier");
@@ -3972,7 +4039,11 @@ panfrost_compute_copy_buffer(struct pipe_context *pctx,
     * before and after so the copy is ordered against other batches. */
    panfrost_flush_all_batches(ctx, "Compute buffer copy pre-barrier");
 
-   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+   struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+   if (!batch) {
+      mesa_loge("panfrost_compute_copy_buffer failed");
+      return;
+   }
 
    panfrost_batch_read_rsrc(batch, src);
    panfrost_batch_write_rsrc(batch, dst);
@@ -4092,7 +4163,12 @@ panfrost_mtk_detile_compute(struct panfrost_context *ctx, struct pipe_blit_info 
 
    panfrost_flush_all_batches(ctx, "mtk_detile pre-barrier");
 
-   struct panfrost_batch *batch = panfrost_get_batch_for_fbo(ctx);
+   struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+   if (!batch) {
+      mesa_loge("panfrost_mtk_detile_compute failed");
+      goto out_restore_res;
+   }
+
    pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 4, 0, image);
 
    /* launch the compute shader */
@@ -4129,6 +4205,7 @@ panfrost_mtk_detile_compute(struct panfrost_context *ctx, struct pipe_blit_info 
    pipe->bind_compute_state(pipe, saved_cso);
    pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, 0, &saved_const);
 
+out_restore_res:
    panfrost_resource_restore_format(pan_resource(y_src), &y_src_save);
    panfrost_resource_restore_format(pan_resource(uv_src), &uv_src_save);
    panfrost_resource_restore_format(pan_resource(y_dst), &y_dst_save);
@@ -4596,11 +4673,15 @@ prepare_shader(struct panfrost_compiled_shader *state,
       else if (vs)
          cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
 #endif
-
+#if PAN_ARCH >= 15
+      cfg.register_count = pan_register_count(state->info.work_reg_count);
+      cfg.preload.r0_r15 = state->info.preload;
+#else
       cfg.register_allocation =
          pan_register_allocation(state->info.work_reg_count);
-      cfg.binary = state->bin.gpu;
       cfg.preload.r48_r63 = (state->info.preload >> 48);
+#endif
+      cfg.binary = state->bin.gpu;
       cfg.flush_to_zero_mode = panfrost_ftz_mode(&state->info);
 
       if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
@@ -4616,10 +4697,15 @@ prepare_shader(struct panfrost_compiled_shader *state,
 #if PAN_ARCH < 12
       cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
 #endif
+#if PAN_ARCH >= 15
+      cfg.register_count = pan_register_count(state->info.work_reg_count);
+      cfg.preload.r0_r15 = state->info.preload;
+#else
       cfg.register_allocation =
          pan_register_allocation(state->info.work_reg_count);
-      cfg.binary = state->bin.gpu + state->info.vs.no_psiz_offset;
       cfg.preload.r48_r63 = (state->info.preload >> 48);
+#endif
+      cfg.binary = state->bin.gpu + state->info.vs.no_psiz_offset;
       cfg.flush_to_zero_mode = panfrost_ftz_mode(&state->info);
    }
 
@@ -4649,8 +4735,10 @@ screen_destroy(struct pipe_screen *pscreen)
    struct panfrost_device *dev = pan_device(pscreen);
    GENX(pan_fb_preload_cache_cleanup)(&dev->fb_preload_cache);
    pan_blend_shader_cache_cleanup(&dev->blend_shaders);
+#if PAN_ARCH >= 6
    if (dev->precomp_cache)
       GENX(panfrost_precomp_cache_cleanup)(dev->precomp_cache);
+#endif
 }
 
 static void
@@ -4670,6 +4758,7 @@ static void
 context_populate_vtbl(struct pipe_context *pipe)
 {
    pipe->draw_vbo = panfrost_draw_vbo;
+   pipe->draw_vbo_buffers = util_draw_vbo_buffers;
    pipe->launch_grid = panfrost_launch_grid;
 
    pipe->create_vertex_elements_state = panfrost_create_vertex_elements_state;
@@ -4772,8 +4861,7 @@ submit_batch(struct panfrost_batch *batch, struct pan_fb_info *fb)
    JOBX(preload_fb)(batch, fb);
    init_polygon_list(batch);
 
-   /* Now that all draws are in, we can finally prepare the
-    * FBD for the batch (if there is one). */
+   /* Now that all jobs are in, we can finally prepare the batch. */
 
    emit_tls(batch);
 
@@ -4906,14 +4994,14 @@ GENX(panfrost_cmdstream_screen_init)(struct panfrost_screen *screen)
    screen->vtbl.get_conv_desc = get_conv_desc;
    screen->vtbl.draw_fullscreen = panfrost_draw_fullscreen;
 
-   pan_blend_shader_cache_init(&dev->blend_shaders, panfrost_device_gpu_id(dev),
-                               dev->kmod.dev->props.gpu_variant,
+   pan_blend_shader_cache_init(&dev->blend_shaders, dev->model,
                                &screen->mempools.bin.base);
 
    GENX(pan_fb_preload_cache_init)
-   (&dev->fb_preload_cache, panfrost_device_gpu_id(dev),
-    dev->kmod.dev->props.gpu_variant, &dev->blend_shaders,
+   (&dev->fb_preload_cache, dev->model, &dev->blend_shaders,
     &screen->mempools.bin.base, &screen->mempools.desc.base);
 
+#if PAN_ARCH >= 6
    dev->precomp_cache = GENX(panfrost_precomp_cache_init)(screen);
+#endif
 }

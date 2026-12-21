@@ -112,6 +112,7 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_atomic_int64 = false,
       .KHR_shader_clock = false,
+      .KHR_shader_constant_data = true,
       .KHR_shader_draw_parameters = true,
       .KHR_shader_expect_assume = true,
       .KHR_shader_float_controls = true,
@@ -664,6 +665,9 @@ hk_get_device_features(
       /* VK_EXT_blend_operation_advanced */
       .advancedBlendCoherentOperations = true,
 
+      /* VK_KHR_shader_constant_data */
+      .shaderConstantData = true,
+
 #ifdef HK_USE_WSI_PLATFORM
       /* VK_EXT_present_timing */
       .presentTiming = true,
@@ -1080,8 +1084,9 @@ hk_get_device_properties(const struct agx_device *dev,
    agx_get_device_uuid(dev, &dev_uuid);
    static_assert(sizeof(dev_uuid) == VK_UUID_SIZE);
    memcpy(properties->deviceUUID, &dev_uuid, VK_UUID_SIZE);
-   static_assert(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
-   memcpy(properties->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
+   uint8_t driver_uuid[VK_UUID_SIZE];
+   agx_get_driver_uuid(&driver_uuid);
+   memcpy(properties->driverUUID, &driver_uuid, VK_UUID_SIZE);
 
    strncpy(properties->driverName, "Honeykrisp", VK_MAX_DRIVER_NAME_SIZE);
    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,

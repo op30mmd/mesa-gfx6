@@ -57,7 +57,8 @@ get_temp_registers(Instruction* instr)
    return demand_after;
 }
 
-RegisterDemand get_temp_reg_changes(Instruction* instr)
+RegisterDemand
+get_temp_reg_changes(Instruction* instr)
 {
    RegisterDemand available_def_space;
 
@@ -310,6 +311,12 @@ process_live_temps_per_block(live_ctx& ctx, Block* block)
       } else if (instr_info.classes[(int)insn->opcode] == instr_class::wmma) {
          insn->operands[0].setLateKill(true);
          insn->operands[1].setLateKill(true);
+      } else if (insn->opcode == aco_opcode::p_v_mad_u32_u32_u16 ||
+                 insn->opcode == aco_opcode::p_v_mad_u32) {
+         for (unsigned i = 0; i < 2; i++) {
+            if (insn->operands[i].isOfType(RegType::vgpr))
+               insn->operands[i].setLateKill(true);
+         }
       }
 
       /* Check if a definition clobbers some operand */
@@ -423,7 +430,7 @@ process_live_temps_per_block(live_ctx& ctx, Block* block)
          RegisterDemand limit = get_addr_regs_from_waves(ctx.program, ctx.program->min_waves);
          insn->call().callee_preserved_limit = insn->call().abi.numPreserved(limit);
 
-         BITSET_DECLARE(preserved_regs, 512);
+         bitset<512> preserved_regs;
          insn->call().abi.preservedRegisters(preserved_regs, limit);
 
          /* Killed operands effectively make a preserved register unusable for temporaries which we
@@ -434,7 +441,7 @@ process_live_temps_per_block(live_ctx& ctx, Block* block)
                continue;
 
             for (unsigned i = 0; i < op.size(); ++i) {
-               if (BITSET_TEST(preserved_regs, op.physReg().reg() + i))
+               if (preserved_regs[op.physReg().reg() + i])
                   insn->call().callee_preserved_limit -= Temp(0, RegClass(op.regClass().type(), 1));
             }
          }
@@ -457,7 +464,7 @@ process_live_temps_per_block(live_ctx& ctx, Block* block)
                continue;
 
             for (unsigned i = 0; i < op.size(); ++i) {
-               if (!BITSET_TEST(preserved_regs, op.physReg().reg() + i))
+               if (!preserved_regs[op.physReg().reg() + i])
                   insn->call().caller_preserved_demand -=
                      Temp(0, RegClass(op.regClass().type(), 1));
             }

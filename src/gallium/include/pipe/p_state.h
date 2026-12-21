@@ -418,7 +418,14 @@ struct pipe_surface
     * should use the resource's nr_samples, or another value if the resource
     * is bound using FramebufferTexture2DMultisampleEXT.
     */
-   unsigned nr_samples:16;
+   unsigned nr_samples:15;
+
+   /**
+    * YUV sample range of the data in the surface: true for the full range
+    * (0-255), false for the limited range (16-235).  Used when the surface
+    * is a YUV render target (GL_EXT_YUV_target).
+    */
+   bool yuv_full_range:1;
 
    unsigned first_layer:16;
    unsigned last_layer:16;
@@ -513,6 +520,8 @@ struct pipe_sampler_view
    unsigned swizzle_g:3;         /**< PIPE_SWIZZLE_x for green component */
    unsigned swizzle_b:3;         /**< PIPE_SWIZZLE_x for blue component */
    unsigned swizzle_a:3;         /**< PIPE_SWIZZLE_x for alpha component */
+   unsigned chroma_siting_x:2;   /**< PIPE_CHROMA_SITING_x for subsampled YUV */
+   unsigned chroma_siting_y:2;   /**< PIPE_CHROMA_SITING_x for subsampled YUV */
    struct pipe_resource *texture; /**< texture into which this is a view  */
    struct pipe_context *context; /**< context this view belongs to */
    union {
@@ -599,6 +608,8 @@ struct pipe_resource
    enum pipe_resource_usage usage:4;
    uint32_t bind;            /**< bitmask of PIPE_BIND_x */
    uint32_t flags;           /**< bitmask of PIPE_RESOURCE_FLAG_x */
+
+   struct pipe_clientptr_heap *clientptr_heap;
 
    /**
     * For planar images, ie. YUV EGLImage external, etc, pointer to the
@@ -1033,7 +1044,12 @@ struct pipe_tensor {
     */
    unsigned index;
    /**
-    * Dimensions of this tensor.
+    * Dimensions of this tensor, in the order batch, height, width and
+    * channels.  A tensor of lower rank is aligned to the trailing entries
+    * and the leading ones are 1, so a vector of C elements is {1, 1, 1, C}.
+    * Memory is row-major in this order: the channel is the fastest-varying
+    * index.  An axis named by an operation, such as a concatenation axis
+    * or a transpose permutation, counts in this order.
     */
    unsigned dims[4];
    /**
@@ -1108,6 +1124,11 @@ enum pipe_ml_operation_type {
    PIPE_ML_OPERATION_TYPE_MINIMUM,
    PIPE_ML_OPERATION_TYPE_SOFTMAX,
    PIPE_ML_OPERATION_TYPE_MEAN,
+   PIPE_ML_OPERATION_TYPE_EXP,
+   PIPE_ML_OPERATION_TYPE_SUM,
+   PIPE_ML_OPERATION_TYPE_REDUCE_MAX,
+   PIPE_ML_OPERATION_TYPE_DIV,
+   PIPE_ML_OPERATION_TYPE_LOG,
 };
 
 enum pipe_ml_pooling_type {
@@ -1140,12 +1161,16 @@ struct pipe_ml_operation
    union {
       struct {
          /**
-          * For convolutions, tensor containing the weights.
+          * For convolutions, tensor containing the weights, in the order
+          * output channels, kernel height, kernel width and input channels;
+          * for a depthwise convolution 1, kernel height, kernel width and
+          * channels.
           */
          struct pipe_tensor *weight_tensor;
 
          /**
-          * For convolutions, tensor containing the biases.
+          * For convolutions, tensor containing the biases, or NULL if the
+          * convolution has no bias.
           */
          struct pipe_tensor *bias_tensor;
 
@@ -1269,11 +1294,13 @@ struct pipe_ml_operation
 
       struct {
          /**
-          * Tensor containing the weights.
+          * Tensor containing the weights, in the order output features and
+          * input features, aligned to the trailing dimensions.
           */
          struct pipe_tensor *weight_tensor;
          /**
-          * Tensor containing the biases.
+          * Tensor containing the biases, or NULL if the operation has no
+          * bias.
           */
          struct pipe_tensor *bias_tensor;
 
@@ -1317,6 +1344,10 @@ struct pipe_ml_operation
       } reshape;
 
       struct {
+         /**
+          * Permutation of the input's axes: output axis i is input axis
+          * perm[i].
+          */
          unsigned perm[4];
       } transpose;
 
@@ -1353,6 +1384,12 @@ struct pipe_ml_operation
       struct {
          unsigned axes;
       } mean;
+      struct {
+         unsigned axes;
+      } sum;
+      struct {
+         unsigned axes;
+      } reduce_max;
    };
 };
 
@@ -1508,6 +1545,25 @@ struct pipe_vm_allocation
 {
    uint64_t start;
    uint64_t size;
+};
+
+/*
+ * Opaque object for resources with PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER
+ * which can share ranges.
+ */
+struct pipe_clientptr_heap
+{
+   struct pipe_reference reference;
+};
+
+/**
+ * A pointer range provided by the client, which resources with
+ * PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER can be mapped onto.
+ */
+struct pipe_clientptr_range
+{
+   uint8_t *start;
+   uint32_t size;
 };
 
 #ifdef __cplusplus

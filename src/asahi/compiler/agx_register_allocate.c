@@ -621,7 +621,11 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
        * insert instructions before the phi.
        */
       if (I->op == AGX_OPCODE_PHI) {
-         util_dynarray_foreach(&copies, struct agx_copy, copy) {
+         /* Move evicted values before the values taking their registers.
+          * Otherwise, a later copy can match a phi we already moved into its
+          * source register and move that phi again instead of the evicted one.
+          */
+         util_dynarray_foreach_reverse(&copies, struct agx_copy, copy) {
             agx_emit_move_before_phi(rctx->shader, rctx->block, copy);
          }
       } else {
@@ -1029,7 +1033,7 @@ try_kill_early_sources(struct ra_ctx *rctx, const agx_instr *I,
     */
    if (region_base == region_end ||
        (rctx->ssa_to_reg[I->src[first_source].value] & (dest_size - 1)) ||
-       ((region_end < dest_end) &&
+       ((region_end < dest_end) && dest_end < AGX_NUM_REGS &&
         BITSET_TEST_RANGE(rctx->used_regs[RA_GPR], region_end, dest_end)))
       return;
 

@@ -26,31 +26,30 @@ fill_push_const_block_info(struct brw_push_const_block *block, unsigned dwords)
 
 extern "C" void
 brw_cs_fill_push_const_info(const struct intel_device_info *devinfo,
-                            struct brw_cs_prog_data *cs_prog_data,
-                            int subgroup_id_index)
+                            const struct intel_push_layout *push_layout,
+                            int subgroup_id_index,
+                            struct brw_cs_push_const_info *push)
 {
-   const struct brw_stage_prog_data *prog_data = &cs_prog_data->base;
-
    unsigned cross_thread_dwords, per_thread_dwords;
    if (devinfo->verx10 < 125 && subgroup_id_index >= 0) {
       /* Fill all but the last register with cross-thread payload */
       cross_thread_dwords = 8 * (subgroup_id_index / 8);
-      per_thread_dwords = prog_data->push_sizes[0] / 4 - cross_thread_dwords;
+      per_thread_dwords = push_layout->push_sizes[0] / 4 - cross_thread_dwords;
       assert(per_thread_dwords > 0 && per_thread_dwords <= 8);
    } else {
       /* Fill all data using cross-thread payload */
-      cross_thread_dwords = prog_data->push_sizes[0] / 4;
+      cross_thread_dwords = push_layout->push_sizes[0] / 4;
       per_thread_dwords = 0u;
    }
 
-   fill_push_const_block_info(&cs_prog_data->push.cross_thread, cross_thread_dwords);
-   fill_push_const_block_info(&cs_prog_data->push.per_thread, per_thread_dwords);
+   fill_push_const_block_info(&push->cross_thread, cross_thread_dwords);
+   fill_push_const_block_info(&push->per_thread, per_thread_dwords);
 
-   assert(cs_prog_data->push.cross_thread.dwords % 8 == 0 ||
-          cs_prog_data->push.per_thread.size == 0);
-   assert(cs_prog_data->push.cross_thread.dwords +
-          cs_prog_data->push.per_thread.dwords ==
-             prog_data->push_sizes[0] / 4);
+   assert(push->cross_thread.dwords % 8 == 0 ||
+          push->per_thread.size == 0);
+   assert(push->cross_thread.dwords +
+          push->per_thread.dwords ==
+             push_layout->push_sizes[0] / 4);
 }
 
 static bool
@@ -115,47 +114,37 @@ brw_nir_uses_sampler(nir_shader *shader)
                                        NULL);
 }
 
-const unsigned *
+intel_shader_bin *
 brw_compile_cs(const struct brw_compiler *compiler,
-               struct brw_compile_cs_params *params)
+               struct brw_compile_params *params)
 {
    const struct intel_device_info *devinfo = compiler->devinfo;
-   struct nir_shader *nir = params->base.nir;
+   struct nir_shader *nir = params->nir;
    const struct brw_cs_prog_key *key =
-      (const struct brw_cs_prog_key *)params->base.key;
-   struct brw_cs_prog_data *prog_data =
-      (struct brw_cs_prog_data *)params->base.prog_data;
+      (const struct brw_cs_prog_key *)params->key;
 
    const bool debug_enabled =
-      brw_should_print_shader(nir, params->base.debug_flag ?
-                                   params->base.debug_flag : DEBUG_CS,
-                                   prog_data->base.source_hash);
+      brw_should_print_shader(nir, params->debug_flag ?
+                                   params->debug_flag : DEBUG_CS,
+                                   params->source_hash);
 
-   brw_prog_data_init(&prog_data->base, &params->base);
+   const unsigned ray_queries = nir->info.ray_queries;
 
+   uint32_t local_size[3] = {};
    if (!nir->info.workgroup_size_variable) {
-      prog_data->local_size[0] = nir->info.workgroup_size[0];
-      prog_data->local_size[1] = nir->info.workgroup_size[1];
-      prog_data->local_size[2] = nir->info.workgroup_size[2];
-
-      if (nir->info.workgroup_size[0] * nir->info.workgroup_size[1] % 32 == 0) {
-         struct nir_shader_compiler_options *options =
-            ralloc(nir, struct nir_shader_compiler_options);
-
-         *options = *nir->options;
-         options->divergence_analysis_options = nir_divergence_options(
-            options->divergence_analysis_options |
-            nir_divergence_uniform_local_invocation_id_z);
-         nir->options = options;
-      }
+      local_size[0] = nir->info.workgroup_size[0];
+      local_size[1] = nir->info.workgroup_size[1];
+      local_size[2] = nir->info.workgroup_size[2];
    }
+
+   brw_nir_select_divergence_options(compiler, nir, false);
 
    brw_pass_tracker pt_ = {
       .nir = nir,
       .dispatch_width = 0,
       .compiler = compiler,
       .key = &key->base,
-      .archiver = params->base.archiver,
+      .archiver = params->archiver,
    }, *pt = &pt_;
 
    BRW_NIR_SNAPSHOT("first");
@@ -163,8 +152,11 @@ brw_compile_cs(const struct brw_compiler *compiler,
 
    brw_simd_selection_state simd_state{
       .devinfo = compiler->devinfo,
-      .prog_data = prog_data,
+      .stage = nir->info.stage,
+      .cs_local_size = local_size,
       .required_width = brw_required_dispatch_width(&nir->info),
+      .uses_btd_stack_ids = params->cs.uses_btd_stack_ids,
+      .simd_override = params->simd_override,
    };
 
    unsigned pressure[SIMD_COUNT];
@@ -175,7 +167,7 @@ brw_compile_cs(const struct brw_compiler *compiler,
          pressure[i] > compiler->register_pressure_threshold;
    }
 
-   prog_data->uses_sampler = brw_nir_uses_sampler(params->base.nir);
+   const bool uses_sampler = brw_nir_uses_sampler(params->nir);
 
    std::unique_ptr<brw_shader> v[3];
 
@@ -187,14 +179,14 @@ brw_compile_cs(const struct brw_compiler *compiler,
 
       const unsigned dispatch_width = 8u << simd;
 
-      nir_shader *shader = nir_shader_clone(params->base.mem_ctx, nir);
+      nir_shader *shader = nir_shader_clone(params->mem_ctx, nir);
 
       pt_ = {
          .nir = shader,
          .dispatch_width = dispatch_width,
          .compiler = compiler,
          .key = &key->base,
-         .archiver = params->base.archiver,
+         .archiver = params->archiver,
       };
 
       BRW_NIR_SNAPSHOT("first");
@@ -207,15 +199,26 @@ brw_compile_cs(const struct brw_compiler *compiler,
 
       const brw_shader_params shader_params = {
          .compiler                = compiler,
-         .mem_ctx                 = params->base.mem_ctx,
+         .compile_params          = params,
          .nir                     = shader,
-         .key                     = &key->base,
-         .prog_data               = &prog_data->base,
+         .info = {
+            .source_hash = params->source_hash,
+            .ray_queries = ray_queries,
+            .wg = {
+               .local_size = { local_size[0], local_size[1], local_size[2] },
+            },
+            .cs = {
+               .walk_order = params->cs.dispatch.walk_order,
+               .push = params->cs.push,
+               .uses_btd_stack_ids = params->cs.uses_btd_stack_ids,
+               .uses_sampler = uses_sampler,
+               .force_simd32 = params->cs.force_simd32,
+               .generate_local_id = params->cs.dispatch.generate_local_id,
+            },
+         },
          .dispatch_width          = dispatch_width,
-         .needs_register_pressure = params->base.stats != NULL,
-         .log_data                = params->base.log_data,
+         .needs_register_pressure = params->collect_register_pressure,
          .debug_enabled           = debug_enabled,
-         .archiver                = params->base.archiver,
       };
       v[simd] = std::make_unique<brw_shader>(&shader_params);
 
@@ -236,10 +239,10 @@ brw_compile_cs(const struct brw_compiler *compiler,
             break;
       } else {
          brw_simd_mark_failed(simd_state, simd,
-                              ralloc_strdup(params->base.mem_ctx,
+                              ralloc_strdup(params->mem_ctx,
                                             v[simd]->fail_msg));
          if (simd > 0) {
-            brw_shader_perf_log(compiler, params->base.log_data,
+            brw_shader_perf_log(compiler, params->log_data,
                                 "SIMD%u shader failed to compile: %s\n",
                                 dispatch_width, v[simd]->fail_msg);
          }
@@ -248,8 +251,8 @@ brw_compile_cs(const struct brw_compiler *compiler,
 
    const int selected_simd = brw_simd_select(simd_state);
    if (selected_simd < 0) {
-      params->base.error_str =
-         ralloc_asprintf(params->base.mem_ctx,
+      params->error_str =
+         ralloc_asprintf(params->mem_ctx,
                          "Can't compile shader: "
                          "SIMD8 '%s', SIMD16 '%s' and SIMD32 '%s'.\n",
                          simd_state.error[0], simd_state.error[1],
@@ -259,38 +262,38 @@ brw_compile_cs(const struct brw_compiler *compiler,
 
    assert(selected_simd < 3);
 
+   uint8_t prog_mask = 0;
+   uint8_t prog_spilled = 0;
+   for (unsigned i = 0; i < SIMD_COUNT; i++) {
+      if (simd_state.compiled[i])
+         prog_mask |= 1u << i;
+      if (simd_state.spilled[i])
+         prog_spilled |= 1u << i;
+   }
    if (!nir->info.workgroup_size_variable)
-      prog_data->prog_mask = 1 << selected_simd;
+      prog_mask = 1 << selected_simd;
 
    brw_to_binary_params to_binary_params = {
       .compiler = compiler,
-      .params = &params->base,
-      .prog_data = &prog_data->base,
+      .params = params,
    };
 
-   unsigned num_variants = 0;
    for (unsigned simd = 0; simd < 3; simd++) {
-      if (prog_data->prog_mask & (1u << simd)) {
+      if (prog_mask & (1u << simd)) {
          assert(v[simd]);
+         v[simd]->info.wg.prog_mask = 1u << simd;
+         v[simd]->info.wg.prog_spilled = prog_spilled & (1u << simd);
          to_binary_params.shaders[simd] = v[simd].get();
-         num_variants++;
-         prog_data->base.grf_used = MAX2(prog_data->base.grf_used,
-                                         v[simd]->grf_used);
       }
    }
 
-   const unsigned *assembly = brw_to_binary(&to_binary_params);
-
-   for (unsigned simd = 0; simd < 3; simd++) {
-      if (prog_data->prog_mask & (1u << simd))
-         prog_data->prog_offset[simd] = v[simd]->start_offset;
-   }
+   intel_shader_bin *bin = brw_to_binary(&to_binary_params);
 
    /* Override per-variant max_dispatch_width to make reports more useful. */
    const uint32_t max_dispatch_width =
-      8u << (util_last_bit(prog_data->prog_mask) - 1);
-   for (unsigned i = 0; i < num_variants && params->base.stats; i++)
-      params->base.stats[i].max_dispatch_width = max_dispatch_width;
+      8u << (util_last_bit(prog_mask) - 1);
+   for (unsigned i = 0; i < bin->num_stats; i++)
+      bin->stats[i].max_dispatch_width = max_dispatch_width;
 
-   return assembly;
+   return bin;
 }

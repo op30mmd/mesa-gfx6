@@ -212,7 +212,6 @@ spec@arb_gpu_shader_fp64@execution@built-in-functions@gs-greaterthanequal-dvec3-
 spec@arb_pixel_buffer_object@pbo-drawpixels
 spec@arb_pixel_buffer_object@texsubimage pbo
 spec@arb_pixel_buffer_object@texsubimage-unpack pbo
-spec@arb_sample_locations@test
 spec@arb_sample_shading@builtin-gl-sample-mask 4
 spec@arb_shader_image_load_store@coherency
 spec@arb_shader_image_load_store@coherency@Geometry-Fragment shader/'coherent' qualifier coherency test/256x256
@@ -326,3 +325,12 @@ spec@nv_primitive_restart@primitive-restart-draw-mode-polygon
 spec@nv_primitive_restart@primitive-restart-draw-mode-quad_strip
 spec@oes_texture_float@oes_texture_float half
 spec@oes_texture_view@rendering-levels
+
+spec@arb_shader_image_load_store@atomicity@imageAtomicCompSwap
+spec@arb_shader_image_load_store@atomicity@imageAtomicExchange
+spec@arb_shader_image_load_store@atomicity@imageAtomicMax
+spec@arb_shader_image_load_store@atomicity@imageAtomicOr
+spec@arb_shader_image_load_store@atomicity@imageAtomicXor
+dEQP-GLES3.functional.shaders.texture_functions.textureoffset.sampler2dshadow_fragment
+dEQP-GLES31.functional.copy_image.non_compressed.viewclass_128_bits.rgba32i_rgba32i.texture2d_to_texture3d
+glx@glx-visuals-depth -pixmap

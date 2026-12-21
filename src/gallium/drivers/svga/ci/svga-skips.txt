@@ -32,6 +32,7 @@ spec@arb_tessellation_shader@execution@tcs-input@tcs-input-int_2
 spec@arb_timer_query@timestamp-get
 
 # uprev Piglit in Mesa
+spec@arb_sync@flush-readback
 spec@arb_tessellation_shader@execution@built-in-functions@tcs-degrees-vec4
 spec@arb_tessellation_shader@execution@isoline
 spec@arb_tessellation_shader@execution@isoline-no-tcs

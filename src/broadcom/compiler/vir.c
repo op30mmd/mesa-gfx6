@@ -618,6 +618,7 @@ vir_compile_init(const struct v3d_compiler *compiler,
                                             _mesa_key_pointer_equal);
 
         c->tmu.outstanding_regs = _mesa_pointer_set_create(c);
+        c->nonuniform_tmu_defs = _mesa_pointer_set_create(c);
         c->flags_temp = -1;
 
         return c;
@@ -816,16 +817,16 @@ v3d_lower_nir(struct v3d_compile *c)
 
         if (c->s->info.zero_initialize_shared_memory &&
             c->s->info.shared_size > 0) {
-                /* All our BOs allocate full pages, so the underlying allocation
-                 * for shared memory will always be a multiple of 4KB. This
-                 * ensures that we can do an exact number of full chunk_size
-                 * writes to initialize the memory independently of the actual
-                 * shared_size used by the shader, which is a requirement of
-                 * the initialization pass.
+                /* The initialization pass writes whole chunks and workgroups
+                 * in flight are laid out at a stride of shared_size, so round
+                 * the size up to the chunk size: the stride and the allocation
+                 * then cover the clear.
                  */
                 const unsigned chunk_size = 16; /* max single store size */
+                c->s->info.shared_size = align(c->s->info.shared_size,
+                                               chunk_size);
                 NIR_PASS(_, c->s, nir_zero_initialize_shared_memory,
-                         align(c->s->info.shared_size, chunk_size), chunk_size);
+                         c->s->info.shared_size, chunk_size);
         }
 
         NIR_PASS(_, c->s, nir_lower_compute_system_values, NULL);
@@ -1292,8 +1293,6 @@ v3d_nir_lower_fs_early(struct v3d_compile *c)
 
         if (c->fs_key->software_blend) {
                 if (c->fs_key->sample_alpha_to_coverage) {
-                        assert(c->fs_key->msaa);
-
                         NIR_PASS(_, c->s, nir_lower_alpha_to_coverage,
                                  true, NULL);
                 }
@@ -1473,9 +1472,9 @@ v3d_instr_delay_cb(nir_instr *instr, void *data)
       case nir_op_ushr: {
          nir_scalar s = nir_get_scalar(alu->src[1].src.ssa, 0);
          if (!nir_scalar_is_const(s))
-            return false;
+            return 1;
 
-         return nir_scalar_as_uint(s) == 16u;
+         return nir_scalar_as_uint(s) != 16u;
       }
 
       default:
@@ -1540,11 +1539,30 @@ nir_instr_as_constant_ubo_load(nir_instr *inst)
         if (intr->intrinsic != nir_intrinsic_load_ubo)
                 return NULL;
 
-        assert(nir_src_is_const(intr->src[0]));
         if (!nir_src_is_const(intr->src[1]))
                 return NULL;
 
         return intr;
+}
+
+/* Two UBO loads read the same buffer if they have the same constant buffer
+ * index or the same buffer address (see v3d_nir_set_buffer_address()).
+ *
+ * Addresses are compared by SSA value. The drivers build a select of
+ * addresses for each access, but those of accesses with the same index are
+ * identical and CSE has merged them by now.
+ *
+ * FIXME: an address that goes through a phi is a register here, and each load
+ * reads it with its own load_reg, so the SSA values won't match in that case
+ * and those loads are not sorted together.
+ */
+static bool
+ubo_loads_same_buffer(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
+{
+        if (nir_src_is_const(a->src[0]) && nir_src_is_const(b->src[0]))
+                return nir_src_as_uint(a->src[0]) == nir_src_as_uint(b->src[0]);
+
+        return a->src[0].ssa == b->src[0].ssa;
 }
 
 static bool
@@ -1554,7 +1572,6 @@ v3d_nir_sort_constant_ubo_load(nir_block *block, nir_intrinsic_instr *ref)
 
         nir_instr *ref_inst = &ref->instr;
         uint32_t ref_offset = nir_src_as_uint(ref->src[1]);
-        uint32_t ref_index = nir_src_as_uint(ref->src[0]);
 
         /* Go through all instructions after ref searching for constant UBO
          * loads for the same UBO index.
@@ -1594,9 +1611,7 @@ v3d_nir_sort_constant_ubo_load(nir_block *block, nir_intrinsic_instr *ref)
                 }
                 uint32_t offset = nir_src_as_uint(intr->src[1]);
 
-                assert(nir_src_is_const(intr->src[0]));
-                uint32_t index = nir_src_as_uint(intr->src[0]);
-                if (index != ref_index) {
+                if (!ubo_loads_same_buffer(intr, ref)) {
                        seq_break = true;
                        continue;
                 }
@@ -1653,7 +1668,7 @@ v3d_nir_sort_constant_ubo_load(nir_block *block, nir_intrinsic_instr *ref)
                         if (!nir_src_is_const(tmp_intr->src[1]))
                                 break;
 
-                        if (nir_src_as_uint(tmp_intr->src[0]) != index)
+                        if (!ubo_loads_same_buffer(tmp_intr, intr))
                                 break;
 
                         uint32_t tmp_offset = nir_src_as_uint(tmp_intr->src[1]);
@@ -1682,7 +1697,8 @@ v3d_nir_sort_constant_ubo_load(nir_block *block, nir_intrinsic_instr *ref)
                  * We don't care about the UBO index definition because that
                  * is optimized to be reused by all UBO loads for the same
                  * index and therefore is certain to be defined before the
-                 * first UBO load that uses it.
+                 * first UBO load that uses it. The same goes for a buffer
+                 * address, which is the same definition for all of them.
                  */
                 nir_instr *offset_inst = NULL;
                 tmp = inst;
@@ -2002,6 +2018,9 @@ v3d_attempt_compile(struct v3d_compile *c)
 
         NIR_PASS(_, c->s, v3d_nir_lower_io, c);
         NIR_PASS(_, c->s, v3d_nir_lower_txf_ms);
+        NIR_PASS(_, c->s, v3d_nir_lower_txf_buffer_rgb32,
+                 c->key->sampler_buffer_rgb32);
+
         /* On V3D 4.2, txf instructions with an out-of-bounds LOD do not
          * return robust values (zero) as required by robustImageAccess2.
          * This pass rewrites the fetch to a guaranteed out-of-bounds
@@ -2024,18 +2043,28 @@ v3d_attempt_compile(struct v3d_compile *c)
 
         if (c->key->robust_uniform_access || c->key->robust_storage_access ||
             c->key->robust_image_access || c->key->robust_image_access_2) {
-                /* nir_lower_robust_access assumes constant buffer
-                 * indices on ubo/ssbo intrinsics so run copy propagation and
-                 * constant folding passes before we run the lowering to warrant
-                 * this. We also want to run the lowering before v3d_optimize to
-                 * clean-up redundant get_buffer_size calls produced in the pass.
+                /* nir_lower_robust_access queries the size of the buffers
+                 * with the buffer index of the ubo/ssbo intrinsics, which
+                 * must be a constant or a buffer address (see
+                 * v3d_nir_lower_buffer_address_size), so run copy
+                 * propagation and constant folding passes before we run the
+                 * lowering to warrant this. We also want to run the lowering
+                 * before v3d_optimize to clean-up redundant get_buffer_size
+                 * calls produced in the pass.
                  */
                 NIR_PASS(_, c->s, nir_opt_copy_prop);
                 NIR_PASS(_, c->s, nir_opt_constant_folding);
 
                 NIR_PASS(_, c->s, nir_lower_robust_access,
                          should_lower_robustness, c->key);
+                c->robust_access_lowered = true;
         }
+
+        /* v3d_nir_lower_null_descriptors and nir_lower_robust_access query
+         * the size of the buffers of the accesses they lower, so this
+         * lowering needs to run after them.
+         */
+        NIR_PASS(_, c->s, v3d_nir_lower_buffer_address_size);
 
         NIR_PASS(_, c->s, nir_lower_vars_to_scratch,
                  0,
@@ -2075,6 +2104,12 @@ v3d_attempt_compile(struct v3d_compile *c)
 
         v3d_optimize_nir(c, c->s);
 
+        /* Done after the last v3d_optimize_nir so that
+         * nir_opt_load_store_vectorize sees imul rather than umul24.
+         */
+        nir_opt_uub_options uub_options = {.opt_imul = true};
+        NIR_PASS(_, c->s, nir_opt_uub, &uub_options);
+
         const unsigned lower_flrp =
                 (c->s->options->lower_flrp16 ? 16 : 0) |
                 (c->s->options->lower_flrp32 ? 32 : 0) |
@@ -2098,7 +2133,26 @@ v3d_attempt_compile(struct v3d_compile *c)
                 NIR_PASS(_, c->s, nir_opt_cse);
         }
 
+        NIR_PASS(_, c->s, nir_opt_uadd_carry, 32);
+
         NIR_PASS(_, c->s, nir_lower_bool_to_int32);
+
+        /* The lanes can leave a loop in different iterations, so a value
+         * that is the same for all of them inside the loop can be different
+         * in each lane after it. The divergence analysis only tells this at
+         * the use of the value, which is lost when out-of-SSA turns the
+         * value into a register. With the shader in LCSSA form every use
+         * after the loop goes through a phi at the exit of the loop, which
+         * is divergent on its own, and so is its register.
+         *
+         * Nothing that removes these phis can run between this and
+         * nir_convert_from_ssa().
+         */
+        bool lcssa_progress = false;
+        NIR_PASS(lcssa_progress, c->s, nir_convert_to_lcssa, true, true);
+        if (lcssa_progress)
+                NIR_PASS(_, c->s, nir_lower_all_phis_to_scalar);
+
         nir_divergence_analysis(c->s);
 
         if (c->s->info.stage == MESA_SHADER_FRAGMENT) {
@@ -2109,6 +2163,14 @@ v3d_attempt_compile(struct v3d_compile *c)
                 NIR_PASS(_, c->s, nir_opt_load_skip_helpers,
                          &skip_helper_options);
         }
+
+        /* A buffer index that is neither a constant nor a buffer address
+         * (a dynamic index that the driver did not lower) would be used as
+         * the address of the buffer. The drivers must not get here with one.
+         * Check it while the shader is in SSA, as a phi of buffer addresses
+         * becomes a register.
+         */
+        assert(v3d_nir_buffer_indices_are_valid(c->s));
 
         NIR_PASS(_, c->s, nir_convert_from_ssa, true, true);
 

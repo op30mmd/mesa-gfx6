@@ -18,6 +18,7 @@
 #include "ac_gpu_info.h"
 #include "ac_linux_drm.h"
 #include "radv_radeon_winsys.h"
+#include "radv_amdgpu_winsys_public.h"
 
 #include "vk_sync.h"
 #include "vk_sync_timeline.h"
@@ -48,9 +49,11 @@ struct radv_amdgpu_winsys {
    bool debug_log_bos;
    bool dump_ibs;
    FILE *bo_history_logfile;
-   bool chain_ib;
    bool debug_vm;
-   uint64_t perftest;
+   bool gtt_spill;
+   bool always_valid_bos;
+   bool vm_pad_1page;
+   enum radv_amdgpu_cs_domain_mode cs_domain_mode;
 
    struct radv_amdgpu_alloc_tracker *alloc_tracker;
 
@@ -73,6 +76,8 @@ struct radv_amdgpu_winsys {
    struct {
       /* A zero-allocated BO used to map the LOW address space of virtual allocations. */
       struct radeon_winsys_bo *bo;
+      /* BO used to map the LOW address space of virtual allocations for write. */
+      struct radeon_winsys_bo *wr_bo;
       simple_mtx_t lock;
    } null_prt_bug;
 };

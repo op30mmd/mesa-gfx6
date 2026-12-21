@@ -990,16 +990,17 @@ emit_vpc(fd_crb &crb, const struct program_builder *b)
       crb.add(SP_RENDER_CNTL(CHIP, .fs_disable = false));
    }
 
+   unsigned num_nonpos_var = b->fs->total_in;
+   if (FD_QUIRK(b->ctx->screen->info, QCTDD08049535_numnonposvar_alignment) &&
+       (DIV_ROUND_UP(num_nonpos_var, 4) & 1))
+      num_nonpos_var += 4;
+
    crb.add(VPC_PS_CNTL(CHIP,
-      .numnonposvar = b->fs->total_in,
+      .numnonposvar = num_nonpos_var,
       .primidloc = linkage.primid_loc,
       .varying = !!b->fs->total_in,
       .viewidloc = linkage.viewid_loc,
    ));
-
-   if (b->hs) {
-      crb.add(PC_HS_PARAM_0(CHIP, b->hs->tess.tcs_vertices_out));
-   }
 
    if (b->gs) {
       uint32_t vertices_out, invocations, vec4_size;
@@ -1170,6 +1171,9 @@ emit_fs_inputs(fd_crb &crb, const struct program_builder *b)
          .sysval_regs_count = sysval_regs,
          .defer_wave_alloc_dis = true,
          .evict_buf_mode = 1,
+         .wave_pair_mode = b->ctx->screen->info->props.has_fs_wave_pair_mode
+                              ? A8XX_WAVE_PAIR_ENABLE
+                              : A8XX_WAVE_PAIR_DISABLE,
       ));
    }
 
@@ -1345,6 +1349,8 @@ setup_stateobj(fd_cs &cs, const struct program_builder *b)
 
       const uint32_t wavesize = 64;
       const uint32_t vs_hs_local_mem_size = 16384;
+
+      crb.add(PC_HS_PARAM_0(CHIP, MAX2(patch_control_points, b->hs->tess.tcs_vertices_out)));
 
       uint32_t max_patches_per_wave;
       if (b->ctx->screen->info->props.tess_use_shared) {

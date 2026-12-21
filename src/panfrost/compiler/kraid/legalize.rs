@@ -8,16 +8,19 @@ use crate::ir::*;
 use crate::liveness::*;
 use crate::model::{FAUModel, RegByteSet};
 use crate::ra;
-use compiler::bitset::{BitSet, ConstBitSet};
-use compiler::enum_as_u8::EnumAsU8;
 use compiler::smallvec::SmallVec;
-use kraid_proc_macros::EnumAsU8;
+use mesa_util::bitset::{BitSet, ConstBitSet};
+use mesa_util::enum_as_u8::EnumAsU8;
+use mesa_util_proc::EnumAsU8;
 
 fn move_src_to_tmp(b: &mut impl SSABuilder, src: &mut Src, bytes: u8) {
     debug_assert!(bytes > 0 && bytes <= 8);
     let tmp = b.alloc_ref((bytes * 8).into());
     let src_ref = std::mem::replace(&mut src.src_ref, tmp.clone().into());
-    b.copy_to(tmp.into(), DataType::i(bytes * 8), src_ref.into());
+
+    // Make sure the Src replicates since zero and imms assume Swizzle::NONE
+    let src = Src::from(src_ref).swizzle(Swizzle::replicate_scalar(bytes * 8));
+    b.copy_to(tmp.into(), DataType::i(bytes * 8), src);
 }
 
 /// Legalizes immediate sources by ensuring the following:
@@ -76,6 +79,31 @@ impl SSAValueSet {
     }
 }
 
+fn legalize_fixed_non_ssa(
+    b: &mut impl SSABuilder,
+    op: &mut Op,
+    src_idx: usize,
+) {
+    let src = &op.srcs()[src_idx];
+
+    if matches!(src.src_ref, SrcRef::SSA(_)) {
+        return;
+    }
+
+    if b.model().op_fixed_src_reg(op, src).is_none() {
+        return;
+    };
+
+    let src_type = op.src_type(src);
+    let bytes = if src_type == DataType::SR {
+        assert!(src.src_ref != SrcRef::Zero);
+        src.src_ref.bytes_read()
+    } else {
+        src_type.total_bytes()
+    };
+    move_src_to_tmp(b, &mut op.srcs_mut()[src_idx], bytes);
+}
+
 /// Legalizes fixed-reg sources by ensuring the following:
 ///
 ///  1. For the given instruction, ensure that no SSAValue is used multiple
@@ -101,10 +129,14 @@ fn legalize_fixed_srcs(
     for reg in ra::instr_clobbered_regs(b.model(), &instr.op) {
         clobbered.insert_range(reg.byte_range());
     }
+    for dst in instr.dsts() {
+        if let Some(reg) = b.model().op_fixed_dst_reg(&instr.op, dst) {
+            clobbered.insert_range(reg.byte_range());
+        }
+    }
 
     for src_idx in 0..instr.srcs().len() {
         let src = &instr.srcs()[src_idx];
-        let src_type = instr.src_type(src);
 
         let Some(reg) = b.model().op_fixed_src_reg(&instr.op, src) else {
             continue;
@@ -122,13 +154,7 @@ fn legalize_fixed_srcs(
                 }
             }
         } else {
-            let bytes = if src_type == DataType::SR {
-                assert!(src.src_ref != SrcRef::Zero);
-                src.src_ref.bytes_read()
-            } else {
-                src_type.total_bytes()
-            };
-            move_src_to_tmp(b, src, bytes);
+            panic!("Should be handled by legalize_fixed_non_ssa")
         }
     }
 
@@ -259,6 +285,11 @@ impl LegalizeFAU<'_> {
 
     fn extract_srcs(&mut self, model: &dyn Model, op: &Op) {
         for (src_idx, src) in op.srcs().iter().enumerate() {
+            // Fake sources don't count towards FAU bounds
+            if model.op_src_is_fake(op, src) {
+                continue;
+            }
+
             if matches!(src.src_ref, SrcRef::Zero) {
                 self.reads_k0 = true;
             }
@@ -266,10 +297,17 @@ impl LegalizeFAU<'_> {
                 continue;
             };
 
+            // The hardware doesn't make a distinction between a 64-bit FAU
+            // source with a swizzle which only reads a subset of the bytes
+            // and a source which reads the whole 64-bit FAU.  If it uses
+            // SourceEncoding64 and isn't a small constant, it's 64-bit.
+            let is64 = fau.page != FAUPage::SmallConst
+                && model.op_src_is_64bit(&op, src);
+
             let idx64 = fau.idx >> 1;
             let word = fau.idx & 1;
 
-            if word == 1 && model.op_src_is_64bit(&op, src) {
+            if is64 && word == 1 {
                 self.src64_w1.insert(src_idx);
 
                 // We can't handle .w1 in most 64-bit ops.  If we can't compose
@@ -299,11 +337,7 @@ impl LegalizeFAU<'_> {
             };
 
             slot.use_count += 1;
-            slot.words_used |= if fau.load64 {
-                0b11
-            } else {
-                1 << (fau.idx & 0b1)
-            };
+            slot.words_used |= if is64 { 0b11 } else { 1 << word };
         }
     }
 
@@ -487,6 +521,11 @@ fn legalize_fau_srcs(
     if !ctx.slots.is_empty() {
         if b.model().op_is_message(op) {
             ctx.legalize_message();
+            // BLEND and ATEST act either as ALU or as message instructions
+            // depending on state so we have to legalize both ways.
+            if matches!(op, Op::Blend(_) | Op::BlendCall(_) | Op::ATest(_)) {
+                ctx.legalize_execution_unit();
+            }
         } else {
             ctx.legalize_execution_unit();
         }
@@ -495,12 +534,26 @@ fn legalize_fau_srcs(
     ctx.apply_legalization(b, op);
 }
 
-impl Shader<'_> {
-    pub fn legalize(&mut self) {
-        let live = Liveness::for_shader(self);
-
-        let model = self.model;
+impl Function {
+    pub fn legalize_early(&mut self, model: &dyn Model) {
         let fau = model.fau();
+        for block in self.blocks.iter_mut() {
+            block.map_instrs(|mut instr| {
+                let mut b = SSAInstrBuilder::new(model, &mut self.ssa_alloc);
+                for src_idx in 0..instr.srcs().len() {
+                    legalize_fixed_non_ssa(&mut b, &mut instr.op, src_idx);
+                    legalize_imm_src(&mut b, &mut instr, src_idx);
+                }
+                legalize_fau_srcs(&mut b, fau, &mut instr);
+                b.push_instr(instr);
+                b.into_mapped()
+            });
+        }
+    }
+
+    pub fn legalize_late(&mut self, model: &dyn Model) {
+        let live = Liveness::for_function(self, model);
+
         let mut ssa_used = SSAValueSet::new();
         for (bi, block) in self.blocks.iter_mut().enumerate() {
             let bl = live.block(bi);
@@ -510,13 +563,23 @@ impl Shader<'_> {
                 let mut b = SSAInstrBuilder::new(model, &mut self.ssa_alloc);
                 legalize_vec_srcs(&mut b, &mut instr, &mut ssa_used);
                 legalize_fixed_srcs(&mut b, bl, &mut instr, ip, &mut ssa_used);
-                for src_idx in 0..instr.srcs().len() {
-                    legalize_imm_src(&mut b, &mut instr, src_idx);
-                }
-                legalize_fau_srcs(&mut b, fau, &mut instr);
                 b.push_instr(instr);
                 b.into_mapped()
             });
+        }
+    }
+}
+
+impl Shader<'_> {
+    pub fn legalize_early(&mut self) {
+        for f in self.functions.iter_mut() {
+            f.legalize_early(self.model);
+        }
+    }
+
+    pub fn legalize_late(&mut self) {
+        for f in self.functions.iter_mut() {
+            f.legalize_late(self.model);
         }
     }
 }

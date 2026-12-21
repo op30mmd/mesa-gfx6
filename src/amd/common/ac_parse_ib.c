@@ -7,6 +7,7 @@
 #include "ac_debug.h"
 #include "amd_cp_print_packet_gfx11.h"
 #include "amd_cp_print_packet_gfx12.h"
+#include "amd_cp_print_packet_gfx13.h"
 #include "sid.h"
 #define SID_TABLE_IMPLEMENTATION
 #include "sid_tables.h"
@@ -302,7 +303,9 @@ static void print_addr(struct ac_ib_parser *ib, const char *name, uint64_t addr,
 
 static void ac_cp_print_packet_generated(struct ac_ib_parser *ib, unsigned opcode, unsigned count)
 {
-   if (ib->gfx_level >= GFX12)
+   if (ib->gfx_level >= GFX13)
+      amd_cp_print_packet_gfx13(ib, opcode, count);
+   else if (ib->gfx_level >= GFX12)
       amd_cp_print_packet_gfx12(ib, opcode, count);
    else
       amd_cp_print_packet_gfx11(ib, opcode, count);
@@ -392,6 +395,39 @@ static void ac_parse_packet3(FILE *f, uint32_t header, struct ac_ib_parser *ib,
       }
       print_named_value(f, "POLL_INTERVAL", ac_ib_get(ib), 16);
       break;
+   case PKT3_EVENT_WRITE: {
+      if (ib->gfx_level >= GFX11) {
+         ac_cp_print_packet_generated(ib, op, count);
+         break;
+      }
+      /* GFX6-10 */
+      uint32_t event_dw = ac_ib_get(ib);
+      ac_dump_reg(f, ib->gfx_level, ib->family, R_028A90_VGT_EVENT_INITIATOR, event_dw,
+                  S_028A90_EVENT_TYPE(~0));
+      print_named_value(f, "EVENT_INDEX", (event_dw >> 8) & 0xf, 4);
+      print_named_value(f, "INV_L2", (event_dw >> 20) & 0x1, 1);
+      if (count > 0)
+         print_addr(ib, "ADDR", ac_ib_get64(ib), 0);
+      break;
+   }
+   case PKT3_ACQUIRE_MEM: {
+      if (ib->gfx_level >= GFX11) {
+         ac_cp_print_packet_generated(ib, op, count);
+         break;
+      }
+      /* GFX6-10 */
+      uint32_t tmp = ac_ib_get(ib);
+      ac_dump_reg(f, ib->gfx_level, ib->family, R_0301F0_CP_COHER_CNTL, tmp, 0x7fffffff);
+      print_string_value(f, "ENGINE_SEL", tmp & 0x80000000 ? "ME" : "PFP");
+      ac_dump_reg(f, ib->gfx_level, ib->family, R_0301F4_CP_COHER_SIZE, ac_ib_get(ib), ~0);
+      ac_dump_reg(f, ib->gfx_level, ib->family, R_030230_CP_COHER_SIZE_HI, ac_ib_get(ib), ~0);
+      ac_dump_reg(f, ib->gfx_level, ib->family, R_0301F8_CP_COHER_BASE, ac_ib_get(ib), ~0);
+      ac_dump_reg(f, ib->gfx_level, ib->family, R_0301E4_CP_COHER_BASE_HI, ac_ib_get(ib), ~0);
+      print_named_value(f, "POLL_INTERVAL", ac_ib_get(ib), 16);
+      if (ib->gfx_level >= GFX10)
+         ac_dump_reg(f, ib->gfx_level, ib->family, R_587_GCR_CNTL, ac_ib_get(ib), ~0);
+      break;
+   }
    case PKT3_EVENT_WRITE_EOP: {
       /* GFX6-8 */
       uint32_t event_dw = ac_ib_get(ib);
@@ -578,6 +614,13 @@ static void ac_parse_packet3(FILE *f, uint32_t header, struct ac_ib_parser *ib,
              print_data_dword(f, ac_ib_get(ib), "unused");
       }
       break;
+   case PKT3_COND_EXEC:
+   case PKT3_SET_PREDICATION:
+   case PKT3_STRMOUT_BUFFER_UPDATE:
+      if (ib->gfx_level >= GFX11)
+         ac_cp_print_packet_generated(ib, op, count);
+      /* GFX6-10: the loop at the end prints the dwords as raw hex */
+      break;
    default:
       ac_cp_print_packet_generated(ib, op, count);
       break;
@@ -691,7 +734,9 @@ static void parse_sdma_ib(FILE *f, struct ac_ib_parser *ib)
          fprintf(f, "    fill va hi = %08x\n", fill_va_hi);
          uint32_t value = ac_ib_get(ib);
          fprintf(f, "    fill value = %u\n", value);
-         uint32_t byte_count = ac_ib_get(ib) + 1;
+         uint32_t byte_count = ac_ib_get(ib);
+         if (ib->sdma_version >= SDMA_4_0)
+            ++byte_count;
          fprintf(f, "    fill byte count = %u\n", byte_count);
          break;
       }
@@ -704,13 +749,29 @@ static void parse_sdma_ib(FILE *f, struct ac_ib_parser *ib)
          uint32_t va_hi = ac_ib_get(ib);
          fprintf(f, "    va hi = %08x\n", va_hi);
 
-         uint32_t dwords = ac_ib_get(ib) + 1;
+         uint32_t dwords = ac_ib_get(ib);
+         if (ib->sdma_version >= SDMA_4_0)
+            dwords = (dwords & SDMA_4_0_WRITE_MAX_COUNT) + 1;
          fprintf(f, "    written dword count = %u\n", dwords);
 
          for (unsigned i = 0; i < dwords; ++i) {
             ac_ib_get(ib);
             fprintf(f, "\n");
          }
+
+         break;
+      }
+      case SDMA_OPCODE_FENCE: {
+         fprintf(f, "FENCE (mtype = %u)\n", header >> 16);
+
+         /* VA */
+         uint32_t va_lo = ac_ib_get(ib);
+         fprintf(f, "    va lo = %08x\n", va_lo);
+         uint32_t va_hi = ac_ib_get(ib);
+         fprintf(f, "    va hi = %08x\n", va_hi);
+
+         uint32_t fence_val = ac_ib_get(ib);
+         fprintf(f, "    fence value = %08x\n", fence_val);
 
          break;
       }
@@ -754,12 +815,44 @@ static void parse_sdma_ib(FILE *f, struct ac_ib_parser *ib)
             break;
          }
          case SDMA_COPY_SUB_OPCODE_LINEAR_SUB_WINDOW: {
-            fprintf(f, "COPY LINEAR_SUB_WINDOW\n");
+            fprintf(f, "COPY LINEAR_SUB_WINDOW element_size=%u\n", 1 << (header >> 29));
+            uint32_t pitch_shift = (ib->sdma_version >= SDMA_7_0 || ib->sdma_version < SDMA_4_0) ? 16 : 13;
 
-            for (unsigned i = 0; i < 12; ++i) {
-               ac_ib_get(ib);
-               fprintf(f, "\n");
-            }
+            ac_ib_get(ib);
+            fprintf(f, "    src VA low\n");
+            ac_ib_get(ib);
+            fprintf(f, "    src VA high\n");
+
+            uint32_t dw3 = ac_ib_get(ib);
+            fprintf(f, "    src offset x = %u, y = %u\n", dw3 & 0xffff, dw3 >> 16);
+            uint32_t dw4 = ac_ib_get(ib);
+            fprintf(f, "    src offset z = %u, pitch = %u\n", dw4 & BITFIELD_MASK(pitch_shift), (dw4 >> pitch_shift) + 1);
+            uint32_t dw5 = ac_ib_get(ib);
+            fprintf(f, "    src slice pitch = %u\n", dw5 + 1);
+
+            ac_ib_get(ib);
+            fprintf(f, "    dst VA low\n");
+            ac_ib_get(ib);
+            fprintf(f, "    dst VA high\n");
+
+            uint32_t dw8 = ac_ib_get(ib);
+            fprintf(f, "    dst offset x = %u, y = %u\n", dw8 & 0xffff, dw8 >> 16);
+            uint32_t dw9 = ac_ib_get(ib);
+            fprintf(f, "    dst offset z = %u, pitch = %u\n", dw9& BITFIELD_MASK(pitch_shift), (dw9 >> pitch_shift) + 1);
+            uint32_t dw10 = ac_ib_get(ib);
+            fprintf(f, "    dst slice pitch = %u\n", dw10 + 1);
+
+            uint32_t dw11 = ac_ib_get(ib);
+            if (ib->sdma_version >= SDMA_2_4)
+               fprintf(f, "    width = %u, height = %u\n", (dw11 & 0xffff) + 1, (dw11 >> 16) + 1);
+            else
+               fprintf(f, "    width = %u, height = %u\n", dw11 & 0xffff, dw11 >> 16);
+            uint32_t dw12 = ac_ib_get(ib);
+            if (ib->sdma_version >= SDMA_2_4)
+               fprintf(f, "    depth = %u\n", dw12 + 1);
+            else
+               fprintf(f, "    depth = %u\n", dw12);
+
             break;
          }
          case SDMA_COPY_SUB_OPCODE_TILED_SUB_WINDOW: {
@@ -775,13 +868,39 @@ static void parse_sdma_ib(FILE *f, struct ac_ib_parser *ib)
             uint32_t dw3 = ac_ib_get(ib);
             fprintf(f, "    tiled offset x = %u, y=%u\n", dw3 & 0xffff, dw3 >> 16);
             uint32_t dw4 = ac_ib_get(ib);
-            fprintf(f, "    tiled offset z = %u, tiled width = %u\n", dw4 & 0xffff, (dw4 >> 16) + 1);
+            if (ib->sdma_version >= SDMA_4_0)
+               fprintf(f, "    tiled offset z = %u, tiled width = %u\n", dw4 & 0xffff, (dw4 >> 16) + 1);
+            else
+               fprintf(f, "    tiled offset z = %u, max pitch in tile = %u\n", dw4 & 0xffff, ((dw4 >> 16) & 0xfff) + 1);
             uint32_t dw5 = ac_ib_get(ib);
-            fprintf(f, "    tiled height = %u, tiled depth = %u\n", (dw5 & 0xffff) + 1, (dw5 >> 16) + 1);
+            if (ib->sdma_version >= SDMA_4_0)
+               fprintf(f, "    tiled height = %u, tiled depth = %u\n", (dw5 & 0xffff) + 1, (dw5 >> 16) + 1);
+            else
+               fprintf(f, "    max slice pitch in tile = %u\n", (dw5 & 0x3fffff) + 1);
 
             /* Tiled image info */
-            ac_ib_get(ib);
+            uint32_t dw6 = ac_ib_get(ib);
             fprintf(f, "    (tiled image info)\n");
+            if (ib->sdma_version >= SDMA_4_0) {
+               fprintf(f, "        element size = %u\n", dw6 & 0x3);
+            } else {
+               const uint32_t array_mode = (dw6 >> 3) & 0xf;
+
+               fprintf(f, "        element size = %u\n", dw6 & 0x3);
+               fprintf(f, "        ARRAY_MODE = %u\n", array_mode);
+               fprintf(f, "        MICRO_TILE_MODE = %u\n", (dw6 >> 8) & 0x7);
+
+               if (array_mode >= V_009910_ARRAY_2D_TILED_THIN1) {
+                  const uint32_t tile_split = (dw6 >> 11) & 0x7;
+
+                  fprintf(f, "        TILE_SPLIT = %u (%u bytes)\n", tile_split, tile_split * 64);
+                  fprintf(f, "        BANK_WIDTH = %u\n", (dw6 >> 15) & 0x3);
+                  fprintf(f, "        BANK_HEIGHT = %u\n", (dw6 >> 18) & 0x3);
+                  fprintf(f, "        NUM_BANKS = %u\n", (dw6 >> 21) & 0x3);
+                  fprintf(f, "        MACRO_TILE_ASPECT = %u\n", (dw6 >> 24) & 0x3);
+                  fprintf(f, "        PIPE_CONFIG = %u\n", (dw6 >> 26) & 0x1f);
+               }
+            }
 
             /* Linear VA */
             ac_ib_get(ib);
@@ -796,9 +915,15 @@ static void parse_sdma_ib(FILE *f, struct ac_ib_parser *ib)
             uint32_t dw11 = ac_ib_get(ib);
             fprintf(f, "    linear slice pitch = %u\n", dw11 + 1);
             uint32_t dw12 = ac_ib_get(ib);
-            fprintf(f, "    copy width = %u, copy height = %u\n", (dw12 & 0xffff) + 1, (dw12 >> 16) + 1);
+            if (ib->sdma_version >= SDMA_2_4)
+               fprintf(f, "    copy width = %u, copy height = %u\n", (dw12 & 0xffff) + 1, (dw12 >> 16) + 1);
+            else
+               fprintf(f, "    copy width = %u, copy height = %u\n", (dw12 & 0xffff), (dw12 >> 16));
             uint32_t dw13 = ac_ib_get(ib);
-            fprintf(f, "    copy depth = %u\n", dw13 + 1);
+            if (ib->sdma_version >= SDMA_2_4)
+               fprintf(f, "    copy depth = %u\n", dw13 + 1);
+            else
+               fprintf(f, "    copy depth = %u\n", dw13);
 
             if (dcc) {
                if (ib->gfx_level >= GFX12) {
@@ -819,9 +944,90 @@ static void parse_sdma_ib(FILE *f, struct ac_ib_parser *ib)
             fprintf(f, "COPY T2T_SUB_WINDOW\n");
             uint32_t dcc = (header >> 19) & 1;
 
-            for (unsigned i = 0; i < 14; ++i) {
-               ac_ib_get(ib);
-               fprintf(f, "\n");
+            ac_ib_get(ib);
+            fprintf(f, "    src VA low\n");
+            ac_ib_get(ib);
+            fprintf(f, "    src VA high\n");
+
+            uint32_t dw3 = ac_ib_get(ib);
+            uint32_t src_offset_x = dw3 & 0xffff;
+            uint32_t src_offset_y = (dw3 >> 16) & 0xffff;
+            fprintf(f, "    src offset x = %u, y = %u\n", src_offset_x, src_offset_y);
+
+            uint32_t dw4 = ac_ib_get(ib);
+            uint32_t src_offset_z = dw4 & 0xffff;
+            if (ib->sdma_version >= SDMA_4_0) {
+               uint32_t src_extent_w = ((dw4 >> 16) & 0xffff) + 1;
+               fprintf(f, "    src offset z = %u, extent w = %u\n", src_offset_z, src_extent_w);
+            } else {
+               uint32_t pitch_in_tile_max = ((dw4 >> 16) & 0xffff) + 1;
+               fprintf(f, "    src offset z = %u, pitch in tile max = %u\n", src_offset_z, pitch_in_tile_max);
+            }
+
+            uint32_t dw5 = ac_ib_get(ib);
+            if (ib->sdma_version >= SDMA_4_0) {
+               uint32_t src_extent_h = (dw5 & 0xffff) + 1;
+               uint32_t src_extent_d = ((dw5 >> 16) & 0xffff) + 1;
+               fprintf(f, "    src extent h = %u, d = %u\n", src_extent_h, src_extent_d);
+            } else {
+               uint32_t slice_pitch_in_tile_max = dw4 + 1;
+               fprintf(f, "    src slice pitch in tile max = %u\n", slice_pitch_in_tile_max);
+            }
+
+            ac_ib_get(ib);
+            fprintf(f, "    src info dword\n");
+
+            ac_ib_get(ib);
+            fprintf(f, "    dst VA low\n");
+            ac_ib_get(ib);
+            fprintf(f, "    dst VA high\n");
+
+            uint32_t dw9 = ac_ib_get(ib);
+            uint32_t dst_offset_x = dw9 & 0xffff;
+            uint32_t dst_offset_y = (dw9 >> 16) & 0xffff;
+            fprintf(f, "    dst offset x = %u, y = %u\n", dst_offset_x, dst_offset_y);
+
+            uint32_t dw10 = ac_ib_get(ib);
+            uint32_t dst_offset_z = dw10 & 0xffff;
+            if (ib->sdma_version >= SDMA_4_0) {
+               uint32_t dst_extent_w = ((dw10 >> 16) & 0xffff) + 1;
+               fprintf(f, "    dst offset z = %u, extent w = %u\n", dst_offset_z, dst_extent_w);
+            } else {
+               uint32_t pitch_in_tile_max = ((dw10 >> 16) & 0xffff) + 1;
+               fprintf(f, "    dst offset z = %u, pitch in tile max = %u\n", src_offset_z, pitch_in_tile_max);
+            }
+
+            uint32_t dw11 = ac_ib_get(ib);
+            if (ib->sdma_version >= SDMA_4_0) {
+               uint32_t dst_extent_h = (dw11 & 0xffff) + 1;
+               uint32_t dst_extent_d = ((dw11 >> 16) & 0xffff) + 1;
+               fprintf(f, "    dst extent h = %u, d = %u\n", dst_extent_h, dst_extent_d);
+            } else {
+               uint32_t slice_pitch_in_tile_max = dw11 + 1;
+               fprintf(f, "    dst slice pitch in tile max = %u\n", slice_pitch_in_tile_max);
+            }
+
+            ac_ib_get(ib);
+            fprintf(f, "    dst info dword\n");
+
+            uint32_t dw13 = ac_ib_get(ib);
+            uint32_t copy_w = dw13 & 0xffff;
+            uint32_t copy_h = (dw13 >> 16) & 0xffff;
+            if (ib->sdma_version >= SDMA_4_0) {
+               copy_w += 1;
+               copy_h += 1;
+               fprintf(f, "    copy width = %u, height = %u\n", copy_w, copy_h);
+            } else if (ib->sdma_version >= SDMA_2_4) {
+               copy_w += 8;
+               copy_h += 8;
+            }
+            fprintf(f, "    copy width = %u, height = %u\n", copy_w, copy_h);
+
+            uint32_t dw14 = ac_ib_get(ib);
+            if (ib->sdma_version >= SDMA_2_4) {
+               fprintf(f, "    copy depth = %u\n", dw14 + 1);
+            } else {
+               fprintf(f, "    copy depth = %u\n", dw14);
             }
 
             if (dcc) {

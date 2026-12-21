@@ -44,6 +44,12 @@ enum radeon_micro_mode
    RADEON_MICRO_MODE_RENDER = 3, /* gfx9 and older: rotated */
 };
 
+enum radeon_tiling_opt_mode {
+   RADEON_TILING_OPT_MODE_DEFAULT = 0,
+   RADEON_TILING_OPT_MODE_MIN_SPACE = 1,
+   RADEON_TILING_OPT_MODE_MAX_PERF = 2,
+};
+
 /* the first 16 bits are reserved for libdrm_radeon, don't use them */
 #define RADEON_SURF_SCANOUT      (1 << 16)
 #define RADEON_SURF_ZBUFFER      (1 << 17)
@@ -80,13 +86,16 @@ enum radeon_micro_mode
 #define RADEON_SURF_ALIASED               (1ull << 42)
 #define RADEON_SURF_REPLAYABLE            (1ull << 43)
 #define RADEON_SURF_VIEW_3D_AS_2D_ARRAY   (1ull << 44)
+/* This must be set when CMASK_ADDR_TYPE=2, not whether TC-compatible CMASK is actually enabled. */
+#define RADEON_SURF_TC_COMPATIBLE_CMASK   (1ull << 45)
+#define RADEON_SURF_REQUIRE_CONTIGUOUS_CMASK_SLICES (1ull << 46)
 
 struct legacy_surf_level {
    uint32_t offset_256B;   /* divided by 256, the hw can only do 40-bit addresses */
    uint32_t slice_size_dw; /* in dwords; max = 4GB / 4. */
    unsigned nblk_x : 15;
    unsigned nblk_y : 15;
-   enum radeon_surf_mode mode : 2;
+   enum radeon_surf_mode mode;
 };
 
 struct legacy_surf_dcc_level {
@@ -99,6 +108,7 @@ struct legacy_surf_fmask {
    unsigned slice_tile_max; /* max 4M */
    uint8_t tiling_index;    /* max 31 */
    uint8_t bankh;           /* max 8 */
+   uint8_t num_banks;
    uint16_t pitch_in_pixels;
 };
 
@@ -219,6 +229,12 @@ struct gfx9_meta_equation {
    } u;
 };
 
+typedef struct {
+   uint16_t width;
+   uint8_t height;
+   uint8_t depth;
+} ac_block_extent;
+
 struct gfx12_hiz_layout {
    uint64_t offset;
    uint32_t size;
@@ -227,10 +243,26 @@ struct gfx12_hiz_layout {
    uint16_t height_in_tiles;
    uint8_t swizzle_mode;
    uint8_t alignment_log2;
+   ac_block_extent block256B_extent;
    struct {
       uint32_t offset;
       uint32_t size;
    } mip_levels[RADEON_SURF_MAX_LEVELS];
+};
+
+/* On GFX13, addrlib swizzle modes are different from hardware swizzle modes and
+ * they need to be converted to hardware swizzle modes for registers and packets.
+ */
+static const uint8_t gfx13_hw_swizzle_mode[] =
+{
+   0x0,   /* SW_LINEAR */
+   0x3,   /* SW_256B_R_2D */
+   0x7,   /* SW_4KB_R_2D */
+   0xb,   /* SW_64KB_R_2D */
+   0xf,   /* SW_256KB_R_2D */
+   0x4,   /* SW_4KB_3D */
+   0x8,   /* SW_64KB_3D */
+   0xc,   /* SW_256KB_3D */
 };
 
 struct gfx9_surf_layout {
@@ -336,8 +368,6 @@ struct radeon_surf {
    uint8_t has_stencil : 1;
    /* This might be true even if micro_tile_mode isn't displayable or rotated. */
    uint8_t is_displayable : 1;
-   /* Thick tiling means 3D tiles. Use 3D compute workgroups for blits. (4x4x4 works well) */
-   uint8_t thick_tiling : 1;
    uint8_t first_mip_tail_level : 4;
 
    /* These are return values. Some of them can be set by the caller, but
@@ -373,6 +403,16 @@ struct radeon_surf {
    uint8_t cmask_alignment_log2;
    uint8_t alignment_log2;
 
+   /* The dimensions of one 256B block. (96bpp is treated as 32bpp)
+    * This can be smaller or bigger than 256B if 256B block dimensions don't exist.
+    */
+   ac_block_extent block256B_extent;
+
+   /* The dimensions of one 256B block of the stencil buffer, if present.
+    * This can be smaller or bigger than 256B if 256B block dimensions don't exist.
+    */
+   ac_block_extent stencil_block256B_extent;
+
    /* DRM format modifier. Set to DRM_FORMAT_MOD_INVALID to have addrlib
     * select tiling parameters instead.
     */
@@ -380,6 +420,7 @@ struct radeon_surf {
    uint64_t flags;
 
    uint64_t surf_size;
+   uint64_t stencil_surf_size;
    uint64_t fmask_size;
    uint32_t fmask_slice_size; /* max 2^31 (16K * 16K * 8) */
 
@@ -390,6 +431,12 @@ struct radeon_surf {
 
    uint32_t cmask_size;
    uint32_t cmask_slice_size;
+   /* How many CMASK slices form a contiguous range, i.e. the group can be cleared as a whole,
+    * but not individual slices within the group because CMASK elements from different slices
+    * within a group can be interleaved. The value of 1 means that each slice is contiguous.
+    * (UINT16_MAX means that all slices are non-contiguous)
+    */
+   uint16_t cmask_slices_per_group;
    uint16_t cmask_pitch; /* GFX9+ */
    uint16_t cmask_height; /* GFX9+ */
 
@@ -433,6 +480,7 @@ struct ac_surf_config {
    uint8_t blk_w : 4;   /* block width for block-compressed formats */
    uint8_t blk_h : 4;   /* block height for block-compressed formats */
    uint8_t bpe : 5;     /* bytes per element, max 16 */
+   uint8_t tiling_opt_mode : 2;
    uint64_t surf_flags; /* bitmask of RADEON_SURF_* */
    uint64_t modifier;   /* DRM format modifier */
 
@@ -521,6 +569,28 @@ bool ac_modifier_supports_video(const struct radeon_info *info, uint64_t modifie
 void ac_modifier_max_extent(const struct radeon_info *info,
                             uint64_t modifier, uint32_t *width, uint32_t *height);
 
+static inline uint32_t
+ac_surface_get_legacy_tiling_index(const struct radeon_surf *const surf,
+                                   const unsigned level,
+                                   const bool stencil)
+{
+   if (stencil)
+      return surf->u.legacy.zs.stencil_tiling_index[level];
+   else
+      return surf->u.legacy.tiling_index[level];
+}
+
+static inline const struct legacy_surf_level *
+ac_surface_get_legacy_level(const struct radeon_surf *const surf,
+                            const unsigned level,
+                            const bool stencil)
+{
+   if (stencil)
+      return &surf->u.legacy.zs.stencil_level[level];
+   else
+      return &surf->u.legacy.level[level];
+}
+
 unsigned ac_surface_get_nplanes(const struct radeon_surf *surf);
 uint64_t ac_surface_get_plane_offset(enum amd_gfx_level gfx_level,
                                      const struct radeon_surf *surf,
@@ -584,6 +654,9 @@ bool ac_surface_supports_dcc_image_stores(enum amd_gfx_level gfx_level,
 
 void ac_compute_surface_modifier(const struct radeon_info *info, struct radeon_surf *surf,
                                  unsigned samples);
+
+bool ac_surface_is_meta_pipe_misaligned(const struct radeon_info *info, unsigned bpe,
+                                        unsigned num_samples, unsigned num_layers, bool is_depth);
 
 #ifdef __cplusplus
 }

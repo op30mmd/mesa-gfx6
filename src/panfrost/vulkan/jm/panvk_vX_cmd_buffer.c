@@ -31,6 +31,7 @@
 #include "pan_props.h"
 #include "pan_samples.h"
 
+#include "poly/geometry.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 
@@ -329,6 +330,43 @@ panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf)
    return cmdbuf->cur_batch;
 }
 
+VkResult
+panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
+                                   unsigned *job_id)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+
+   /* The first time poly_heap is used in a primary command buffer, we need to
+    * reset the heap bottom position. */
+   if (cmdbuf->state.uses_poly_heap ||
+       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      *job_id = 0;
+      return VK_SUCCESS;
+   }
+
+   struct pan_ptr job =
+      pan_pool_alloc_desc(&cmdbuf->desc_pool.base, WRITE_VALUE_JOB);
+   if (!job.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   pan_section_pack(job.cpu, WRITE_VALUE_JOB, PAYLOAD, payload) {
+      payload.type = MALI_WRITE_VALUE_TYPE_IMMEDIATE_32;
+      payload.address = panvk_priv_mem_dev_addr(dev->poly_heap.state) +
+         offsetof(struct poly_heap, bottom);
+      payload.immediate_value = 0;
+   }
+
+   *job_id =
+      pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_WRITE_VALUE, false, false,
+                     0, 0, &job, false);
+   util_dynarray_append(&batch->jobs, job.cpu);
+
+   cmdbuf->state.uses_poly_heap = true;
+
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 {
@@ -379,7 +417,6 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
    panvk_pool_reset(&cmdbuf->desc_pool);
    panvk_pool_reset(&cmdbuf->tls_pool);
    panvk_pool_reset(&cmdbuf->varying_pool);
-   panvk_cmd_buffer_obj_list_reset(cmdbuf, push_sets);
 
    memset(&cmdbuf->state, 0, sizeof(cmdbuf->state));
 }
@@ -406,7 +443,6 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
    panvk_pool_cleanup(&cmdbuf->desc_pool);
    panvk_pool_cleanup(&cmdbuf->tls_pool);
    panvk_pool_cleanup(&cmdbuf->varying_pool);
-   panvk_cmd_buffer_obj_list_cleanup(cmdbuf, push_sets);
    vk_command_buffer_finish(&cmdbuf->vk);
    vk_free(&dev->vk.alloc, cmdbuf);
 }
@@ -439,7 +475,6 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       return result;
    }
 
-   panvk_cmd_buffer_obj_list_init(cmdbuf, push_sets);
    cmdbuf->vk.dynamic_graphics_state.vi = &cmdbuf->state.gfx.dynamic.vi;
    cmdbuf->vk.dynamic_graphics_state.ms.sample_locations =
       &cmdbuf->state.gfx.dynamic.sl;

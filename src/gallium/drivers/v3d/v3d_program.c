@@ -29,6 +29,7 @@
 #include "util/ralloc.h"
 #include "util/hash_table.h"
 #include "util/u_upload_mgr.h"
+#include "util/u_dual_blend.h"
 #include "tgsi/tgsi_dump.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
@@ -311,6 +312,287 @@ lower_textures_cb(nir_builder *b, nir_tex_instr *tex, void *_state)
         return true;
 }
 
+/* Returns the source holding the dynamic resource index of the instruction,
+ * and the number of resources it can index, if it has to be lowered.
+ */
+static nir_src *
+get_dynamic_index_src(nir_shader *s, nir_instr *instr, unsigned *count)
+{
+        if (instr->type == nir_instr_type_tex) {
+                nir_tex_instr *tex = nir_instr_as_tex(instr);
+                int idx = nir_tex_instr_src_index(tex,
+                                                  nir_tex_src_texture_offset);
+                if (idx < 0)
+                        idx = nir_tex_instr_src_index(tex,
+                                                      nir_tex_src_sampler_offset);
+                if (idx < 0)
+                        return NULL;
+                /* GL samples each texture unit with its own sampler, so
+                 * when both offsets are present they index the same array:
+                 * one of them selects the element and set_constant_index()
+                 * applies it to both units.
+                 */
+                assert(nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) < 0 ||
+                       nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) < 0 ||
+                       tex->texture_index == tex->sampler_index);
+                *count = s->info.num_textures > tex->texture_index ?
+                         s->info.num_textures - tex->texture_index : 1;
+                return &tex->src[idx].src;
+        }
+
+        if (instr->type != nir_instr_type_intrinsic)
+                return NULL;
+
+        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+        /* Only the compiler creates it (robust buffer access and null
+         * descriptors), after this pass.
+         */
+        assert(intr->intrinsic != nir_intrinsic_get_ubo_size);
+
+        switch (intr->intrinsic) {
+        case nir_intrinsic_load_ubo:
+                *count = s->info.num_ubos;
+                break;
+        case nir_intrinsic_load_ssbo:
+        case nir_intrinsic_store_ssbo:
+        case nir_intrinsic_ssbo_atomic:
+        case nir_intrinsic_ssbo_atomic_swap:
+        case nir_intrinsic_get_ssbo_size:
+                *count = s->info.num_ssbos;
+                break;
+        case nir_intrinsic_image_load:
+        case nir_intrinsic_image_store:
+        case nir_intrinsic_image_atomic:
+        case nir_intrinsic_image_atomic_swap:
+        case nir_intrinsic_image_size:
+        case nir_intrinsic_image_samples:
+                *count = s->info.num_images;
+                break;
+        default:
+                return NULL;
+        }
+
+        nir_src *src = nir_get_io_index_src(intr);
+        if (nir_src_is_const(*src))
+                return NULL;
+        /* Already lowered to the address of the buffer. */
+        if (v3d_nir_buffer_index_is_address(src->ssa))
+                return NULL;
+        *count = MAX2(*count, 1);
+        return src;
+}
+
+static bool
+is_image_intrinsic(nir_instr *instr)
+{
+        if (instr->type != nir_instr_type_intrinsic)
+                return false;
+
+        return nir_intrinsic_has_image_dim(nir_instr_as_intrinsic(instr));
+}
+
+static void
+set_constant_index(nir_builder *b, nir_instr *instr, unsigned index)
+{
+        if (instr->type == nir_instr_type_tex) {
+                /* GL samples each texture unit with its own sampler, so the
+                 * sampler offset is the texture offset.
+                 */
+                nir_tex_instr *tex = nir_instr_as_tex(instr);
+                int idx;
+                while ((idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset)) >= 0)
+                        nir_tex_instr_remove_src(tex, idx);
+                while ((idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset)) >= 0)
+                        nir_tex_instr_remove_src(tex, idx);
+                tex->texture_index += index;
+                tex->sampler_index += index;
+        } else {
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                b->cursor = nir_before_instr(instr);
+                nir_src_rewrite(nir_get_io_index_src(intr),
+                                nir_imm_int(b, index));
+                if (is_image_intrinsic(instr))
+                        nir_intrinsic_set_range_base(intr, 0);
+                b->cursor = nir_after_instr(instr);
+        }
+}
+
+struct dynamic_index_leaf_data {
+        nir_instr *instr;
+        unsigned base;
+};
+
+/* gl_nir_lower_images doesn't clamp the element like the lowering of the
+ * samplers and the buffers do, so the range of the index doesn't bound the
+ * cases, which would reach the images of other variables: they can be of
+ * another kind, which the access can't be compiled for. The index of an
+ * image is the offset of the element in its variable, and the range base of
+ * the access is the location of the variable (see
+ * lower_image_offset_to_range_base), so only select among the images of the
+ * variable.
+ */
+static unsigned
+get_image_array_size(nir_shader *s, unsigned base, unsigned num_images)
+{
+        nir_foreach_variable_with_modes(var, s, nir_var_image) {
+                if (var->data.driver_location != base)
+                        continue;
+
+                unsigned size = MAX2(glsl_get_aoa_size(var->type), 1);
+                if (base + size <= num_images)
+                        return size;
+        }
+
+        return num_images > base ? num_images - base : 1;
+}
+
+static nir_def *
+emit_constant_index_buffer_address(nir_builder *b, unsigned elem, void *_data)
+{
+        struct dynamic_index_leaf_data *data = _data;
+        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(data->instr);
+        return v3d_nir_load_buffer_address(b,
+                                           intr->intrinsic == nir_intrinsic_load_ubo,
+                                           nir_imm_int(b, data->base + elem));
+}
+
+static nir_def *
+emit_constant_index_access(nir_builder *b, unsigned elem, void *_data)
+{
+        struct dynamic_index_leaf_data *data = _data;
+        nir_instr *clone = nir_instr_clone(b->shader, data->instr);
+        nir_builder_instr_insert(b, clone);
+        set_constant_index(b, clone, data->base + elem);
+        return nir_instr_def(clone);
+}
+
+/* Arrays of samplers and uniform blocks can be indexed with dynamically
+ * uniform expressions with gpu_shader5, and also arrays of images and
+ * storage blocks in desktop GLSL, but the hardware needs the resource of
+ * each access at compile time. For textures and images, turn the access
+ * into a binary search on the index with a constant index access at each
+ * leaf. For buffers only the address depends on the element, so select it
+ * among the addresses of the elements.
+ */
+static bool
+lower_dynamic_index_instr(nir_builder *b, nir_instr *instr, void *_state)
+{
+        struct hash_table *range_ht = _state;
+
+        /* The rest of the driver takes the image unit from the index. */
+        if (is_image_intrinsic(instr)) {
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (nir_src_is_const(intr->src[0])) {
+                        if (nir_intrinsic_range_base(intr) == 0)
+                                return false;
+                        set_constant_index(b, instr,
+                                           nir_intrinsic_range_base(intr) +
+                                           nir_src_as_uint(intr->src[0]));
+                        return true;
+                }
+        }
+
+        unsigned count;
+        nir_src *src = get_dynamic_index_src(b->shader, instr, &count);
+        if (!src)
+                return false;
+
+        struct dynamic_index_leaf_data data = { .instr = instr };
+        nir_scalar index = nir_get_scalar(src->ssa, 0);
+
+        bool is_image = is_image_intrinsic(instr);
+        if (is_image) {
+                data.base =
+                        nir_intrinsic_range_base(nir_instr_as_intrinsic(instr));
+                count = get_image_array_size(b->shader, data.base, count);
+        }
+
+        /* The index is often clamped to the array size (nir_lower_samplers
+         * and gl_nir_lower_buffers do it), which bounds the lowering better
+         * than the number of resources in the shader.
+         */
+        uint32_t max_index =
+                nir_unsigned_upper_bound(b->shader, range_ht, index);
+        if (max_index < count - 1)
+                count = max_index + 1;
+
+        /* Buffer indices are the clamped element index plus the index of
+         * the first block of the array: only select among the blocks of the
+         * array. Without the clamp the addition could wrap, so the whole
+         * index is used.
+         */
+        if (instr->type == nir_instr_type_intrinsic && !is_image &&
+            nir_scalar_is_alu(index) &&
+            nir_scalar_alu_op(index) == nir_op_iadd) {
+                for (unsigned i = 0; i < 2; i++) {
+                        nir_scalar base = nir_scalar_chase_alu_src(index, i);
+                        nir_scalar elem = nir_scalar_chase_alu_src(index, !i);
+                        if (!nir_scalar_is_const(base) ||
+                            nir_scalar_as_uint(base) >= count)
+                                continue;
+                        uint32_t max_elem =
+                                nir_unsigned_upper_bound(b->shader, range_ht,
+                                                         elem);
+                        if (max_elem >= count - nir_scalar_as_uint(base))
+                                continue;
+                        data.base = nir_scalar_as_uint(base);
+                        count = max_elem + 1;
+                        index = elem;
+                        break;
+                }
+        }
+
+        b->cursor = nir_before_instr(instr);
+        nir_def *index_def = nir_mov_scalar(b, index);
+
+        if (instr->type == nir_instr_type_intrinsic) {
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                switch (intr->intrinsic) {
+                case nir_intrinsic_load_ubo:
+                case nir_intrinsic_load_ssbo:
+                case nir_intrinsic_store_ssbo:
+                case nir_intrinsic_ssbo_atomic:
+                case nir_intrinsic_ssbo_atomic_swap: {
+                        /* Only the address of the buffer depends on the
+                         * element: select it and keep a single access.
+                         */
+                        nir_def *address =
+                                v3d_nir_build_index_select(b, index_def, count,
+                                                           emit_constant_index_buffer_address,
+                                                           &data);
+                        v3d_nir_set_buffer_address(intr, src, address);
+                        return true;
+                }
+                case nir_intrinsic_get_ssbo_size: {
+                        nir_def *size =
+                                v3d_nir_build_index_select(b, index_def, count,
+                                                           emit_constant_index_access,
+                                                           &data);
+                        nir_def_replace(&intr->def, size);
+                        return true;
+                }
+                default:
+                        break;
+                }
+        }
+
+        v3d_nir_replace_with_index_ladder(b, instr, index_def, count,
+                                          emit_constant_index_access, &data);
+        return true;
+}
+
+static bool
+v3d_nir_lower_dynamic_index(nir_shader *s)
+{
+        struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+        bool progress =
+                nir_shader_instructions_pass(s, lower_dynamic_index_instr,
+                                             nir_metadata_none, range_ht);
+        _mesa_hash_table_destroy(range_ht, NULL);
+        return progress;
+}
+
 static bool
 v3d_nir_lower_uniform_offset_to_bytes(nir_shader *s)
 {
@@ -399,6 +681,7 @@ v3d_uncompiled_shader_create(struct pipe_context *pctx,
          */
         NIR_PASS(_, s, v3d_nir_lower_uniform_offset_to_bytes);
 
+        NIR_PASS(_, s, v3d_nir_lower_dynamic_index);
         NIR_PASS(_, s, v3d_nir_lower_textures);
 
         /* Garbage collect dead instructions */
@@ -458,6 +741,23 @@ struct v3d_cache_key {
         unsigned char blake3[BLAKE3_KEY_LEN];
 };
 
+/* Shaders are suballocated from the state uploader, so one can end exactly
+ * at the end of the upload buffer: leave room for the QPU prefetch.
+ */
+void
+v3d_upload_shader_code(struct v3d_context *v3d,
+                       struct v3d_compiled_shader *shader,
+                       const uint64_t *qpu_insts, uint32_t qpu_size)
+{
+        void *map = NULL;
+
+        u_upload_alloc_ref(v3d->state_uploader, 0,
+                           qpu_size + V3D_QPU_PREFETCH_PAD, 8,
+                           &shader->offset, &shader->resource, &map);
+        if (map)
+                memcpy(map, qpu_insts, qpu_size);
+}
+
 struct v3d_compiled_shader *
 v3d_get_compiled_shader(struct v3d_context *v3d,
                         struct v3d_key *key,
@@ -472,6 +772,9 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
         struct hash_entry *entry = _mesa_hash_table_search(ht, &cache_key);
         if (entry)
                 return entry->data;
+
+        if (key->sampler_buffer_rgb32)
+                perf_debug("Sampling from RGB32 texture buffer");
 
         int variant_id =
                 p_atomic_inc_return(&uncompiled->compiled_variant_count);
@@ -504,8 +807,8 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
                 ralloc_steal(shader, shader->prog_data.base);
 
                 if (shader->qpu_size) {
-                        u_upload_data_ref(v3d->state_uploader, 0, shader->qpu_size, 8,
-                                      qpu_insts, &shader->offset, &shader->resource);
+                        v3d_upload_shader_code(v3d, shader, qpu_insts,
+                                               shader->qpu_size);
                 }
 
 #ifdef ENABLE_SHADER_CACHE
@@ -572,6 +875,11 @@ v3d_setup_shared_key(struct v3d_context *v3d, struct v3d_key *key,
 
                 if (return_size == 32)
                         key->sampler_is_32b |= (1 << i);
+
+                if (sampler->target == PIPE_BUFFER &&
+                    v3d_format_is_rgb32(sampler->format)) {
+                        key->sampler_buffer_rgb32 |= (1 << i);
+                }
         }
 
         key->robust_uniform_access = v3d->robust_buffer;
@@ -663,6 +971,10 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
                 !(v3d->active_queries && v3d->current_oq);
 
         key->software_blend = v3d->framebuffer_soft_blend || v3d->blend->use_software;
+        key->force_dual_color_blend =
+                v3d->screen->dual_color_blend_by_location &&
+                v3d->blend->base.rt[0].blend_enable &&
+                util_blend_state_is_dual(&v3d->blend->base, 0);
 
         for (int i = 0; i < v3d->framebuffer.nr_cbufs; i++) {
                 const struct pipe_surface *cbuf = &v3d->framebuffer.cbufs[i];
@@ -978,12 +1290,12 @@ v3d_update_compiled_shaders(struct v3d_context *v3d, enum mesa_prim prim_mode)
 }
 
 void
-v3d_update_compiled_cs(struct v3d_context *v3d)
+v3d_update_compiled_compute(struct v3d_context *v3d)
 {
         struct v3d_key local_key;
         struct v3d_key *key = &local_key;
 
-        if (!(v3d->dirty & (V3D_DIRTY_UNCOMPILED_CS |
+        if (!(v3d->dirty & (V3D_DIRTY_UNCOMPILED_COMPUTE |
                             V3D_DIRTY_COMPTEX))) {
                 return;
         }
@@ -991,13 +1303,11 @@ v3d_update_compiled_cs(struct v3d_context *v3d)
         memset(key, 0, sizeof(*key));
         v3d_setup_shared_key(v3d, key, &v3d->tex[MESA_SHADER_COMPUTE]);
 
-        struct v3d_compiled_shader *cs =
+        v3d->prog.compute =
                 v3d_get_compiled_shader(v3d, key, sizeof(*key),
                                         v3d->prog.bind_compute);
-        if (cs != v3d->prog.compute) {
-                v3d->prog.compute = cs;
-                v3d->dirty |= V3D_DIRTY_COMPILED_CS; /* XXX */
-        }
+
+        v3d->dirty &= ~(V3D_DIRTY_UNCOMPILED_COMPUTE | V3D_DIRTY_COMPTEX);
 }
 
 static inline uint32_t
@@ -1135,7 +1445,7 @@ v3d_compute_state_bind(struct pipe_context *pctx, void *state)
         struct v3d_context *v3d = v3d_context(pctx);
 
         v3d->prog.bind_compute = state;
-        v3d->dirty |= V3D_DIRTY_UNCOMPILED_CS;
+        v3d->dirty |= V3D_DIRTY_UNCOMPILED_COMPUTE;
 }
 
 static void *
@@ -1155,7 +1465,7 @@ v3d_get_compute_state_info(struct pipe_context *pctx,
 
         /* this API requires compiled shaders */
         v3d_compute_state_bind(pctx, cso);
-        v3d_update_compiled_cs(v3d);
+        v3d_update_compiled_compute(v3d);
 
         info->max_threads = V3D_CHANNELS * v3d->prog.compute->prog_data.base->threads;
         info->preferred_simd_size = V3D_CHANNELS;

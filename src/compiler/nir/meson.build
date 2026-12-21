@@ -14,6 +14,15 @@ nir_builder_opcodes_h = custom_target(
   depend_files : nir_depends,
 )
 
+nir_builder_cl = custom_target(
+  'nir_builder.cl',
+  input : 'nir_builder_cl.py',
+  output : 'nir_builder.cl',
+  command : [prog_python, '@INPUT@'],
+  capture : true,
+  depend_files : nir_depends,
+)
+
 nir_constant_expressions_c = custom_target(
   'nir_constant_expressions.c',
   input : 'nir_constant_expressions.py',
@@ -117,7 +126,6 @@ else
   'nir_divergence_analysis.c',
   'nir_dominance.c',
   'nir_dominance_lca.c',
-  'nir_downgrade_pls_vars.c',
   'nir_fixup_is_exported.c',
   'nir_format_convert.c',
   'nir_format_convert.h',
@@ -274,7 +282,6 @@ else
   'nir_opt_frag_coord_to_pixel_coord.c',
   'nir_opt_fragdepth.c',
   'nir_opt_gcm.c',
-  'nir_opt_generate_bfi.c',
   'nir_opt_idiv_const.c',
   'nir_opt_if.c',
   'nir_opt_intrinsics.c',
@@ -305,6 +312,7 @@ else
   'nir_opt_shrink_stores.c',
   'nir_opt_shrink_vectors.c',
   'nir_opt_sink.c',
+  'nir_opt_uadd_carry.c',
   'nir_opt_undef.c',
   'nir_opt_uniform_atomics.c',
   'nir_opt_uniform_subgroup.c',
@@ -341,9 +349,9 @@ else
   'nir_split_64bit_vec3_and_vec4.c',
   'nir_split_conversions.c',
   'nir_split_per_member_structs.c',
-  'nir_split_var_copies.c',
   'nir_split_vars.c',
   'nir_sweep.c',
+  'nir_tex.c',
   'nir_to_lcssa.c',
   'nir_tcs_info.h',
   'nir_trivialize_registers.c',
@@ -380,7 +388,7 @@ inc_nir = include_directories('.')
 
 # Headers-only dependency
 idep_nir_headers = declare_dependency(
-  sources : [nir_opcodes_h, nir_builder_opcodes_h, nir_intrinsics_h, nir_intrinsics_indices_h,
+  sources : [nir_opcodes_h, nir_builder_opcodes_h, nir_builder_cl, nir_intrinsics_h, nir_intrinsics_indices_h,
              ir_expression_operation_h, builtin_types_h],
   include_directories : [inc_nir, inc_compiler, inc_src, inc_include],
 )

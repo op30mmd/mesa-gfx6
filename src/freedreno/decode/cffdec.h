@@ -35,7 +35,12 @@ struct cffdec_options {
    int summary;
    int allregs;
    int dump_textures;
+   /* dump bindless descriptors even with unknown usage: */
+   int dump_bindless;
+   /* dump bindless descriptors as every possible type: */
    int dump_all_bindless;
+   /* 0 = unlimited: */
+   unsigned bindless_limit;
    int decode_markers;
    char *script;
 
@@ -103,6 +108,7 @@ void printl(int lvl, const char *fmt, ...);
 const char *pktname(unsigned opc);
 uint32_t regbase(const char *name);
 int enumval(const char *enumname, const char *enumval);
+const char *enumname(const char *enumname, int val);
 const char *regname(uint32_t regbase, int color);
 bool reg_written(uint32_t regbase);
 uint32_t reg_lastval(uint32_t regbase);

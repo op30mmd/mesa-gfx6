@@ -18,7 +18,6 @@
 #include "nvkmd/nvkmd.h"
 #include "nvkmd/nouveau/nvkmd_nouveau.h"
 #include "git_sha1.h"
-#include "util/detect_os.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
 #include "util/mesa-blake3.h"
@@ -66,7 +65,7 @@ nvk_get_vk_version(const struct nv_device_info *info)
    if (version_override)
       return version_override;
 
-#if defined(ANDROID_STRICT) && ANDROID_API_LEVEL <= 32
+#if defined(MESA_ANDROID_STRICT) && ANDROID_API_LEVEL <= 32
    return VK_MAKE_VERSION(1, 1, VK_HEADER_VERSION);
 #endif
 
@@ -158,6 +157,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .KHR_incremental_present = true,
 #endif
       .KHR_index_type_uint8 = true,
+      .KHR_internally_synchronized_queues = true,
       .KHR_line_rasterization = true,
       .KHR_load_store_op_none = true,
       .KHR_maintenance1 = true,
@@ -170,8 +170,10 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .KHR_maintenance8 = true,
       .KHR_maintenance9 = true,
       .KHR_maintenance10 = true,
+      .KHR_maintenance11 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
+      .KHR_performance_query = true,
       .KHR_pipeline_binary = true,
       .KHR_pipeline_executable_properties = true,
       .KHR_pipeline_library = true,
@@ -227,6 +229,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
       .EXT_4444_formats = true,
+      .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_border_color_swizzle = true,
       .EXT_buffer_device_address = true,
@@ -255,6 +258,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_dma_buf = true,
+      .EXT_external_semaphore_drm_syncobj = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -286,6 +290,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
 #ifdef NVK_USE_WSI_PLATFORM
       .EXT_present_timing = true,
 #endif
+      .EXT_primitive_restart_index = true,
       .EXT_primitive_topology_list_restart = true,
       .EXT_private_data = true,
       .EXT_primitives_generated_query = true,
@@ -319,7 +324,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .EXT_ycbcr_image_arrays = true,
       .EXT_zero_initialize_device_memory = true,
       .AMD_buffer_marker = true,
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
       .ANDROID_native_buffer = vk_android_get_ugralloc() != NULL,
 #endif
       .GOOGLE_decorate_string = true,
@@ -335,6 +340,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .NVX_image_view_handle = info->cls_eng3d >= MAXWELL_A, /* needs true bindless descriptors */
       .NVX_binary_import = info->cls_eng3d >= MAXWELL_A &&
          instance->experimental_flags & NVK_EXPERIMENTAL_DLSS,
+      .VALVE_buffer_device_address_allocation_alignment = true,
       .VALVE_mutable_descriptor_type = true,
    };
 }
@@ -526,6 +532,9 @@ nvk_get_device_features(const struct nv_device_info *info,
       .primitiveFragmentShadingRate = info->cls_eng3d >= TURING_A,
       .attachmentFragmentShadingRate = info->cls_eng3d >= TURING_A,
 
+      /* VK_KHR_internally_synchronized_queues */
+      .internallySynchronizedQueues = true,
+
       /* VK_KHR_maintenance7 */
       .maintenance7 = true,
 
@@ -537,6 +546,9 @@ nvk_get_device_features(const struct nv_device_info *info,
 
       /* VK_KHR_maintenance10 */
       .maintenance10 = true,
+
+      /* VK_KHR_maintenance11 */
+      .maintenance11 = true,
 
       /* VK_KHR_pipeline_binary */
       .pipelineBinaries = true,
@@ -590,6 +602,9 @@ nvk_get_device_features(const struct nv_device_info *info,
       /* VK_EXT_4444_formats */
       .formatA4R4G4B4 = true,
       .formatA4B4G4R4 = true,
+
+      /* VK_EXT_attachment_feedback_loop_dynamic_state */
+      .attachmentFeedbackLoopDynamicState = true,
 
       /* VK_EXT_attachment_feedback_loop_layout */
       .attachmentFeedbackLoopLayout = true,
@@ -743,6 +758,9 @@ nvk_get_device_features(const struct nv_device_info *info,
       /* VK_EXT_non_seamless_cube_map */
       .nonSeamlessCubeMap = true,
 
+      /* VK_EXT_primitive_restart_index */
+      .primitiveRestartIndex = true,
+
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,
       .primitiveTopologyPatchListRestart = true,
@@ -764,12 +782,12 @@ nvk_get_device_features(const struct nv_device_info *info,
       /* VK_EXT_shader_atomic_float */
       .shaderBufferFloat32Atomics = true,
       .shaderBufferFloat32AtomicAdd = true,
-      .shaderBufferFloat64Atomics = true,
-      .shaderBufferFloat64AtomicAdd = true,
+      .shaderBufferFloat64Atomics = info->cls_eng3d >= TURING_A,
+      .shaderBufferFloat64AtomicAdd = info->cls_eng3d >= TURING_A,
       .shaderSharedFloat32Atomics = true,
       .shaderSharedFloat32AtomicAdd = true,
-      .shaderSharedFloat64Atomics = true,
-      .shaderSharedFloat64AtomicAdd = true,
+      .shaderSharedFloat64Atomics = info->cls_eng3d >= TURING_A,
+      .shaderSharedFloat64AtomicAdd = info->cls_eng3d >= TURING_A,
       .shaderImageFloat32Atomics = true,
       .shaderImageFloat32AtomicAdd = true,
       .sparseImageFloat32Atomics = true,
@@ -836,6 +854,16 @@ nvk_get_device_features(const struct nv_device_info *info,
       .shaderFmaFloat16 = info->sm >= 70,
       .shaderFmaFloat32 = true,
       .shaderFmaFloat64 = true,
+
+      /* VK_KHR_performance_query */
+      .performanceCounterQueryPools = true,
+      .performanceCounterMultipleQueryPools = false,
+
+      /* VK_VALVE_buffer_device_address_allocation_alignment */
+      .bufferDeviceAddressAllocationAlignment = true,
+
+      /* VK_EXT_external_semaphore_drm_syncobj */
+      .externalSemaphoreDrmSyncobj = true,
    };
 }
 
@@ -1078,7 +1106,7 @@ nvk_get_device_properties(const struct nvk_instance *instance,
       .minSubgroupSize = 32,
       .maxSubgroupSize = 32,
       .maxComputeWorkgroupSubgroups = 1024 / 32,
-      .requiredSubgroupSizeStages = 0,
+      .requiredSubgroupSizeStages = supported_shader_stages,
       .maxInlineUniformBlockSize = NVK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
       .maxPerStageDescriptorInlineUniformBlocks = 32,
       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 32,
@@ -1349,6 +1377,13 @@ nvk_get_device_properties(const struct nvk_instance *instance,
       /* VK_NV_shader_sm_builtins */
       .shaderSMCount = (uint32_t)info->tpc_count * info->mp_per_tpc,
       .shaderWarpsPerSM = info->max_warps_per_mp,
+
+      /* VK_KHR_performance_query */
+      .allowCommandBufferQueryCopies = false,
+
+      /* VK_VALVE_buffer_device_address_allocation_alignment */
+      /* 2 MiB is arbitrary */
+      .maxBufferDeviceAddressAllocationAlignment = 2 * 1024 * 1024,
    };
 
    /* Add the driver to the device name (like other Mesa drivers do) */
@@ -1467,11 +1502,11 @@ nvk_physical_device_init_pipeline_cache(struct nvk_physical_device *pdev)
                                pdev->info.chipset);
    assert(len == sizeof(renderer) - 2);
 
-   char timestamp[BLAKE3_HEX_LEN];
-   _mesa_blake3_format(timestamp, instance->driver_build_sha);
+   char driver_id[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(driver_id, blake3);
 
    const uint64_t driver_flags = nvk_physical_device_compiler_flags(pdev);
-   pdev->vk.disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+   pdev->vk.disk_cache = disk_cache_create(renderer, driver_id, driver_flags);
    if (pdev->vk.disk_cache != NULL) {
       pdev->vk.properties.pipelineBinaryInternalCache = true;
       pdev->vk.properties.pipelineBinaryInternalCacheControl = true;
@@ -1899,6 +1934,13 @@ nvk_GetPhysicalDeviceQueueFamilyProperties2(
                    VIDEO_CODEC_H264DEC)
                   p->videoCodecOperations =
                      VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+               break;
+            }
+
+            case VK_STRUCTURE_TYPE_QUEUE_FAMILY_OPTIMAL_IMAGE_TRANSFER_GRANULARITY_PROPERTIES_KHR: {
+               VkQueueFamilyOptimalImageTransferGranularityPropertiesKHR *prop =
+                  (VkQueueFamilyOptimalImageTransferGranularityPropertiesKHR *)ext;
+               prop->optimalImageTransferGranularity = (VkExtent3D){ 1, 1, 1, };
                break;
             }
 

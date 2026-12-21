@@ -20,6 +20,7 @@
 #include "pco_internal.h"
 #include "pco_usclib.h"
 #include "pvr_iface.h"
+#include "pvr_limits.h"
 #include "util/macros.h"
 
 #include <assert.h>
@@ -534,11 +535,11 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       params.sampler_dim = tex->sampler_dim;
-      tex_srcs[nir_tex_src_coord] =
-         nir_vec2(b,
-                  nir_umod_imm(b, tex_srcs[nir_tex_src_coord], 8192),
-                  nir_udiv_imm(b, tex_srcs[nir_tex_src_coord], 8192));
-   } else if (data->common.image_2d_view_of_3d && tex->op != nir_texop_lod &&
+      tex_srcs[nir_tex_src_coord] = nir_vec2(
+         b,
+         nir_umod_imm(b, tex_srcs[nir_tex_src_coord], PVR_BUFFER_VIEW_WIDTH),
+         nir_udiv_imm(b, tex_srcs[nir_tex_src_coord], PVR_BUFFER_VIEW_WIDTH));
+   } else if (data->common.sampler_2d_view_of_3d && tex->op != nir_texop_lod &&
               tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array) {
       tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
       params.sampler_dim = tex->sampler_dim;
@@ -770,7 +771,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
        */
 
       nir_def *pck_info = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
-      nir_def *is_unorm = nir_ubitfield_extract_imm(b, pck_info, 8, 1);
+      nir_def *is_unorm =
+         nir_ubitfield_extract_imm(b, pck_info, PVR_PCK_INFO_UNORM_OFFSET, 1);
       is_unorm = nir_ine_imm(b, is_unorm, 0);
 
       comparator = nir_bcsel(b, is_unorm, nir_fsat(b, comparator), comparator);
@@ -898,6 +900,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    b->cursor = nir_before_instr(&intr->instr);
 
+   bool ia = false;
    nir_def *lod = NULL;
    switch (intr->intrinsic) {
    case nir_intrinsic_image_deref_load:
@@ -914,6 +917,13 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
+      lod = nir_imm_int(b, 0);
+      break;
+
+   case nir_intrinsic_image_deref_input_attachment_load:
+   case nir_intrinsic_image_deref_depth_input_attachment_load:
+   case nir_intrinsic_image_deref_stencil_input_attachment_load:
+      ia = true;
       lod = nir_imm_int(b, 0);
       break;
 
@@ -994,8 +1004,12 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       return true;
    }
 
+   bool is_load = intr->intrinsic == nir_intrinsic_image_deref_load ||
+      intr->intrinsic == nir_intrinsic_image_deref_input_attachment_load ||
+      intr->intrinsic == nir_intrinsic_image_deref_depth_input_attachment_load ||
+      intr->intrinsic == nir_intrinsic_image_deref_stencil_input_attachment_load;
    nir_alu_type type = nir_type_invalid;
-   if (intr->intrinsic == nir_intrinsic_image_deref_load)
+   if (is_load)
       type = nir_intrinsic_dest_type(intr);
    else if (intr->intrinsic == nir_intrinsic_image_deref_store)
       type = nir_intrinsic_src_type(intr);
@@ -1169,9 +1183,6 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
             nir_bcsel(b, pck_split, write_data_split, write_data_unsplit));
       }
    }
-
-   bool ia = image_dim == GLSL_SAMPLER_DIM_SUBPASS ||
-             image_dim == GLSL_SAMPLER_DIM_SUBPASS_MS;
 
    if (ia) {
       assert(!is_array);
@@ -1382,8 +1393,8 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    if (image_dim == GLSL_SAMPLER_DIM_BUF) {
       image_dim = GLSL_SAMPLER_DIM_2D;
       coords = nir_vec2(b,
-                        nir_umod_imm(b, coords, 8192),
-                        nir_udiv_imm(b, coords, 8192));
+                        nir_umod_imm(b, coords, PVR_BUFFER_VIEW_WIDTH),
+                        nir_udiv_imm(b, coords, PVR_BUFFER_VIEW_WIDTH));
    }
    /* Special case; lower image cube to arrayed 2d textures. */
    else if (image_dim == GLSL_SAMPLER_DIM_CUBE) {
@@ -1483,9 +1494,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       .lod_replace = lod,
 
-      .sample_components = intr->intrinsic == nir_intrinsic_image_deref_load
-                              ? intr->def.num_components
-                              : 0,
+      .sample_components = is_load ? intr->def.num_components : 0,
       .int_mode = hw_int_support,
    };
 
@@ -1529,7 +1538,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
 
-   if (intr->intrinsic == nir_intrinsic_image_deref_load) {
+   if (is_load) {
       nir_def_rewrite_uses(&intr->def, &smp->def);
       nir_instr_remove(&intr->instr);
       return true;

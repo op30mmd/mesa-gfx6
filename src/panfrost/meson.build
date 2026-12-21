@@ -17,9 +17,6 @@ if with_panfrost_rust
     '-Aclippy::identity_op',
     '-Aclippy::len_zero',
     '-Aclippy::manual_range_contains',
-    # normally this is a good one, but we use it where the "better" code is
-    # worse
-    '-Aclippy::needless_range_loop',
     '-Aclippy::redundant_field_names',
     '-Aclippy::upper_case_acronyms',
     '-Aclippy::vec_box',
@@ -34,14 +31,14 @@ endif
 subdir('shared')
 subdir('model')
 
-if with_gallium_panfrost or with_panfrost_vk or with_tools.contains('panfrost')
+if with_any_panfrost
    subdir('genxml')
    subdir('lib')
 endif
 
 subdir('compiler')
 
-if with_gallium_panfrost or with_panfrost_vk or with_tools.contains('panfrost')
+if with_any_panfrost
   subdir('clc')
 endif
 

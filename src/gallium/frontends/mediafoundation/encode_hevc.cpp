@@ -30,6 +30,52 @@
 extern DWORD
 CalculateQualityFromQP( DWORD QP );
 
+enum pipe_format
+ConvertAVEncVProfileToPipeFormat( enum eAVEncH265VProfile profile )
+{
+   switch( profile )
+   {
+      case eAVEncH265VProfile_Main_420_8:
+         return PIPE_FORMAT_NV12;
+      case eAVEncH265VProfile_Main_420_10:
+         return PIPE_FORMAT_P010;
+      case eAVEncH265VProfile_Main_422_8:
+         return PIPE_FORMAT_YUYV;
+      case eAVEncH265VProfile_Main_422_10:
+         return PIPE_FORMAT_Y210;
+      case eAVEncH265VProfile_Main_444_8:
+         return PIPE_FORMAT_AYUV;
+      case eAVEncH265VProfile_Main_444_10:
+         return PIPE_FORMAT_Y410;
+      default:
+         UNREACHABLE( "Unsupported H.265 profile" );
+         return PIPE_FORMAT_NONE;
+   }
+}
+
+GUID
+ConvertAVEncVProfileToSubtype( enum eAVEncH265VProfile profile )
+{
+   switch( profile )
+   {
+      case eAVEncH265VProfile_Main_420_8:
+         return MFVideoFormat_NV12;
+      case eAVEncH265VProfile_Main_420_10:
+         return MFVideoFormat_P010;
+      case eAVEncH265VProfile_Main_422_8:
+         return MFVideoFormat_YUY2;
+      case eAVEncH265VProfile_Main_422_10:
+         return MFVideoFormat_Y210;
+      case eAVEncH265VProfile_Main_444_8:
+         return MFVideoFormat_AYUV;
+      case eAVEncH265VProfile_Main_444_10:
+         return MFVideoFormat_Y410;
+      default:
+         UNREACHABLE( "Unsupported H.265 profile" );
+         return GUID_NULL;
+   }
+}
+
 // utility to convert from pipe_h2645_enc_picture_type to string description
 static const char *
 ConvertPipeH2645FrameTypeToString( pipe_h2645_enc_picture_type picType )
@@ -1055,12 +1101,12 @@ CDX12EncHMFT::CreateGOPTracker( uint32_t textureWidth, uint32_t textureHeight )
    // Validate logic expression (m_uiMaxLongTermReferences != 0) => (m_uiBFrameCount == 0)
    CHECKBOOL_GOTO( ( m_uiMaxLongTermReferences == 0 ) || ( m_uiBFrameCount == 0 ), MF_E_OUT_OF_RANGE, done );
 
-   // Ensure that the number of long term references is <= than the max supported by HW
-   // TODO: This check should be added at CodecAPI_AVEncVideoLTRBufferControl level and fail there too, but would need to setup
-   // global encoder cap first.
-   CHECKBOOL_GOTO( ( m_uiMaxLongTermReferences <= m_EncoderCapabilities.m_uiMaxHWSupportedLongTermReferences ),
-                   MF_E_OUT_OF_RANGE,
-                   done );
+   if( m_uiMaxLongTermReferences > 0 )
+   {
+      CHECKBOOL_GOTO( m_EncoderCapabilities.m_uiMaxHWSupportedLongTermReferences >= 1,
+                      E_INVALIDARG,
+                      done );
+   }
 
    assert( m_uiBFrameCount == 0 );
    assert( m_uiMaxNumRefFrame == m_pPipeVideoCodec->max_references );
@@ -1106,4 +1152,98 @@ done:
    return hr;
 }
 
+// utility to convert from AVEncVProfile to pipe_video_profile
+enum pipe_video_profile
+CDX12EncHMFT::ConvertAVEncVProfileToPipeVideoProfile( struct vl_screen *vlScreen, eAVEncH265VProfile profile )
+{
+   enum pipe_video_profile pipeProfile = PIPE_VIDEO_PROFILE_UNKNOWN;
+
+   switch( profile )
+   {
+      case eAVEncH265VProfile_Main_420_8:
+         pipeProfile = PIPE_VIDEO_PROFILE_HEVC_MAIN;
+         break;
+      case eAVEncH265VProfile_Main_420_10:
+         pipeProfile = PIPE_VIDEO_PROFILE_HEVC_MAIN_10;
+         break;
+      case eAVEncH265VProfile_Main_422_8:
+         pipeProfile = PIPE_VIDEO_PROFILE_HEVC_MAIN_422;
+         break;
+      case eAVEncH265VProfile_Main_422_10:
+         pipeProfile = PIPE_VIDEO_PROFILE_HEVC_MAIN10_422;
+         break;
+      case eAVEncH265VProfile_Main_444_8:
+         pipeProfile = PIPE_VIDEO_PROFILE_HEVC_MAIN_444;
+         break;
+      case eAVEncH265VProfile_Main_444_10:
+         pipeProfile = PIPE_VIDEO_PROFILE_HEVC_MAIN10_444;
+         break;
+      default:
+         break;
+   }
+
+   if( !vlScreen->pscreen->get_video_param( vlScreen->pscreen, pipeProfile, PIPE_VIDEO_ENTRYPOINT_ENCODE, PIPE_VIDEO_CAP_SUPPORTED ) )
+   {
+      return PIPE_VIDEO_PROFILE_UNKNOWN;
+   }
+
+   return pipeProfile;
+}
+
+HRESULT
+CDX12EncHMFT::CheckOutputMediaSubType( IMFMediaType *pmt, enum pipe_video_profile &videoProfile )
+{
+   HRESULT hr;
+   enum eAVEncH265VProfile AVEncProfile = eAVEncH265VProfile_Main_420_8; // default value when user don't set profile explicitly
+   GUID subType;
+
+   videoProfile = PIPE_VIDEO_PROFILE_UNKNOWN;
+   CHECKHR_GOTO( pmt->GetGUID( MF_MT_SUBTYPE, &subType ), done );
+   CHECKBOOL_GOTO( subType.Data1 == FOURCC_HEVC, MF_E_INVALIDMEDIATYPE, done );
+   (void) pmt->GetUINT32( MF_MT_VIDEO_PROFILE, (UINT32 *) &AVEncProfile ); // use default value if not set by user
+   CHECKBOOL_GOTO( ( AVEncProfile == eAVEncH265VProfile_Main_420_8 ) || ( AVEncProfile == eAVEncH265VProfile_Main_420_10 ) ||
+                      ( AVEncProfile == eAVEncH265VProfile_Main_422_8 ) || ( AVEncProfile == eAVEncH265VProfile_Main_422_10 ) ||
+                      ( AVEncProfile == eAVEncH265VProfile_Main_444_8 ) || ( AVEncProfile == eAVEncH265VProfile_Main_444_10 ),
+                   MF_E_INVALIDMEDIATYPE,
+                   done );
+   CHECKNULL_GOTO( m_pVlScreen, MF_E_INVALIDMEDIATYPE, done );
+   videoProfile = ConvertAVEncVProfileToPipeVideoProfile( m_pVlScreen, AVEncProfile );
+
+done:
+   if( FAILED( hr ) )
+   {
+      MFE_ERROR( "[dx12 hmft 0x%p] Invalid media subtype - hr=0x%x", this, hr );
+   }
+   return hr;
+}
+
+HRESULT
+CDX12EncHMFT::CheckInputMediaSubType( IMFMediaType *pmt )
+{
+   HRESULT hr;
+   GUID subType;
+
+   CHECKHR_GOTO( pmt->GetGUID( MF_MT_SUBTYPE, &subType ), done );
+
+   switch( subType.Data1 )
+   {
+      case FOURCC_NV12:
+      case FOURCC_P010:
+      case FOURCC_AYUV:
+      case FOURCC_Y210:
+      case FOURCC_Y410:
+      case FOURCC_YUY2:
+         hr = S_OK;
+         break;
+      default:
+         hr = MF_E_INVALIDMEDIATYPE;
+         break;
+   }
+done:
+   if( FAILED( hr ) )
+   {
+      MFE_ERROR( "[dx12 hmft 0x%p] Invalid media subtype - hr=0x%x", this, hr );
+   }
+   return hr;
+}
 #endif

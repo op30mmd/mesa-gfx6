@@ -88,28 +88,17 @@ dEQP-GLES3.functional.shaders.derivate.fwidth.nicest.fbo_float.vec4_highp,Fail
 dEQP-GLES3.functional.state_query.rbo.renderbuffer_component_size_color,Fail
 dEQP-GLES3.functional.texture.mipmap.cube.max_level.linear_nearest,Fail
 
-shaders@glsl-predication-on-large-array,Fail
-spec@arb_shading_language_packing@execution@built-in-functions@fs-packunorm2x16,Fail
-spec@arb_shading_language_packing@execution@built-in-functions@fs-packunorm4x8,Fail
 spec@arb_shading_language_packing@execution@built-in-functions@fs-unpacksnorm4x8,Fail
 spec@arb_shading_language_packing@execution@built-in-functions@fs-unpackunorm2x16,Fail
-spec@arb_shading_language_packing@execution@built-in-functions@vs-packunorm2x16,Fail
-spec@arb_shading_language_packing@execution@built-in-functions@vs-packunorm4x8,Fail
 spec@arb_shading_language_packing@execution@built-in-functions@vs-unpacksnorm4x8,Fail
 spec@arb_shading_language_packing@execution@built-in-functions@vs-unpackunorm2x16,Fail
-spec@ext_gpu_shader4@execution@open-coded-bitfieldreverse,Fail
-spec@glsl-1.10@execution@temp-array-indexing@glsl-fs-giant-temp-array,Fail
-spec@glsl-1.10@execution@temp-array-indexing@glsl-vs-giant-temp-array,Fail
 spec@glsl-1.30@execution@fs-large-local-array,Fail
 spec@glsl-1.30@execution@fs-large-local-array-vec2,Fail
 spec@glsl-1.30@execution@fs-large-local-array-vec3,Fail
 spec@glsl-1.30@execution@fs-large-local-array-vec4,Fail
 spec@glsl-1.30@execution@fs-texturegrad-miplevels,Fail
-spec@glsl-1.30@execution@open-coded-bitfieldreverse,Fail
 spec@glsl-1.30@execution@varying-packing-mixed-types,Fail
-spec@glsl-es-3.00@execution@built-in-functions@fs-packunorm2x16,Fail
 spec@glsl-es-3.00@execution@built-in-functions@fs-unpackunorm2x16,Fail
-spec@glsl-es-3.00@execution@built-in-functions@vs-packunorm2x16,Fail
 spec@glsl-es-3.00@execution@built-in-functions@vs-unpackunorm2x16,Fail
 
 # Needs investigation, the remainder of these tests (lots) pass.
@@ -174,9 +163,6 @@ spec@arb_depth_buffer_float@fbo-clear-formats stencil@GL_DEPTH32F_STENCIL8,Fail
 spec@arb_depth_buffer_float@fbo-clear-formats@GL_DEPTH32F_STENCIL8,Fail
 spec@arb_depth_buffer_float@fbo-depthstencil-gl_depth32f_stencil8-blit,Fail
 spec@arb_depth_buffer_float@fbo-depthstencil-gl_depth32f_stencil8-copypixels,Fail
-spec@arb_depth_buffer_float@fbo-generatemipmap-formats,Fail
-spec@arb_depth_buffer_float@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT32F,Fail
-spec@arb_depth_buffer_float@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT32F NPOT,Fail
 spec@arb_depth_buffer_float@fbo-stencil-gl_depth32f_stencil8-blit,Fail
 spec@arb_depth_buffer_float@fbo-stencil-gl_depth32f_stencil8-copypixels,Fail
 spec@arb_depth_buffer_float@texwrap formats bordercolor,Fail
@@ -185,15 +171,6 @@ spec@arb_depth_buffer_float@texwrap formats bordercolor-swizzled@GL_DEPTH32F_STE
 spec@arb_depth_buffer_float@texwrap formats bordercolor-swizzled@GL_DEPTH_COMPONENT32F- swizzled- border color only,Fail
 spec@arb_depth_buffer_float@texwrap formats bordercolor@GL_DEPTH32F_STENCIL8- border color only,Fail
 spec@arb_depth_buffer_float@texwrap formats bordercolor@GL_DEPTH_COMPONENT32F- border color only,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT NPOT,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT16,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT16 NPOT,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT24,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT24 NPOT,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT32,Fail
-spec@arb_depth_texture@fbo-generatemipmap-formats@GL_DEPTH_COMPONENT32 NPOT,Fail
 spec@arb_depth_texture@texwrap formats bordercolor,Fail
 spec@arb_depth_texture@texwrap formats bordercolor-swizzled,Fail
 spec@arb_depth_texture@texwrap formats bordercolor-swizzled@GL_DEPTH_COMPONENT16- swizzled- border color only,Fail
@@ -270,7 +247,6 @@ spec@ext_transform_feedback@change-size base-shrink,Fail
 spec@ext_transform_feedback@change-size offset-shrink,Fail
 spec@ext_transform_feedback@change-size range-grow,Fail
 spec@ext_transform_feedback@change-size range-shrink,Fail
-spec@ext_transform_feedback@generatemipmap prims_generated,Fail
 spec@ext_transform_feedback@immediate-reuse-index-buffer,Fail
 spec@ext_transform_feedback@interleaved-attribs,Fail
 spec@ext_transform_feedback@intervening-read output,Fail
@@ -375,7 +351,6 @@ spec@glsl-1.40@execution@texturesize@fs-texturesize-usamplerbuffer,Fail
 spec@glsl-1.40@execution@texturesize@vs-texturesize-isamplerbuffer,Fail
 spec@glsl-1.40@execution@texturesize@vs-texturesize-samplerbuffer,Fail
 spec@glsl-1.40@execution@texturesize@vs-texturesize-usamplerbuffer,Fail
-spec@glsl-1.40@execution@tf-no-position,Fail
 spec@glsl-es-3.00@execution@varying-struct-centroid_gles3,Fail
 spec@khr_texture_compression_astc@miptree-gl srgb-fp,Fail
 spec@khr_texture_compression_astc@miptree-gl srgb-fp@sRGB decode full precision,Fail
@@ -385,11 +360,6 @@ spec@khr_texture_compression_astc@sliced-3d-miptree-gl srgb-fp,Fail
 spec@khr_texture_compression_astc@sliced-3d-miptree-gl srgb-fp@sRGB decode full precision,Fail
 spec@khr_texture_compression_astc@sliced-3d-miptree-gles srgb-fp,Fail
 spec@khr_texture_compression_astc@sliced-3d-miptree-gles srgb-fp@sRGB decode full precision,Fail
-
-spec@mesa_shader_integer_functions@execution@built-in-functions@fs-bitcount,Fail
-spec@mesa_shader_integer_functions@execution@built-in-functions@fs-bitfieldreverse,Fail
-spec@mesa_shader_integer_functions@execution@built-in-functions@vs-bitcount,Fail
-spec@mesa_shader_integer_functions@execution@built-in-functions@vs-bitfieldreverse,Fail
 
 spec@nv_conditional_render@copytexsubimage,Fail
 spec@nv_copy_image@nv_copy_image-formats,Fail
@@ -476,9 +446,27 @@ spec@arb_texture_buffer_object@texture-buffer-size-clamp@rg8ui_texture_buffer_si
 spec@arb_texture_buffer_object@texture-buffer-size-clamp@rgba8ui_texture_buffer_size_via_sampler,Fail
 
 # uprev Piglit in Mesa
+glx@glx-front-flush-after-swap,Fail
 spec@arb_texture_rg@fbo-blending-formats,Fail
 spec@arb_texture_rg@fbo-blending-formats@GL_R8,Fail
 spec@ext_image_dma_buf_import@ext_image_dma_buf_import-refcount,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr16161616,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr16161616f,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr2101010,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_abgr8888,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_argb1555,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_argb2101010,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_argb4444,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_gr1616,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_gr88,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_p010-csc-bt709-full,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_p010-csc-bt709-narrow,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_p012-csc-bt709-full,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_p012-csc-bt709-narrow,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_rgb565,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xbgr16161616f,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xbgr8888,Fail
+spec@ext_image_dma_buf_import@ext_image_dma_buf_import-sample_xrgb2101010,Fail
 spec@ext_transform_feedback2@draw-auto offset,Fail
 
 # new failures since 2023/02/08 (CTS uprevs, regressions etc.)

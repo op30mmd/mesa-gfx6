@@ -68,6 +68,8 @@ struct etna_screen {
 
    uint32_t drm_version;
 
+   struct disk_cache *disk_cache;
+
    struct etna_compiler *compiler;
    struct util_queue shader_compiler_queue;
    struct util_shader_variant_cache_options variant_opts;
@@ -108,21 +110,5 @@ etna_screen_bo_from_handle(struct pipe_screen *pscreen,
 struct pipe_screen *
 etna_screen_create(struct etna_device *dev, struct etna_gpu *gpu,
                    struct etna_gpu *npu, struct renderonly *ro);
-
-static inline size_t
-etna_screen_get_tile_size(struct etna_screen *screen, uint8_t ts_mode,
-                          bool is_msaa)
-{
-   if (!VIV_FEATURE(screen, ETNA_FEATURE_CACHE128B256BPERLINE)) {
-      if (VIV_FEATURE(screen, ETNA_FEATURE_SMALL_MSAA) && is_msaa)
-         return 256;
-      return 64;
-   }
-
-   if (ts_mode == TS_MODE_256B)
-      return 256;
-   else
-      return 128;
-}
 
 #endif

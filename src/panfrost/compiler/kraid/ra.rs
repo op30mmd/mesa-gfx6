@@ -9,9 +9,9 @@ use crate::ops::{OpBranch, OpPhiSrc, OpRegOut};
 use crate::parallel_copy::*;
 use crate::phi::PhiMap;
 use crate::ssa_value::*;
-use compiler::bitset::*;
 use compiler::cfg::CFG;
 use compiler::union_find::UnionFind;
+use mesa_util::bitset::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::collections::VecDeque;
 use std::ops::{BitOrAssign, Range};
@@ -23,9 +23,6 @@ use std::ops::{BitOrAssign, Range};
 /// for mapping byte ranges used by RA back into the RegRef etc. used by
 /// instructions.
 struct Arena {
-    /// Limit on the number of bytes allocated
-    limit: u16,
-
     /// Number of bytes actually used
     used: std::cell::Cell<u16>,
 
@@ -38,33 +35,35 @@ struct Arena {
     /// True if this arena wants round-robin allocation
     round_robin: bool,
 
-    /// For memory, the offset into the TLS where we can start allocating
-    tls_offset: u16,
+    /// Low physical range, must always be non-empty unless limit == 0
+    low_range: Range<u16>,
 
-    /// True if we are on v9-14 and in 32-reg mode.  In this case, the middle
-    /// 32 registers of the register arena are missing.  To deal with this, we
-    /// assume a contiguous 32 register arena and place the high regs in 48..64
-    /// as part of reg_for_bytes().
-    is_v9_32reg: bool,
-
-    /// True if we are on v9-14 and in 64-reg mode.
-    is_v9_64reg: bool,
+    /// High physical range, can be empty
+    high_range: Range<u16>,
 }
 
 impl Arena {
     /// Creates a new register arena
     pub fn new_reg(model: &dyn Model, limit: u16) -> Arena {
         let granularity = if model.arch() < 15 { 32 * 4 } else { 16 * 4 };
-        Arena {
-            limit: limit.next_multiple_of(granularity.into()),
-            used: 0.into(),
-            granularity,
-            is_mem: false,
-            round_robin: true,
-            tls_offset: 0,
-            is_v9_32reg: model.arch() < 15 && limit <= 32 * 4,
-            is_v9_64reg: model.arch() < 15 && limit > 32 * 4,
-        }
+        let limit = limit.next_multiple_of(granularity.into());
+
+        let arch = model.arch();
+        let (low_range, high_range) = if arch >= 15 {
+            (0..limit, 0..0)
+        } else if arch >= 9 {
+            if limit == 32 * 4 {
+                // v9-v14 32-reg mode splits the low and higher 16s in two ranges
+                // with a 32-reg hole in the middle
+                (0..(16 * 4), (48 * 4)..(64 * 4))
+            } else {
+                (0..limit, 0..0)
+            }
+        } else {
+            panic!("Unsupported arch");
+        };
+
+        Arena::from_reg_ranges(model, low_range, high_range, granularity)
     }
 
     /// Creates a new memory arena, starting at `tls_start`.  The newly created
@@ -73,30 +72,55 @@ impl Arena {
     /// allows us to deal with any alignments inside the arena.
     fn new_mem(_model: &dyn Model, tls_start: u16) -> Arena {
         let granularity = 8;
+        let tls_start = tls_start.next_multiple_of(granularity.into());
         Arena {
-            limit: u16::MAX - tls_start,
             used: 0.into(),
             granularity,
             is_mem: true,
             round_robin: false,
-            tls_offset: tls_start.next_multiple_of(granularity.into()),
-            is_v9_32reg: false,
-            is_v9_64reg: false,
+            low_range: tls_start..u16::MAX,
+            high_range: 0..0,
         }
     }
 
     /// Creates a new register arena for blend shaders
     pub fn new_blend(model: &dyn Model) -> Arena {
         let limit = 16 * 4;
+        Arena::from_reg_ranges(model, 0..limit, 0..0, limit as u8)
+    }
+
+    /// Creates a new register arena by using bare register ranges
+    pub fn from_reg_ranges(
+        model: &dyn Model,
+        low_range: Range<u16>,
+        high_range: Range<u16>,
+        granularity: u8,
+    ) -> Arena {
+        assert!(low_range.start % 8 == 0);
+        assert!(low_range.end % 8 == 0);
+        if !high_range.is_empty() {
+            assert!(!low_range.is_empty());
+            assert!(low_range.end < high_range.start);
+            // Arena edges must always be aligned
+            assert!(high_range.start % 8 == 0);
+            assert!(high_range.end % 8 == 0);
+        }
+
+        // v9+ has a register cache, if the register write ends up in the cache
+        // the resulting code is much faster, in practice reusing registers can
+        // give us ~50% performance on some benchmarks.  This limits what a
+        // post-RA scheduler will be able to do, and we could use a cache-aware
+        // round-robin strategy, but that's left as a TODO.
+        debug_assert!(model.arch() >= 9);
+        let round_robin = false;
+
         Arena {
-            limit: limit.into(),
             used: 0.into(),
-            granularity: limit,
+            granularity,
             is_mem: false,
-            round_robin: true,
-            tls_offset: 0,
-            is_v9_32reg: model.arch() < 15,
-            is_v9_64reg: false,
+            round_robin,
+            low_range,
+            high_range,
         }
     }
 
@@ -105,21 +129,29 @@ impl Arena {
     /// final amount we need to report to the driver.
     pub fn bytes_used(&self) -> u16 {
         let used = self.used.get();
-        if self.is_v9_64reg && used > 16 * 4 {
-            // If we've run in 64-reg mode up until now and we've used more
-            // than the first 16 then we've probably used some out of the
-            // middle and it's not safe to report 32 registers.
-            64 * 4
-        } else {
-            used.next_multiple_of(self.granularity.into())
-        }
+        (self.low_range.start + used).next_multiple_of(self.granularity.into())
     }
 
     /// Returns the same as bytes_used but in units of 32-bit registers
-    pub fn regs_used(&self) -> u8 {
+    pub fn regs_used(&self, model: &dyn Model) -> u8 {
         debug_assert!(!self.is_mem);
         debug_assert!(self.bytes_used() % 4 == 0);
-        (self.bytes_used() / 4).try_into().unwrap()
+        let regs_used = (self.bytes_used() / 4).try_into().unwrap();
+        let arch = model.arch();
+        if arch >= 15 {
+            regs_used
+        } else if arch >= 9 {
+            // On v9-v14 we cannot report 32 regs when we decided to use all
+            // range otherwise the hw will think we're not touching 16..48, if
+            // r16 was in our pool always use 64-regs.
+            if self.low_range.contains(&(16 * 4)) {
+                64
+            } else {
+                regs_used
+            }
+        } else {
+            panic!("Unsupported arch");
+        }
     }
 
     /// Returns true if the given SSAValue is in this arena
@@ -138,7 +170,10 @@ impl Arena {
 
     /// Returns true if the given RegRef is entirely out-of-bounds
     pub fn is_reg_oob(&self, reg: &RegRef) -> bool {
-        self.reg_to_bytes(reg).end >= self.limit()
+        let bytes = reg.byte_range();
+        let overlaps =
+            |r: &Range<u16>| bytes.start < r.end && r.start < bytes.end;
+        !overlaps(&self.low_range) && !overlaps(&self.high_range)
     }
 
     /// Returns true if this arena is for registers.  This controls whether
@@ -155,16 +190,16 @@ impl Arena {
     /// Returns the maximum number of bytes that can be allocated from this
     /// arena.
     pub fn limit(&self) -> u16 {
-        self.limit
+        (self.low_range.len() + self.high_range.len())
+            .try_into()
+            .unwrap()
     }
 
     /// Returns true if the given range maps to a contiguous range in the arena
     pub fn is_contiguous(&self, bytes: Range<u16>) -> bool {
-        if self.is_v9_32reg {
-            bytes.end <= 16 * 4 || bytes.start >= 16 * 4
-        } else {
-            true
-        }
+        let split_point = self.low_range.len() as u16;
+
+        bytes.end <= split_point || bytes.start >= split_point
     }
 
     fn mark_used(&self, bytes: Range<u16>) {
@@ -172,47 +207,56 @@ impl Arena {
         self.used.set(self.used.get().max(bytes.end));
     }
 
+    pub fn virt_to_phys(&self, bytes: Range<u16>) -> Range<u16> {
+        let split_point = self.low_range.len() as u16;
+        let offset = if bytes.start < split_point {
+            assert!(bytes.end <= split_point);
+            self.low_range.start
+        } else {
+            assert!(bytes.end <= self.limit());
+            self.high_range.start - split_point
+        };
+
+        (bytes.start + offset)..(bytes.end + offset)
+    }
+
+    fn phys_to_virt(&self, bytes: Range<u16>) -> Range<u16> {
+        // ---- | low_range | ---- | high_range
+        // Remove the gaps to translate from physical to virtual
+        let offset = if bytes.start < self.low_range.end {
+            assert!(bytes.start >= self.low_range.start);
+            assert!(bytes.end <= self.low_range.end);
+            self.low_range.start
+        } else {
+            assert!(bytes.start >= self.high_range.start);
+            assert!(bytes.end <= self.high_range.end);
+            self.high_range.start - self.low_range.len() as u16
+        };
+
+        (bytes.start - offset)..(bytes.end - offset)
+    }
+
     /// Maps a byte range to a [RegRef]
-    pub fn reg_for_bytes(&self, mut bytes: Range<u16>) -> RegRef {
+    pub fn reg_for_bytes(&self, bytes: Range<u16>) -> RegRef {
         debug_assert!(!self.is_mem);
         self.mark_used(bytes.clone());
-        if self.is_v9_32reg {
-            if bytes.start < (16 * 4) {
-                assert!(bytes.end <= 16 * 4);
-            } else {
-                assert!(bytes.end <= 32 * 4);
-                bytes.start += 32 * 4;
-                bytes.end += 32 * 4;
-            }
-        }
-        RegRef::from_byte_range(bytes.clone()).unwrap()
+        RegRef::from_byte_range(self.virt_to_phys(bytes)).unwrap()
     }
 
     /// Maps a [RegRef] for a byte range
     pub fn reg_to_bytes(&self, reg: &RegRef) -> Range<u16> {
         debug_assert!(!self.is_mem);
-        let mut bytes = reg.byte_range();
-        if self.is_v9_32reg {
-            if bytes.start < (16 * 4) {
-                assert!(bytes.end <= 16 * 4);
-            } else {
-                assert!(bytes.start >= 48 * 4);
-                assert!(bytes.end <= 64 * 4);
-                bytes.start -= 32 * 4;
-                bytes.end -= 32 * 4;
-            }
-        }
+        let bytes = self.phys_to_virt(reg.byte_range());
         self.mark_used(bytes.clone());
         bytes
     }
 
     /// Maps a byte range to a [MemRef]
-    fn mem_for_bytes(&self, mut bytes: Range<u16>) -> MemRef {
+    fn mem_for_bytes(&self, bytes: Range<u16>) -> MemRef {
         debug_assert!(self.is_mem);
-        bytes.start += self.tls_offset;
-        bytes.end += self.tls_offset;
+        debug_assert!(self.high_range.is_empty());
         self.mark_used(bytes.clone());
-        MemRef::from_byte_range(bytes).unwrap()
+        MemRef::from_byte_range(self.virt_to_phys(bytes)).unwrap()
     }
 
     /// Maps a byte range to a [Src]
@@ -325,6 +369,7 @@ impl RegAlignConstraint {
     }
 
     fn for_align(mul: u8, offset: u8) -> Self {
+        debug_assert!(offset < mul);
         let mask = match mul {
             1 => 0xff,
             2 => 0x55 << offset,
@@ -520,6 +565,9 @@ struct SSAAffinity {
 
     /// Preferred register, in bytes, or u16::MAX
     reg_byte: u16,
+
+    /// Fixed bytes that interfere with this SSA
+    fixed_interf: BitSet<usize>,
 }
 
 impl Default for SSAAffinity {
@@ -529,13 +577,14 @@ impl Default for SSAAffinity {
 }
 
 impl SSAAffinity {
-    const fn new() -> SSAAffinity {
+    fn new() -> SSAAffinity {
         SSAAffinity {
             align_cost: [0_u8; 8],
             vec_repr: None,
             vec_offset: 0,
             vec_size: 0,
             reg_byte: u16::MAX,
+            fixed_interf: BitSet::new(),
         }
     }
 
@@ -552,6 +601,15 @@ impl SSAAffinity {
     #[inline]
     fn align_cost(&self, b: u16) -> u8 {
         self.align_cost[usize::from(b % 8)]
+    }
+
+    fn interferes_with_fixed(&self, bytes: Range<u16>) -> bool {
+        self.fixed_interf
+            .any_set_in_range(bytes.start.into()..bytes.end.into())
+    }
+
+    fn fixed_cost(&self, bytes: Range<u16>) -> u8 {
+        self.interferes_with_fixed(bytes) as u8
     }
 
     fn reg_byte(&self) -> Option<u16> {
@@ -633,7 +691,7 @@ impl SSAVecRepr {
     }
 
     fn set_affinity(&self, byte: u8, ssa: &SSAValue, a: &mut SSAAffinity) {
-        a.add_align(RegAlignConstraint::for_align(self.size.min(8), byte));
+        a.add_align(RegAlignConstraint::for_align(self.size.min(8), byte % 8));
 
         let repr = self.repr.as_ref().unwrap();
         if self.comps > 1 && a.vec_size == 0 {
@@ -654,12 +712,18 @@ struct AffinityMapBuilder<'a> {
     arena: &'a Arena,
     phi_map: &'a PhiMap,
     ssa_affinities: SSAValueIndexedVec<SSAAffinity>,
-    phi_webs: UnionFind<SSAValue, FxBuildHasher>,
     def_order: SSAValueIndexedVec<u32>,
+    has_fixed_ssa: bool,
+    has_clobber: bool,
 }
 
 impl AffinityMapBuilder<'_> {
-    fn add_instr(&mut self, bl: &BlockLiveness, instr: &Instr) {
+    fn add_instr(
+        &mut self,
+        bl: &BlockLiveness,
+        instr: &Instr,
+        phi_webs: &mut UnionFind<SSAValue, FxBuildHasher>,
+    ) {
         let def_order = &mut self.def_order;
         match &instr.op {
             Op::MkVecV2I16(op) => {
@@ -711,7 +775,7 @@ impl AffinityMapBuilder<'_> {
                             if bl.is_live_out(&src_ssa) {
                                 continue;
                             }
-                            self.phi_webs.union(*dst_ssa, *src_ssa);
+                            phi_webs.union(*dst_ssa, *src_ssa);
                         }
                     }
                 }
@@ -724,10 +788,15 @@ impl AffinityMapBuilder<'_> {
                         for (ssa, bytes) in vec.iter_zip_bytes(bytes) {
                             self.ssa_affinities[ssa].reg_byte = bytes.start;
                         }
+                        self.has_fixed_ssa = true;
                     }
                 }
             }
             _ => {
+                if self.arena.is_reg() {
+                    self.has_clobber |=
+                        !instr_clobbered_regs(self.model, &instr.op).is_empty();
+                }
                 for src in instr.srcs() {
                     let SrcRef::SSA(vec) = &src.src_ref else {
                         continue;
@@ -741,6 +810,7 @@ impl AffinityMapBuilder<'_> {
                             for (ssa, bytes) in vec.iter_zip_bytes(bytes) {
                                 self.ssa_affinities[ssa].reg_byte = bytes.start;
                             }
+                            self.has_fixed_ssa = true;
                         }
                     }
 
@@ -765,6 +835,118 @@ impl AffinityMapBuilder<'_> {
             }
         }
     }
+
+    /// Record interference between clobbers and live SSAs.
+    ///
+    /// Some fixed SSAs are doomed by clobbers, if that happens we can remove
+    /// the hint.
+    fn gather_clobber_interference(
+        &mut self,
+        f: &Function,
+        arena: &Arena,
+        live: &Liveness,
+    ) {
+        if !self.has_clobber {
+            return;
+        }
+        // Ignore fixed SSAs that interfere with clobbered ranges, it's always
+        // better to define them outside of the clobber range and then copy them
+        // just before use
+        for (bi, block) in f.blocks.iter().enumerate() {
+            let bl = live.block(bi);
+
+            bl.iter_live(f, block, |_, instr, live| {
+                let mut clobbered = BitSet::new();
+                for reg in instr_clobbered_regs(self.model, &instr.op) {
+                    let bytes = arena.reg_to_bytes(&reg);
+                    clobbered.set_range(bytes.start.into()..bytes.end.into());
+                }
+                if clobbered.is_empty() {
+                    return;
+                }
+                for ssa in live.iter() {
+                    let a = &mut self.ssa_affinities[ssa];
+
+                    // All live values will be overwritten by clobbers
+                    a.fixed_interf |= clobbered.s(..);
+
+                    // Remove fixed src/dst for live SSAs that interfere with
+                    // the clobber
+                    if let Some(reg) = a.reg_byte() {
+                        let reg = usize::from(reg);
+                        let bytes = reg..reg + usize::from(ssa.bytes());
+                        if clobbered.any_set_in_range(bytes) {
+                            a.reg_byte = u16::MAX;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Propagate fixed byte hints through phi webs
+    /// TODO: iterate the Phi union-find directly
+    fn propagate_phi_web_fixed(
+        &mut self,
+        phi_webs: &SSAValueIndexedVec<Option<SSAValue>>,
+        ssa_count: u32,
+    ) {
+        // Build a map of phi_representative -> fixed_reg
+        let mut web_reg: FxHashMap<SSAValue, u16> = Default::default();
+        for idx in 0..ssa_count {
+            if let Some(repr) = phi_webs[idx] {
+                if let Some(b) = self.ssa_affinities.get_by_idx(idx).reg_byte()
+                {
+                    web_reg.entry(repr).or_insert(b);
+                }
+            }
+        }
+
+        // Propagate the fixed reg into every phi
+        for idx in 0..ssa_count {
+            if let Some(repr) = phi_webs[idx] {
+                if let Some(&rb) = web_reg.get(&repr) {
+                    let a = self.ssa_affinities.get_mut_by_idx(idx);
+                    if a.reg_byte().is_none() {
+                        a.reg_byte = rb;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Record interference between fixed regs and other live SSAs
+    ///
+    /// This helps fixed registers find an empty spot when they are defined
+    fn gather_fixed_reg_interference(&mut self, f: &Function, live: &Liveness) {
+        let affinities = &mut self.ssa_affinities;
+
+        // In SSA form two SSAs interfere only if one is live while the other
+        // one is defined.  We only care about values live while the fixed SSA
+        // is defined, the other direction is covered by `displaced_bytes`
+        for (bi, block) in f.blocks.iter().enumerate() {
+            let bl = live.block(bi);
+
+            bl.iter_live(f, block, |_, instr, live| {
+                let mut interfered = BitSet::new();
+                // Check each non-dead definition for interference with fixed,
+                // non-doomed SSAs
+                for ssa in instr.iter_ssa_defs() {
+                    if let Some(reg) = affinities[ssa].reg_byte() {
+                        let reg = usize::from(reg);
+                        let range = reg..(reg + usize::from(ssa.bytes()));
+                        interfered.set_range(range.clone());
+                    }
+                }
+
+                if !interfered.is_empty() {
+                    for ssa in live.iter() {
+                        affinities[ssa].fixed_interf |= interfered.s(..);
+                    }
+                }
+            });
+        }
+    }
 }
 
 struct AffinityMap {
@@ -773,28 +955,31 @@ struct AffinityMap {
 }
 
 impl AffinityMap {
-    fn for_shader(
-        s: &Shader,
+    fn for_function(
+        f: &Function,
+        model: &dyn Model,
         arena: &Arena,
         live: &Liveness,
         phi_map: &PhiMap,
     ) -> AffinityMap {
-        let ssa_count = s.ssa_alloc.count();
+        let ssa_count = f.ssa_alloc.count();
+        let mut phi_uf = UnionFind::new();
         let mut b = AffinityMapBuilder {
-            model: s.model,
+            model,
             arena,
             phi_map,
             ssa_affinities: SSAValueIndexedVec::with_count(ssa_count),
-            phi_webs: UnionFind::new(),
             def_order: SSAValueIndexedVec::with_count(ssa_count),
+            has_fixed_ssa: false,
+            has_clobber: false,
         };
 
         let mut def_idx = (1_u32..).into_iter();
-        for (bi, block) in s.blocks.iter().enumerate() {
+        for (bi, block) in f.blocks.iter().enumerate() {
             let bl = live.block(bi);
 
             for instr in &block.instrs {
-                b.add_instr(bl, instr);
+                b.add_instr(bl, instr, &mut phi_uf);
 
                 for ssa in instr.iter_ssa_defs() {
                     b.def_order[ssa] = def_idx.next().unwrap();
@@ -804,10 +989,18 @@ impl AffinityMap {
 
         // Flatten the UnionFind to an SSAValueIndexedVec for efficiency
         let mut phi_webs: SSAValueIndexedVec<Option<SSAValue>> =
-            SSAValueIndexedVec::with_count(s.ssa_alloc.count());
-        for (k, v) in b.phi_webs.into_iter() {
+            SSAValueIndexedVec::with_count(f.ssa_alloc.count());
+        for (k, v) in phi_uf.into_iter() {
             debug_assert_eq!(k.bits(), v.bits());
             phi_webs[k] = Some(v);
+        }
+
+        // Heavy optimization steps that iterate all live values multiple times,
+        // only run them when they're useful
+        if arena.is_reg() && (b.has_fixed_ssa || b.has_clobber) {
+            b.gather_clobber_interference(f, arena, live);
+            b.propagate_phi_web_fixed(&mut phi_webs, ssa_count);
+            b.gather_fixed_reg_interference(f, live)
         }
 
         AffinityMap {
@@ -830,6 +1023,14 @@ impl AffinityMap {
             let a = self.get_ssa(*ssa);
             cost = cost.saturating_add(a.align_cost(b));
             b += u16::from(ssa.bytes());
+        }
+        cost
+    }
+
+    fn fixed_cost(&self, vec: &SSARef, bytes: Range<u16>) -> u8 {
+        let mut cost = 0;
+        for (ssa, bytes) in vec.iter_zip_bytes(bytes) {
+            cost += self.get_ssa(*ssa).fixed_cost(bytes.clone());
         }
         cost
     }
@@ -857,7 +1058,6 @@ struct WrapOnceCounter {
 impl WrapOnceCounter {
     fn new(mut start: usize, limit: usize) -> WrapOnceCounter {
         if start >= limit {
-            assert!(start == limit);
             start = 0;
         }
         WrapOnceCounter {
@@ -991,20 +1191,23 @@ impl LocalRegAlloc<'_> {
         self.idx_bytes[idx] = bytes;
     }
 
-    fn assign_idx_bytes(&mut self, idx: u32, bytes: Range<u16>) {
-        let bytes_usize = bytes.start.into()..bytes.end.into();
-        debug_assert!(self.used.all_unset_in_range(bytes_usize.clone()));
-
-        if let Some(repr) = self.affinities.phi_webs[idx] {
+    fn set_idx_phi_bytes(&mut self, ssa_idx: u32, bytes: Range<u16>) {
+        if let Some(repr) = self.affinities.phi_webs[ssa_idx] {
             debug_assert!(bytes.len() == usize::from(repr.bytes()));
             self.phi_web_bytes.insert(repr, bytes.clone());
         }
+    }
+
+    fn assign_idx_bytes(&mut self, idx: u32, bytes: Range<u16>) {
+        let bytes_usize = bytes.start.into()..bytes.end.into();
+        debug_assert!(self.used.all_unset_in_range(bytes_usize.clone()));
 
         self.used.set_range(bytes_usize);
         for b in bytes.clone() {
             self.byte_idx[usize::from(b)] = idx;
         }
 
+        self.set_idx_phi_bytes(idx, bytes.clone());
         self.set_idx_bytes(idx, bytes);
     }
 
@@ -1175,7 +1378,7 @@ impl LocalRegAlloc<'_> {
         align: RegAlignConstraint,
         cost_fn: impl Fn(u16) -> u8,
     ) -> Option<u16> {
-        let mut best = (u16::MAX, u8::MAX);
+        let mut best = None;
 
         // First, loop through unused registers in the hopes that one of them
         // ends up having cost 0
@@ -1210,8 +1413,9 @@ impl LocalRegAlloc<'_> {
             let c = cost_fn(b);
             if c == 0 {
                 return Some(b);
-            } else if c < best.1 {
-                best = (b, c);
+            }
+            if best.map(|(_, cost)| c < cost).unwrap_or(true) {
+                best = Some((b, c));
             }
         }
 
@@ -1244,16 +1448,31 @@ impl LocalRegAlloc<'_> {
             }
 
             let c = cost_fn(b);
-            if c < best.1 {
-                best = (b, c);
+            if best.map(|(_, cost)| c < cost).unwrap_or(true) {
+                best = Some((b, c));
             }
         }
 
-        if best.0 == u16::MAX {
-            None
-        } else {
-            Some(best.0)
-        }
+        best.map(|(b, _)| b)
+    }
+
+    fn used_bytes(&self, bytes: Range<u16>) -> u8 {
+        self.used
+            .count_set_in_range(bytes.start.into()..bytes.end.into())
+            .try_into()
+            .unwrap_or(u8::MAX)
+    }
+
+    fn displaced_bytes(
+        &self,
+        src_bytes: &BitSet<usize>,
+        bytes: Range<u16>,
+    ) -> u8 {
+        let displace_used = self.used_bytes(bytes.clone());
+        let bytes = bytes.start.into()..bytes.end.into();
+        let displace_src = src_bytes.count_set_in_range(bytes.clone());
+
+        displace_used.saturating_add(displace_src.try_into().unwrap_or(u8::MAX))
     }
 
     fn choose_bytes(
@@ -1272,9 +1491,14 @@ impl LocalRegAlloc<'_> {
         b..(b + u16::from(bytes))
     }
 
-    fn choose_aligned_bytes(&self, p: &PinnedByteSet, bytes: u8) -> Range<u16> {
+    fn choose_aligned_bytes(
+        &self,
+        p: &PinnedByteSet,
+        bytes: u8,
+        cost_fn: impl Fn(u16) -> u8,
+    ) -> Range<u16> {
         let align = RegAlignConstraint::for_align(bytes, 0);
-        self.choose_bytes(p, bytes, align, |_| 0)
+        self.choose_bytes(p, bytes, align, cost_fn)
     }
 
     fn choose_ssa_ref_bytes(
@@ -1299,7 +1523,15 @@ impl LocalRegAlloc<'_> {
             let a = &self.affinities.get_ssa(ssa);
 
             // Include the alignment cost in the cost function
-            let cost_fn = |b: u16| cost_fn(b).saturating_add(a.align_cost(b));
+            let cost_fn = |b: u16| {
+                cost_fn(b).saturating_add(
+                    a.align_cost(b).saturating_mul(a.vec_size.max(1)),
+                )
+            };
+
+            let fixed_cost = |b: u16| {
+                a.interferes_with_fixed(b..(b + u16::from(ssa.bytes()))) as u8
+            };
 
             if a.vec_size > 0 {
                 // We have a vector use. Try to find a "nice" allocation
@@ -1315,10 +1547,14 @@ impl LocalRegAlloc<'_> {
                             bytes.clone(),
                             align,
                         ) && self.bytes_are_unused(bytes.clone())
+                            && !a.interferes_with_fixed(bytes.clone())
                         {
                             return bytes;
                         }
                     }
+
+                    let cost_fn =
+                        |b: u16| cost_fn(b).saturating_add(fixed_cost(b));
 
                     // Fall back to the default allocation
                     self.choose_bytes(p, ssa.bytes(), align, cost_fn)
@@ -1333,14 +1569,15 @@ impl LocalRegAlloc<'_> {
                         };
 
                         let end = start + u16::from(a.vec_size);
-                        if end > self.arena.limit() {
+                        if end > self.arena.limit()
+                            || !self.arena.is_contiguous(start..end)
+                        {
                             return a.vec_size;
                         }
 
-                        self.used
-                            .count_set_in_range(start.into()..end.into())
-                            .try_into()
-                            .unwrap_or(u8::MAX)
+                        let used_cost = self.used_bytes(start..end);
+                        let fixed_cost = a.fixed_cost(start..end);
+                        used_cost.saturating_add(fixed_cost)
                     };
 
                     let bytes = self.choose_bytes(p, ssa.bytes(), align, |b| {
@@ -1358,6 +1595,7 @@ impl LocalRegAlloc<'_> {
                 }
             } else {
                 // No vector use
+                let cost_fn = |b: u16| cost_fn(b).saturating_add(fixed_cost(b));
                 self.choose_bytes(p, ssa.bytes(), align, cost_fn)
             }
         } else {
@@ -1366,7 +1604,12 @@ impl LocalRegAlloc<'_> {
             // or it'll get split up.  The chances of two vectors being combined
             // into one where everything still aligns is pretty low.
             self.choose_bytes(p, vec.bytes(), align, |b| {
-                cost_fn(b).saturating_add(self.affinities.align_cost(vec, b))
+                let bytes = b..(b + u16::from(vec.bytes()));
+                let fixed_cost = self.affinities.fixed_cost(vec, bytes);
+
+                cost_fn(b)
+                    .saturating_add(self.affinities.align_cost(vec, b))
+                    .saturating_add(fixed_cost)
             })
         }
     }
@@ -1406,10 +1649,22 @@ impl LocalRegAlloc<'_> {
         let bytes = vec.bytes();
         self.choose_ssa_ref_bytes(p, vec, align, |b| {
             let bytes = b..(b + u16::from(bytes));
-            src_bytes
-                .count_set_in_range(bytes.start.into()..bytes.end.into())
-                .try_into()
-                .unwrap_or(u8::MAX)
+
+            let mut cost = 0;
+            for (ssa, bytes) in vec.iter_zip_bytes(bytes) {
+                // If this SSA is already in the right place, it's free
+                if self.ssa_bytes(ssa).start == bytes.start {
+                    continue;
+                }
+
+                // One to move this SSA into place
+                cost += 1;
+
+                // One more if we have to move something else out
+                cost += self.displaced_bytes(src_bytes, bytes).min(1);
+            }
+
+            cost
         })
     }
 
@@ -1418,6 +1673,7 @@ impl LocalRegAlloc<'_> {
         vec: &SSARef,
         bytes: u8,
         align: RegAlignConstraint,
+        src_bytes: &BitSet<usize>,
     ) -> Range<u16> {
         let ssa_bytes = vec.bytes();
         let p = &self.pinned_out;
@@ -1436,14 +1692,13 @@ impl LocalRegAlloc<'_> {
             self.choose_ssa_ref_bytes(p, vec, align, |b| {
                 let bytes = aligned_u16_range(b, bytes.into());
                 debug_assert!(b + u16::from(ssa_bytes) <= bytes.end);
-                self.used
-                    .count_set_in_range(bytes.start.into()..bytes.end.into())
-                    .try_into()
-                    .unwrap_or(u8::MAX)
+                self.displaced_bytes(src_bytes, bytes)
             })
         } else {
             debug_assert_eq!(ssa_bytes, bytes);
-            self.choose_ssa_ref_bytes(p, vec, align, |_| 0)
+            self.choose_ssa_ref_bytes(p, vec, align, |b| {
+                self.displaced_bytes(src_bytes, b..(b + u16::from(bytes)))
+            })
         }
     }
 
@@ -1479,6 +1734,8 @@ impl LocalRegAlloc<'_> {
         }
 
         let mut src_bytes = BitSet::new();
+        let mut dst_bytes = BitSet::new();
+        let mut src_bytes_live_after = BitSet::new();
         let mut evicted = VecDeque::new();
         let mut srcs_dsts: Vec<SrcDst> = Vec::new();
         for (i, src) in instr.srcs().iter().enumerate() {
@@ -1521,11 +1778,15 @@ impl LocalRegAlloc<'_> {
                 // ensure we copy it back into place.
                 let mut is_killed = true;
                 for ssa in vec {
+                    let ssa_bytes = self.ssa_bytes(ssa);
+
                     if bl.is_live_after_ip(ssa, ip) {
                         is_killed = false;
+                        src_bytes_live_after.set_range(
+                            ssa_bytes.start.into()..ssa_bytes.end.into(),
+                        );
                     }
 
-                    let ssa_bytes = self.ssa_bytes(ssa);
                     src_bytes.set_range(
                         ssa_bytes.start.into()..ssa_bytes.end.into(),
                     );
@@ -1630,6 +1891,7 @@ impl LocalRegAlloc<'_> {
                     &src_dst.vec,
                     src_dst.bytes,
                     src_dst.align,
+                    &src_bytes_live_after,
                 )
             };
             debug_assert_eq!(ssa_bytes.len(), usize::from(src_dst.vec.bytes()));
@@ -1727,14 +1989,7 @@ impl LocalRegAlloc<'_> {
                         src.swizzle = swz
                             .swizzle(src.swizzle)
                             .expect("8 and 16-bit sources have to swizzle");
-
-                        // If all the SSA values read by this source are killed,
-                        // mark this as the last use.  Only do this if the SSA
-                        // values in question consume whole registers because
-                        // the hardware's last-use concept is per-register, not
-                        // per-byte.
-                        let whole_regs = src_dst.vec[0].bits() == 32;
-                        src.last_use = src_dst.is_killed && whole_regs;
+                        src.last_use = false;
                     } else {
                         assert_eq!(src.swizzle, ra_src.swizzle);
                         instr.srcs_mut()[i].src_ref = ra_src.src_ref;
@@ -1743,6 +1998,8 @@ impl LocalRegAlloc<'_> {
             } else {
                 debug_assert!(src_dst.mask.is_power_of_two());
                 let i = usize::try_from(src_dst.mask.trailing_zeros()).unwrap();
+
+                dst_bytes.set_range(ra_bytes.start.into()..ra_bytes.end.into());
 
                 if self.model.op_dst_is_staging_reg(&instr.op) {
                     // Staging registers respect lanes.  We just widened the
@@ -1767,8 +2024,12 @@ impl LocalRegAlloc<'_> {
                 idx_bytes
             } else {
                 let nr_bytes = e.bytes.len().try_into().unwrap();
-                let bytes =
-                    self.choose_aligned_bytes(&self.pinned_in_out, nr_bytes);
+                let cost_fn = |b| self.used_bytes(b..(b + u16::from(nr_bytes)));
+                let bytes = self.choose_aligned_bytes(
+                    &self.pinned_in_out,
+                    nr_bytes,
+                    cost_fn,
+                );
 
                 // Evict anything that might happen to be in dst_bytes
                 for b in bytes.clone() {
@@ -1796,6 +2057,32 @@ impl LocalRegAlloc<'_> {
                 self.arena.dst_for_bytes(dst_bytes),
                 self.arena.src_for_bytes(e.bytes),
             );
+        }
+
+        // Set last_use on killed srcs that share no other values within their
+        // registers, dsts don't count as their regs must already be free.
+        for src_dst in srcs_dsts.iter() {
+            if !src_dst.is_src || !src_dst.is_killed {
+                continue;
+            }
+
+            let mut mask = src_dst.mask;
+            while mask != 0 {
+                let i = mask.trailing_zeros();
+                mask &= !(1 << i);
+
+                let src = &mut instr.srcs_mut()[i as usize];
+                let SrcRef::Reg(reg) = &src.src_ref else {
+                    continue;
+                };
+                let regs = reg.reg_range();
+                let bytes =
+                    self.arena.phys_to_virt(regs.start * 4..regs.end * 4);
+                let other_uses = bytes
+                    .map(usize::from)
+                    .any(|b| self.used.contains(b) && !dst_bytes.contains(b));
+                src.last_use = !other_uses;
+            }
         }
 
         // Clean up by unpinning everything
@@ -2022,13 +2309,15 @@ impl GlobalRegAlloc<'_> {
         src_bytes: &BitSet<usize>,
     ) -> Range<u16> {
         let p = &self.pinned;
+        let align = RegAlignConstraint::for_align(bytes, 0);
+
         if let Some(prefer) = prefer {
             if p.bytes_are_unpinned(prefer.clone()) {
+                debug_assert!(align.satisfied(prefer.start.into()));
                 return prefer;
             }
         }
 
-        let align = RegAlignConstraint::for_align(bytes, 0);
         let b = self.local.find_unpinned_bytes(p, bytes, align, |b| {
             let bytes = b..(b + u16::from(bytes));
             let bytes = bytes.start.into()..bytes.end.into();
@@ -2270,12 +2559,16 @@ impl GlobalRegAlloc<'_> {
                 }
 
                 let src_vec = op.src.src_ref.as_ssa();
-                let src_bytes = src_vec
-                    .and_then(|vec| self.local.ssa_ref_bytes(vec))
-                    .map(|bytes| swizzle_byte_range(bytes, op.src.swizzle));
+                let prefer_bytes = match src_vec {
+                    Some(src_vec) => self
+                        .local
+                        .ssa_ref_bytes(src_vec)
+                        .map(|bytes| swizzle_byte_range(bytes, op.src.swizzle)),
+                    None => self.local.affinities.reg_bytes(dst_vec),
+                };
                 let dst_bytes = self.choose_live_out_bytes(
                     chunk_bytes,
-                    src_bytes,
+                    prefer_bytes,
                     &all_src_bytes,
                 );
 
@@ -2300,8 +2593,10 @@ impl GlobalRegAlloc<'_> {
                             op.src.clone().word(i.try_into().unwrap()),
                         );
                     }
-                    let old = live_out.insert(dst_ssa.idx(), dst_bytes);
+                    let old = live_out.insert(dst_ssa.idx(), dst_bytes.clone());
                     assert!(old.is_none());
+                    // Record the bytes as a hint for phi webs
+                    self.local.set_idx_phi_bytes(dst_ssa.idx(), dst_bytes);
                 }
 
                 false
@@ -2447,17 +2742,23 @@ impl GlobalRegAlloc<'_> {
     }
 }
 
-fn alloc_regs(s: &mut Shader, arena: &Arena, live: Liveness) {
-    let phi_map = PhiMap::for_shader(s);
-    let affinities = AffinityMap::for_shader(s, &arena, &live, &phi_map);
+fn alloc_regs(
+    f: &mut Function,
+    model: &dyn Model,
+    arena: &Arena,
+    live: Liveness,
+) {
+    let phi_map = PhiMap::for_function(f);
+    let affinities =
+        AffinityMap::for_function(f, model, arena, &live, &phi_map);
 
-    let mut ra = GlobalRegAlloc::new(s.model, arena, &affinities);
-    ra.live_out.resize_with(s.blocks.len(), Default::default);
-    for bi in 0..s.blocks.len() {
+    let mut ra = GlobalRegAlloc::new(model, arena, &affinities);
+    ra.live_out.resize_with(f.blocks.len(), Default::default);
+    for bi in 0..f.blocks.len() {
         ra.alloc_regs_block(
-            &mut s.blocks,
+            &mut f.blocks,
             &live,
-            &mut s.ssa_alloc,
+            &mut f.ssa_alloc,
             bi,
             &phi_map,
         );
@@ -2503,9 +2804,11 @@ impl Shader<'_> {
     ///
     /// This is less heavyhanded than a full CSSA lowering.
     fn lower_repeated_phi_srcs(&mut self) {
+        let model = self.model;
+        let f = self.entrypoint_mut();
         let mut seen = BitSet::new();
-        for block in &mut self.blocks {
-            let mut b = SSAInstrBuilder::new(self.model, &mut self.ssa_alloc);
+        for block in &mut f.blocks {
+            let mut b = SSAInstrBuilder::new(model, &mut f.ssa_alloc);
             for op in block.iter_phi_srcs_mut() {
                 let SrcRef::SSA(vec) = &mut op.src.src_ref else {
                     continue;
@@ -2530,7 +2833,6 @@ impl Shader<'_> {
     /// for blend shaders where we want to keep everything inside the first 16
     /// registers but most of the preloads live in R48..64.
     fn prop_oob_reg_in(&mut self, arena: &Arena) {
-        let model = self.model;
         let mut map = SSARegMap::new();
         self.map_instrs(|mut instr, _| {
             if let Op::RegIn(op) = &instr.op {
@@ -2558,7 +2860,8 @@ impl Shader<'_> {
                     let swz = Swizzle::from(reg.range)
                         .swizzle(src.swizzle)
                         .expect("16-bit and smaller sources have to swizzle");
-                    if !model.op_src_supports_swizzle(&instr.op, src, swz) {
+                    if !self.model.op_src_supports_swizzle(&instr.op, src, swz)
+                    {
                         continue;
                     }
 
@@ -2572,33 +2875,38 @@ impl Shader<'_> {
     }
 
     pub fn assign_registers(&mut self) {
+        let model = self.model;
+
+        // We only support one function per shader (the entrypoint) right now. This needs to be
+        // revisted when function call support is introduced.
+        assert_eq!(self.functions.len(), 1);
         pass!(self.lower_repeated_phi_srcs());
 
-        if self.info.is_blend {
-            let arena = Arena::new_blend(self.model);
+        if self.info.stage == ShaderStage::Blend {
+            let arena = Arena::new_blend(model);
 
             pass!(self.prop_oob_reg_in(&arena));
 
-            let live = Liveness::for_shader(self);
+            let live = Liveness::for_function(self.entrypoint(), model);
             assert!(
                 live.max_live_bytes().reg <= u32::from(arena.limit()),
                 "Blend shaders cannot spill"
             );
 
             self.run_pass("allocating registers", |s| {
-                alloc_regs(s, &arena, live);
+                alloc_regs(s.entrypoint_mut(), self.model, &arena, live);
             });
-            self.info.registers_used = arena.regs_used();
+            self.info.registers_used = arena.regs_used(self.model);
             return;
         }
 
         let mut reg_limit: u16 = if DEBUG.contains(DebugFlags::SPILL) {
             16 * 4
         } else {
-            u16::from(self.model.max_reg_count()) * 4
+            u16::from(model.max_reg_count()) * 4
         };
 
-        let mut live = Liveness::for_shader(self);
+        let mut live = Liveness::for_function(self.entrypoint(), model);
         let max_live = live.max_live_bytes();
         assert_eq!(max_live.mem, 0);
         if max_live.reg > u32::from(reg_limit) {
@@ -2606,7 +2914,8 @@ impl Shader<'_> {
             // parallel copying memory
             reg_limit -= 8;
 
-            self.spill_values(live, reg_limit.into());
+            self.entrypoint_mut()
+                .spill_values(model, live, reg_limit.into());
             if DEBUG.contains(DebugFlags::PRINT) {
                 eprintln!("Kraid shader after spill_values:\n{self}");
             }
@@ -2615,7 +2924,7 @@ impl Shader<'_> {
             pass!(self.repair_ssa());
             pass!(self.opt_dce());
 
-            live = Liveness::for_shader(self)
+            live = Liveness::for_function(self.entrypoint(), model)
         }
 
         let max_live = live.max_live_bytes();
@@ -2626,23 +2935,21 @@ impl Shader<'_> {
         );
 
         if max_live.mem > 0 {
-            let mem_arena = Arena::new_mem(
-                self.model,
-                self.info.tls_size.try_into().unwrap(),
-            );
+            let mem_arena =
+                Arena::new_mem(model, self.info.tls_size.try_into().unwrap());
             self.run_pass("allocating spills", |s| {
-                alloc_regs(s, &mem_arena, live);
+                alloc_regs(s.entrypoint_mut(), model, &mem_arena, live);
             });
             self.info.tls_size = mem_arena.bytes_used().into();
 
-            live = Liveness::for_shader(self)
+            live = Liveness::for_function(self.entrypoint(), model)
         }
 
         let live_reg_bytes = max_live.reg.try_into().unwrap();
-        let reg_arena = Arena::new_reg(self.model, live_reg_bytes);
+        let reg_arena = Arena::new_reg(model, live_reg_bytes);
         self.run_pass("allocating registers", |s| {
-            alloc_regs(s, &reg_arena, live);
+            alloc_regs(s.entrypoint_mut(), model, &reg_arena, live);
         });
-        self.info.registers_used = reg_arena.regs_used();
+        self.info.registers_used = reg_arena.regs_used(model);
     }
 }

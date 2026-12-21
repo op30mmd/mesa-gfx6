@@ -223,6 +223,7 @@ lower_alu_instr_width(nir_builder *b, nir_instr *instr, void *_data)
    case name##2:                           \
    case name##3:                           \
    case name##4:                           \
+   case name##5:                           \
    case name##8:                           \
    case name##16:                          \
       return lower_reduction(alu, chan, merge, b, true);
@@ -235,6 +236,8 @@ lower_alu_instr_width(nir_builder *b, nir_instr *instr, void *_data)
    case nir_op_vec3:
    case nir_op_vec2:
    case nir_op_cube_amd:
+   case nir_op_uadd_with_carry_out:
+   case nir_op_usub_with_borrow_out:
       /* We don't need to scalarize these ops, they're the ones generated to
        * group up outputs into a value that can be SSAed.
        */
@@ -269,59 +272,6 @@ lower_alu_instr_width(nir_builder *b, nir_instr *instr, void *_data)
       return nir_vec2(b,
                       nir_f2f32(b, nir_channel(b, unpacked, 0)),
                       nir_f2f32(b, nir_channel(b, unpacked, 1)));
-   }
-
-   case nir_op_pack_uvec2_to_uint: {
-      assert(b->shader->options->lower_pack_snorm_2x16 ||
-             b->shader->options->lower_pack_unorm_2x16);
-
-      nir_def *word = nir_extract_u16(b, nir_ssa_for_alu_src(b, alu, 0),
-                                      nir_imm_int(b, 0));
-      return nir_ior(b, nir_ishl(b, nir_channel(b, word, 1), nir_imm_int(b, 16)),
-                     nir_channel(b, word, 0));
-   }
-
-   case nir_op_pack_uvec4_to_uint: {
-      assert(b->shader->options->lower_pack_snorm_4x8 ||
-             b->shader->options->lower_pack_unorm_4x8);
-
-      if (b->shader->options->has_pack_32_4x8)
-         return nir_pack_32_4x8(b, nir_u2u8(b, nir_ssa_for_alu_src(b, alu, 0)));
-
-      nir_def *byte = nir_extract_u8(b, nir_ssa_for_alu_src(b, alu, 0),
-                                     nir_imm_int(b, 0));
-      return nir_ior(b, nir_ior(b, nir_ishl(b, nir_channel(b, byte, 3), nir_imm_int(b, 24)), nir_ishl(b, nir_channel(b, byte, 2), nir_imm_int(b, 16))),
-                     nir_ior(b, nir_ishl(b, nir_channel(b, byte, 1), nir_imm_int(b, 8)),
-                             nir_channel(b, byte, 0)));
-   }
-
-   case nir_op_fdph: {
-      nir_def *src0_vec = nir_ssa_for_alu_src(b, alu, 0);
-      nir_def *src1_vec = nir_ssa_for_alu_src(b, alu, 1);
-
-      /* Only use reverse order for imprecise fdph, see explanation in lower_fdot. */
-      bool reverse_order = !(b->fp_math_ctrl & nir_fp_exact);
-      if (nir_prefers_fmad(b->shader, alu->def.bit_size)) {
-         nir_def *sum[4];
-         for (unsigned i = 0; i < 3; i++) {
-            int dest = reverse_order ? 3 - i : i;
-            sum[dest] = nir_fmul(b, nir_channel(b, src0_vec, i),
-                                 nir_channel(b, src1_vec, i));
-         }
-         sum[reverse_order ? 0 : 3] = nir_channel(b, src1_vec, 3);
-
-         return nir_fadd(b, nir_fadd(b, nir_fadd(b, sum[0], sum[1]), sum[2]), sum[3]);
-      } else if (reverse_order) {
-         nir_def *sum = nir_channel(b, src1_vec, 3);
-         for (int i = 2; i >= 0; i--)
-            sum = nir_ffma_weak(b, nir_channel(b, src0_vec, i), nir_channel(b, src1_vec, i), sum);
-         return sum;
-      } else {
-         nir_def *sum = nir_fmul(b, nir_channel(b, src0_vec, 0), nir_channel(b, src1_vec, 0));
-         sum = nir_ffma_weak(b, nir_channel(b, src0_vec, 1), nir_channel(b, src1_vec, 1), sum);
-         sum = nir_ffma_weak(b, nir_channel(b, src0_vec, 2), nir_channel(b, src1_vec, 2), sum);
-         return nir_fadd(b, sum, nir_channel(b, src1_vec, 3));
-      }
    }
 
    case nir_op_pack_64_2x32: {
@@ -362,12 +312,14 @@ lower_alu_instr_width(nir_builder *b, nir_instr *instr, void *_data)
    case nir_op_fdot2:
    case nir_op_fdot3:
    case nir_op_fdot4:
+   case nir_op_fdot5:
    case nir_op_fdot8:
    case nir_op_fdot16:
       return lower_fdot(alu, b, false);
    case nir_op_bfdot2:
    case nir_op_bfdot3:
    case nir_op_bfdot4:
+   case nir_op_bfdot5:
    case nir_op_bfdot8:
    case nir_op_bfdot16:
       if (b->shader->options->has_bfdot2_bfadd)

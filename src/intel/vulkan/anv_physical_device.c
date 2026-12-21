@@ -33,9 +33,6 @@
 
 #include "vk_android.h"
 
-static simple_mtx_t physical_budgets_mutex = SIMPLE_MTX_INITIALIZER;
-static struct list_head physical_budgets = {&physical_budgets, &physical_budgets};
-
 static void
 anv_drirc_shader_cb(const void *hash_data,
                     uint32_t hash_size,
@@ -43,8 +40,8 @@ anv_drirc_shader_cb(const void *hash_data,
                     const driOptionValue *value,
                     void *shaderOptionCallbackData)
 {
-   /* Should always be 8 bytes or more. Our compiler prog_data only holds the
-    * first 64bits, so just use that for the hash table.
+   /* Should always be 8 bytes or more. The intel_shader_info source_hash only
+    * holds the first 64bits, so just use that for the hash table.
     */
    assert(hash_size >= 8);
    uint64_t shader_hash = ((uint64_t *)hash_data)[0];
@@ -212,49 +209,6 @@ anv_physical_device_finish_drirc(struct anv_physical_device *device)
    }
 }
 
-static struct anv_memory_budget *
-get_physical_device_budget(int64_t local_major, int64_t local_minor)
-{
-   struct anv_memory_budget *budget = NULL;
-
-   simple_mtx_lock(&physical_budgets_mutex);
-
-   list_for_each_entry(struct anv_memory_budget, b, &physical_budgets, link) {
-      if (b->local_major == local_major &&
-          b->local_minor == local_minor) {
-         budget = b;
-         break;
-      }
-   }
-
-   if (budget == NULL) {
-      budget = calloc(1, sizeof(struct anv_memory_budget));
-      budget->ref_count = 1;
-      budget->local_major = local_major;
-      budget->local_minor = local_minor;
-      list_addtail(&budget->link, &physical_budgets);
-   } else {
-      budget->ref_count++;
-   }
-
-   simple_mtx_unlock(&physical_budgets_mutex);
-
-   return budget;
-}
-
-static void
-release_physical_device_budget(struct anv_memory_budget *budget)
-{
-   simple_mtx_lock(&physical_budgets_mutex);
-
-   if (--budget->ref_count == 0) {
-      list_del(&budget->link);
-      free(budget);
-   }
-
-   simple_mtx_unlock(&physical_budgets_mutex);
-}
-
 /* This is probably far to big but it reflects the max size used for messages
  * in OpenGLs KHR_debug.
  */
@@ -338,7 +292,7 @@ get_device_descriptor_limits(const struct anv_physical_device *device,
       ANV_SURFACE_STATE_SIZE;
    const uint32_t sampler_descriptor_size =
       device->indirect_descriptors ?
-      sizeof(struct anv_sampled_image_descriptor) :
+      sizeof(struct anv_image_descriptor) :
       ANV_SAMPLER_STATE_SIZE;
 
    limits->max_ubos = descriptor_heap_size / buffer_descriptor_size;
@@ -359,14 +313,9 @@ get_device_extensions(const struct anv_physical_device *device,
                       struct vk_device_extension_table *ext)
 {
    const bool rt_enabled = ANV_SUPPORT_RT && device->info.has_ray_tracing;
-   const bool hw_video_encode_supported = device->info.verx10 <= 125;
-
-   const bool video_encode_enabled = hw_video_encode_supported &&
-                                     ANV_DEBUG(VIDEO_ENCODE);
-   const bool video_decode_enabled = ANV_DEBUG(VIDEO_DECODE);
-
-   if (VIDEO_CODEC_H265DEC && video_decode_enabled && !device->has_huc)
-      debug_warn_once("HuC firmware is not loaded, disabling H.265 video decoding");
+   const VkVideoCodecOperationFlagsKHR video_ops = device->video_codec_ops;
+   const bool video_encode_enabled = video_ops & ANV_VIDEO_ENCODE_OPS;
+   const bool video_decode_enabled = video_ops & ANV_VIDEO_DECODE_OPS;
 
    *ext = (struct vk_device_extension_table) {
       .KHR_8bit_storage                      = true,
@@ -393,6 +342,7 @@ get_device_extensions(const struct anv_physical_device *device,
       .KHR_driver_properties                 = true,
       .KHR_dynamic_rendering                 = true,
       .KHR_dynamic_rendering_local_read      = true,
+      .KHR_extended_flags                    = true,
       .KHR_external_fence                    = true,
       .KHR_external_fence_fd                 = true,
       .KHR_external_memory                   = true,
@@ -425,10 +375,12 @@ get_device_extensions(const struct anv_physical_device *device,
       .KHR_maintenance9                      = true,
       .KHR_maintenance10                     = true,
       .KHR_maintenance11                     = true,
+      .KHR_maintenance12                     = true,
       .KHR_map_memory2                       = true,
       .KHR_multiview                         = true,
       .KHR_performance_query =
          device->perf &&
+         device->perf->n_queries > 0 &&
          /* The KHR profiling lock's OA stream and a metrics-library
           * configuration activation (VK_INTEL_performance_query, advertised
           * below when INTEL_USE_METRICS_LIBRARY is set) reprogram the same OA
@@ -492,22 +444,17 @@ get_device_extensions(const struct anv_physical_device *device,
       .KHR_vertex_attribute_divisor          = true,
       .KHR_video_queue                       = video_decode_enabled || video_encode_enabled,
       .KHR_video_decode_queue                = video_decode_enabled,
-      .KHR_video_decode_h264                 = VIDEO_CODEC_H264DEC && video_decode_enabled,
-      .KHR_video_decode_h265                 = VIDEO_CODEC_H265DEC && video_decode_enabled && device->has_huc,
-      .KHR_video_decode_av1                  = device->info.ver >= 12 && VIDEO_CODEC_AV1DEC && video_decode_enabled,
-      .KHR_video_decode_vp9                  = VIDEO_CODEC_VP9DEC && video_decode_enabled,
+      .KHR_video_decode_h264                 = video_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
+      .KHR_video_decode_h265                 = video_ops & VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR,
+      .KHR_video_decode_av1                  = video_ops & VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+      .KHR_video_decode_vp9                  = video_ops & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR,
       .KHR_video_encode_queue                = video_encode_enabled,
-      .KHR_video_encode_h264                 = VIDEO_CODEC_H264ENC && video_encode_enabled,
-      .KHR_video_encode_h265                 = device->info.ver >= 12 && VIDEO_CODEC_H265ENC && video_encode_enabled,
-      .KHR_video_encode_av1                  = device->info.verx10 == 125 && VIDEO_CODEC_AV1ENC && video_encode_enabled,
-      .KHR_video_maintenance1                = (video_decode_enabled &&
-                                               (VIDEO_CODEC_H264DEC || VIDEO_CODEC_H265DEC)) ||
-                                               (video_encode_enabled &&
-                                               (VIDEO_CODEC_H264ENC || VIDEO_CODEC_H265ENC)),
-      .KHR_video_maintenance2                = (video_decode_enabled &&
-                                               (VIDEO_CODEC_H264DEC || VIDEO_CODEC_H265DEC)) ||
-                                               (video_encode_enabled &&
-                                               (VIDEO_CODEC_H264ENC || VIDEO_CODEC_H265ENC)),
+      .KHR_video_encode_h264                 = video_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR,
+      .KHR_video_encode_h265                 = video_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR,
+      .KHR_video_encode_av1                  = video_ops & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR,
+      .KHR_video_encode_intra_refresh        = anv_video_encode_intra_refresh_ops(device) != 0,
+      .KHR_video_maintenance1                = video_decode_enabled || video_encode_enabled,
+      .KHR_video_maintenance2                = video_decode_enabled || video_encode_enabled,
       .KHR_vulkan_memory_model               = true,
       .KHR_workgroup_memory_explicit_layout  = true,
       .KHR_zero_initialize_workgroup_memory  = true,
@@ -559,6 +506,7 @@ get_device_extensions(const struct anv_physical_device *device,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf           = true,
       .EXT_external_memory_host              = device->info.has_userptr_uapi,
+      .EXT_external_semaphore_drm_syncobj    = true,
       .EXT_fragment_shader_interlock         = true,
       .EXT_global_priority                   = device->max_context_priority >=
                                                VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR,
@@ -634,6 +582,7 @@ get_device_extensions(const struct anv_physical_device *device,
       .EXT_texel_buffer_alignment            = true,
       .EXT_tooling_info                      = true,
       .EXT_transform_feedback                = true,
+      .EXT_vertex_address_binding_unrestricted = true,
       .EXT_vertex_attribute_divisor          = true,
       .EXT_vertex_input_dynamic_state        = true,
       .EXT_ycbcr_2plane_444_formats          = true,
@@ -764,7 +713,7 @@ get_features(const struct anv_physical_device *pdevice,
       .shaderBufferInt64Atomics            = true,
       .shaderSharedInt64Atomics            = false,
       .shaderFloat16                       = !pdevice->drirc.debug.no_16bit,
-      .shaderInt8                          = !pdevice->drirc.debug.no_16bit,
+      .shaderInt8                          = true,
 
       .descriptorIndexing                                 = true,
       .shaderInputAttachmentArrayDynamicIndexing          = true,
@@ -1192,6 +1141,9 @@ get_features(const struct anv_physical_device *pdevice,
       /* VK_KHR_video_encode_av1 */
       .videoEncodeAV1 = true,
 
+      /* VK_KHR_video_encode_intra_refresh */
+      .videoEncodeIntraRefresh = true,
+
       /* VK_EXT_image_compression_control */
       .imageCompressionControl = pdevice->expose_compression_control,
 
@@ -1299,6 +1251,9 @@ get_features(const struct anv_physical_device *pdevice,
       /* VK_KHR_maintenance11 */
       .maintenance11 = true,
 
+      /* VK_KHR_maintenance12 */
+      .maintenance12 = true,
+
       /* VK_KHR_device_address_commands */
       .deviceAddressCommands = true,
 
@@ -1317,6 +1272,15 @@ get_features(const struct anv_physical_device *pdevice,
       /* soft fp64 does not support fma */
       .shaderFmaFloat64 = pdevice->info.has_64bit_float &&
                           !INTEL_DEBUG(DEBUG_SOFT64),
+
+      /* VK_KHR_extended_flags */
+      .extendedFlags = true,
+
+      /* VK_EXT_vertex_address_binding_unrestricted */
+      .vertexAddressBindingUnrestricted = true,
+
+      /* VK_EXT_external_semaphore_drm_syncobj */
+      .externalSemaphoreDrmSyncobj = true,
    };
 
    /* The new DOOM and Wolfenstein games require depthBounds without
@@ -1589,6 +1553,9 @@ get_properties(const struct anv_physical_device *pdevice,
 
    const bool has_sparse_or_fake = pdevice->sparse_type != ANV_SPARSE_TYPE_NOT_SUPPORTED;
    const bool sparse_uses_trtt = pdevice->sparse_type == ANV_SPARSE_TYPE_TRTT;
+   const bool sparse_has_non_resident_strict = has_sparse_or_fake &&
+      (pdevice->info.has_lsc || pdevice->sparse_type == ANV_SPARSE_TYPE_FAKE ||
+       pdevice->drirc.features.force_non_resident_strict);
 
    uint64_t sparse_addr_space_size =
       !has_sparse_or_fake ? 0 :
@@ -1750,7 +1717,7 @@ get_properties(const struct anv_physical_device *pdevice,
                                                         pdevice->info.ver < 20,
       .sparseResidencyStandard3DBlockShape = has_sparse_or_fake,
       .sparseResidencyAlignedMipSize = false,
-      .sparseResidencyNonResidentStrict = has_sparse_or_fake,
+      .sparseResidencyNonResidentStrict = sparse_has_non_resident_strict,
 
       /* VK_KHR_cooperative_matrix */
       .cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -1873,6 +1840,11 @@ get_properties(const struct anv_physical_device *pdevice,
       props->rgba4OpaqueBlackSwizzled = true;
       props->resolveSrgbFormatAppliesTransferFunction = true;
       props->resolveSrgbFormatSupportsTransferFunctionControl = true;
+   }
+
+   /* VK_KHR_maintenance12 */
+   {
+      props->maxInputAttachmentIndex = MAX_DESCRIPTOR_SET_INPUT_ATTACHMENTS - 1;
    }
 
    /* VK_KHR_performance_query */
@@ -2439,7 +2411,7 @@ get_properties(const struct anv_physical_device *pdevice,
       props->transformFeedbackDraw = true;
    }
 
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    /* VK_ANDROID_native_buffer */
    {
       props->sharedImage = !!vk_android_get_front_buffer_usage();
@@ -2451,7 +2423,7 @@ get_properties(const struct anv_physical_device *pdevice,
       props->externalFormatResolveChromaOffsetX = VK_CHROMA_LOCATION_MIDPOINT;
       props->externalFormatResolveChromaOffsetY = VK_CHROMA_LOCATION_MIDPOINT;
    }
-#endif /* DETECT_OS_ANDROID */
+#endif /* VK_USE_PLATFORM_ANDROID_KHR */
 
 
    /* VK_MESA_image_alignment_control */
@@ -2804,17 +2776,19 @@ anv_physical_device_free_disk_cache(struct anv_physical_device *device)
 }
 
 static void
-anv_override_engine_counts(int *gc_count, int *g_count, int *c_count, int *v_count, int *blit_count)
+anv_override_engine_counts(struct anv_physical_device *device,
+                           int *gc_count, int *g_count, int *c_count,
+                           int *v_count, int *blit_count)
 {
    int gc_override = -1;
    int g_override = -1;
    int c_override = -1;
    int v_override = -1;
    int blit_override = -1;
-   const char *env_ = os_get_option("ANV_QUEUE_OVERRIDE");
+   const char *env_ = device->drirc.perf.queue_override;
 
    /* Override queues for Android HWUI that expects min 2 queues. */
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    *gc_count = 2;
 #endif
 
@@ -2836,7 +2810,7 @@ anv_override_engine_counts(int *gc_count, int *g_count, int *c_count, int *v_cou
       } else if (strncmp(next, "b=", 2) == 0) {
          blit_override = strtol(next + 2, NULL, 0);
       } else {
-         mesa_logw("Ignoring unsupported ANV_QUEUE_OVERRIDE token: %s", next);
+         mesa_logw("Ignoring unsupported anv_queue_override token: %s", next);
       }
       next = strtok_r(NULL, ",", &save);
    }
@@ -2846,7 +2820,7 @@ anv_override_engine_counts(int *gc_count, int *g_count, int *c_count, int *v_cou
    if (g_override >= 0)
       *g_count = g_override;
    if (*g_count > 0 && *gc_count <= 0 && (gc_override >= 0 || g_override >= 0))
-      mesa_logw("ANV_QUEUE_OVERRIDE: gc=0 with g > 0 violates the "
+      mesa_logw("anv_queue_override: gc=0 with g > 0 violates the "
                 "Vulkan specification");
    if (c_override >= 0)
       *c_count = c_override;
@@ -2854,6 +2828,46 @@ anv_override_engine_counts(int *gc_count, int *g_count, int *c_count, int *v_cou
       *v_count = v_override;
    if (blit_override >= 0)
       *blit_count = blit_override;
+}
+
+static VkVideoCodecOperationFlagsKHR
+anv_physical_device_video_codec_ops(const struct anv_physical_device *pdevice)
+{
+   VkVideoCodecOperationFlagsKHR ops = 0;
+
+   if (ANV_DEBUG(VIDEO_DECODE)) {
+      if (VIDEO_CODEC_H264DEC)
+         ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+      if (VIDEO_CODEC_H265DEC) {
+         if (pdevice->has_huc)
+            ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+         else
+            debug_warn_once("HuC firmware is not loaded, disabling H.265 video decoding");
+      }
+      if (VIDEO_CODEC_AV1DEC && pdevice->info.ver >= 12)
+         ops |= VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+      if (VIDEO_CODEC_VP9DEC)
+         ops |= VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+   }
+
+   /* Video encoding has not been tested above Gfx12.5 */
+   if (ANV_DEBUG(VIDEO_ENCODE) && pdevice->info.verx10 <= 125) {
+      if (VIDEO_CODEC_H264ENC)
+         ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
+      if (VIDEO_CODEC_H265ENC && pdevice->info.ver >= 12)
+         ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+      if (VIDEO_CODEC_AV1ENC && pdevice->info.verx10 == 125)
+         ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+   }
+
+   return ops;
+}
+
+static VkQueueFlags
+anv_video_queue_flags(VkVideoCodecOperationFlagsKHR ops)
+{
+   return ((ops & ANV_VIDEO_DECODE_OPS) ? VK_QUEUE_VIDEO_DECODE_BIT_KHR : 0) |
+          ((ops & ANV_VIDEO_ENCODE_OPS) ? VK_QUEUE_VIDEO_ENCODE_BIT_KHR : 0);
 }
 
 static void
@@ -2897,7 +2911,7 @@ anv_physical_device_init_queue_families(struct anv_physical_device *pdevice)
          blit_count = pdevice->info.engine_class_supported_count[INTEL_ENGINE_CLASS_COPY];
       }
 
-      anv_override_engine_counts(&gc_count, &g_count, &c_count, &v_count, &blit_count);
+      anv_override_engine_counts(pdevice, &gc_count, &g_count, &c_count, &v_count, &blit_count);
 
       enum intel_engine_class compute_class =
          pdevice->info.engine_class_supported_count[INTEL_ENGINE_CLASS_COMPUTE] &&
@@ -2939,7 +2953,9 @@ anv_physical_device_init_queue_families(struct anv_physical_device *pdevice)
             .engine_class = compute_class,
          };
       }
-      if (v_count > 0 && (ANV_DEBUG(VIDEO_DECODE) || ANV_DEBUG(VIDEO_ENCODE))) {
+      const VkVideoCodecOperationFlagsKHR video_ops =
+         anv_physical_device_video_codec_ops(pdevice);
+      if (v_count > 0 && video_ops) {
          /* HEVC support on Gfx9 is only available on VCS0. So limit the number of video queues
           * to the first VCS engine instance.
           *
@@ -2952,12 +2968,10 @@ anv_physical_device_init_queue_families(struct anv_physical_device *pdevice)
           */
          /* TODO: enable protected content on video queue */
          pdevice->queue.families[family_count++] = (struct anv_queue_family) {
-            .queueFlags = (ANV_DEBUG(VIDEO_DECODE) ?
-                           VK_QUEUE_VIDEO_DECODE_BIT_KHR : 0) |
-                          (ANV_DEBUG(VIDEO_ENCODE) ?
-                           VK_QUEUE_VIDEO_ENCODE_BIT_KHR : 0),
+            .queueFlags = anv_video_queue_flags(video_ops),
             .queueCount = pdevice->info.ver == 9 ? MIN2(1, v_count) : v_count,
             .engine_class = INTEL_ENGINE_CLASS_VIDEO,
+            .video_codec_ops = video_ops,
          };
       }
       if (blit_count > 0) {
@@ -2983,6 +2997,10 @@ anv_physical_device_init_queue_families(struct anv_physical_device *pdevice)
    }
    assert(family_count <= ANV_MAX_QUEUE_FAMILIES);
    pdevice->queue.family_count = family_count;
+
+   pdevice->video_codec_ops = 0;
+   for (uint32_t i = 0; i < family_count; i++)
+      pdevice->video_codec_ops |= pdevice->queue.families[i].video_codec_ops;
 }
 
 static VkResult
@@ -3014,6 +3032,15 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    int master_fd = -1;
    int ret;
 
+   /* We always open the render node, for native and virtio devices alike.
+    * libdrm leaves the path of a missing node as an empty string, so check
+    * for it before calling open(); otherwise display-only devices (e.g. a
+    * BMC with only a primary node) trigger a spurious
+    * "Unable to open device" warning.
+    */
+   if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)))
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
    fd = open(path, O_RDWR | O_CLOEXEC);
    if (fd < 0) {
       if (errno == ENOMEM) {
@@ -3032,8 +3059,7 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
 
    bool is_virtio = ret > 0;
    if (!is_virtio) {
-      if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)) ||
-         drm_device->bustype != DRM_BUS_PCI ||
+      if (drm_device->bustype != DRM_BUS_PCI ||
          drm_device->deviceinfo.pci->vendor_id != 0x8086) {
          result = VK_ERROR_INCOMPATIBLE_DRIVER;
          goto fail_fd;
@@ -3140,6 +3166,7 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
          device->has_astc_ldr && !device->emu_astc_ldr;
    }
    device->brw_disable_subgroup_size_control =
+      !intel_use_jay_for_stage(&devinfo, MESA_SHADER_COMPUTE) &&
       device->drirc.debug.disable_subgroup_size_control;
 
    result = anv_physical_device_init_heaps(device, fd);
@@ -3160,8 +3187,6 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    device->sync_types[0] = &device->sync_syncobj_type;
    device->sync_types[1] = NULL;
    device->vk.supported_sync_types = device->sync_types;
-
-   device->vk.pipeline_cache_import_ops = anv_cache_import_ops;
 
    /* Check if we can read the GPU timestamp register from the CPU */
    uint64_t u64_ignore;
@@ -3321,8 +3346,12 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    get_features(device, &device->vk.supported_features);
    get_properties(device, &device->vk.properties);
 
-   device->memory.heaps_budget =
-      get_physical_device_budget(device->local_major, device->local_minor);
+   device->memory.heaps_budget = vk_memory_budget_acquire(
+      makedev(device->local_major, device->local_minor));
+   if (!device->memory.heaps_budget) {
+      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto fail_perf;
+   }
 
    result = anv_init_wsi(device);
    if (result != VK_SUCCESS)
@@ -3338,7 +3367,7 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    return VK_SUCCESS;
 
 fail_perf:
-   release_physical_device_budget(device->memory.heaps_budget);
+   vk_memory_budget_release(device->memory.heaps_budget);
    intel_perf_free(device->perf);
    free(device->engine_info);
    anv_physical_device_free_disk_cache(device);
@@ -3369,7 +3398,7 @@ anv_physical_device_destroy(struct vk_physical_device *vk_device)
    free(device->engine_info);
    anv_physical_device_free_disk_cache(device);
    ralloc_free(device->compiler);
-   release_physical_device_budget(device->memory.heaps_budget);
+   vk_memory_budget_release(device->memory.heaps_budget);
    intel_perf_free(device->perf);
    anv_physical_device_finish_drirc(device);
    intel_virtio_unref_fd(device->local_fd);
@@ -3462,20 +3491,7 @@ void anv_GetPhysicalDeviceQueueFamilyProperties2(
             case VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR: {
                VkQueueFamilyVideoPropertiesKHR *prop =
                   (VkQueueFamilyVideoPropertiesKHR *)ext;
-               if (queue_family->queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) {
-                  prop->videoCodecOperations = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR |
-                                               VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR |
-                                               VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
-                  if (pdevice->info.ver >= 12)
-                     prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
-               }
-
-               if (queue_family->queueFlags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) {
-                  prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR |
-                                                VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
-                  if (pdevice->info.verx10 == 125)
-                     prop->videoCodecOperations |= VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
-               }
+               prop->videoCodecOperations = queue_family->video_codec_ops;
                break;
             }
 
@@ -3550,7 +3566,7 @@ anv_get_memory_budget(VkPhysicalDevice physicalDevice,
    for (size_t i = 0; i < device->memory.heap_count; i++) {
       VkDeviceSize heap_size = device->memory.heaps[i].size;
       VkDeviceSize heap_used =
-         p_atomic_read(&device->memory.heaps_budget->used[i]);
+         vk_memory_budget_used(device->memory.heaps_budget, i);
       VkDeviceSize heap_budget, total_heaps_size;
       uint64_t mem_available = 0;
 
@@ -3764,18 +3780,21 @@ anv_fill_cooperative_matrix_prop(struct __vk_outarray *base, unsigned exec_size,
 {
    vk_outarray(VkCooperativeMatrixPropertiesKHR) *out = (void *)base;
 
-   vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, out, p)
-   {
-      *p = (struct VkCooperativeMatrixPropertiesKHR){.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
-                                                     .MSize = 8,
-                                                     .NSize = exec_size,
-                                                     .KSize = 8 * ops_per_chan,
-                                                     .AType = a_type,
-                                                     .BType = b_type,
-                                                     .CType = c_type,
-                                                     .ResultType = r_type,
-                                                     .saturatingAccumulation = saturate,
-                                                     .scope = VK_SCOPE_SUBGROUP_KHR};
+   /* The native shape has 8 rows.  16 rows are split in two by NIR. */
+   for (unsigned m = 8; m <= 16; m += 8) {
+      vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, out, p)
+      {
+         *p = (struct VkCooperativeMatrixPropertiesKHR){.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+                                                        .MSize = m,
+                                                        .NSize = exec_size,
+                                                        .KSize = 8 * ops_per_chan,
+                                                        .AType = a_type,
+                                                        .BType = b_type,
+                                                        .CType = c_type,
+                                                        .ResultType = r_type,
+                                                        .saturatingAccumulation = saturate,
+                                                        .scope = VK_SCOPE_SUBGROUP_KHR};
+      }
    }
 }
 

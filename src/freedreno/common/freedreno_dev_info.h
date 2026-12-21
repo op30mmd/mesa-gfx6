@@ -49,6 +49,8 @@ struct fd_dev_info {
    uint32_t highest_bank_bit;
    uint32_t ubwc_swizzle;
    uint32_t macrotile_mode;
+   /* For the drm-shim, which has no kernel to ask. */
+   uint32_t gmem_size;
 
    /* Information for private memory calculations */
    uint32_t fibers_per_sp;
@@ -60,6 +62,11 @@ struct fd_dev_info {
 
    /* The maximum number of simultaneous waves per core. */
    uint32_t max_waves;
+
+   /* The maximum number of waves of threadsize_base in one workgroup, the
+    * limit exposed through the API.
+    */
+   uint32_t max_wg_waves;
 
    /* Local Memory (i.e. shared memory in GL/Vulkan) and compute shader
     * const registers, as well as other things not relevant here, share the
@@ -80,12 +87,6 @@ struct fd_dev_info {
    };
 
    uint32_t num_slices;    /* gen8+ */
-
-   struct {
-      uint32_t RB_DBG_ECO_CNTL;
-      uint32_t RB_DBG_ECO_CNTL_blit;
-      uint32_t RB_RBP_CNTL;
-   } magic;
 
    struct {
          uint32_t reg;
@@ -114,6 +115,12 @@ struct fd_dev_info {
       /* info for setting RB_CCU_CNTL */
       bool concurrent_resolve;
       bool has_z24uint_s8uint;
+
+      /* Whether accessing D24S8 MSAA UBWC-compressed image via Z24_UNORM_S8_UINT_AS_R8G8B8A8 color alias is broken.
+       * Proprietary driver does relevant operations via 3D draws.
+       * TODO/A640: implement those ops via 3d draws and enable UBWC for D24S8+MSAA.
+       */
+      bool broken_msaa_z24s8_ubwc_quirk;
 
       /* on a650, vertex shader <-> tess control io uses LDL/STL */
       bool tess_use_shared;
@@ -146,6 +153,53 @@ struct fd_dev_info {
        * replace this with minimum fw version.
        */
       bool draw_auto_stale_stride_quirk;
+
+      /* Many A6XX GEN1/GEN2 devices have a newer a630_sqe.fw in which, only in CP_DRAW_INDX and
+       * CP_DRAW_INDX_OFFSET, visibility-based skipping happens *before* predication-based skipping.
+       * It seems this breaks predication, because draws skipped by predication will not be executed
+       * in the binning phase, and therefore won't have an entry in the draw stream, but the
+       * visibility-based skipping will expect it to have an entry. The result is a GPU hang when
+       * actually executing the first non-predicated draw. However, it seems that things still work
+       * if the whole renderpass is predicated. Affected tests (with hw binning) are:
+       *   dEQP-VK.conditional_rendering.draw_clear.draw.case_*_host_memory
+       *   dEQP-VK.conditional_rendering.draw_clear.draw.maintenance5
+       *
+       * linux-firmware (working) FW version: 016ee176
+       * Last known working FW version: 016ee17a
+       * Latest known broken FW version: 016ee207 (linux-firmware)
+       */
+      bool predicated_binning_quirk;
+
+      /* The a630_sqe firmware (all a6xx gen1 and gen2 GPUs except a620 and
+       * a702) can hang in a GMEM render pass when CP_DRAW_INDIRECT_MULTI has
+       * a draw with zero vertices (or indices) and one or more instances.
+       *
+       * Firmware logic for each draw of CP_DRAW_INDIRECT_MULTI:
+       *
+       *    if (instance_count == 0)
+       *       continue;
+       *    if (mode == BINNING || (mode == GMEM && !use_visibility)) {
+       *       if (vertex_count == 0)
+       *          continue;
+       *    }
+       *    if (mode == GMEM && use_visibility) {
+       *       draw_idx++;
+       *       if (!visible_in_bin(vis_stream, draw_idx))
+       *          continue;
+       *    }
+       *    execute draw;
+       *
+       * In the binning pass the empty draw is skipped, so it gets no entry in
+       * the visibility stream. In the rendering pass with visibility, the
+       * vertex count is not checked, so the empty draw increments draw_idx.
+       * After that, draw_idx and the visibility stream do not match, and the
+       * next visible draw hangs the GPU.
+       *
+       * The legacy CP_DRAW_INDIRECT and CP_DRAW_INDX_INDIRECT packets do not
+       * have this bug, but they cannot do multi-draw or indirect count, and
+       * copying the draw params for them is slow.
+       */
+      bool indirect_multi_binning_quirk;
 
       /* On some GPUs, the depth test needs to be enabled when the
        * depth bounds test is enabled and the depth attachment uses UBWC.
@@ -182,6 +236,7 @@ struct fd_dev_info {
 
       bool has_dp2acc;
       bool has_dp4acc;
+      bool has_mad32_bf16;
 
       /* LRZ fast-clear works on all gens, however blob disables it on
        * gen1 and gen2. We also elect to disable fast-clear on these gens
@@ -395,6 +450,12 @@ struct fd_dev_info {
        */
       bool enable_tp_ubwc_flag_hint;
 
+      /* Whether SP_CHICKEN_BITS_2.INDEPENDENT_ICACHE_MISS exists, A750 only.
+       * It helps some workloads and hurts others, so it is only set when
+       * the tu_independent_icache_miss driconf option asks for it.
+       */
+      bool has_independent_icache_miss;
+
       bool storage_8bit;
 
       /* A750+ added a special flag that allows HW to correctly interpret UBWC, including
@@ -443,9 +504,6 @@ struct fd_dev_info {
        */
       bool has_sw_fuse;
 
-      /* a750-specific HW bug workaround for ray tracing */
-      bool has_rt_workaround;
-
       /* Whether alias.rt is supported. */
       bool has_alias_rt;
 
@@ -490,16 +548,86 @@ struct fd_dev_info {
        */
       bool prefetch_sam_helpers_quirk;
 
+      /* How many descriptors of each kind (texture/SSBO, sampler/UBO) ir3 may
+       * prefetch in the preamble of a fragment shader, of a shader of any
+       * other stage, and of a binning VS (which runs without a FS, so it
+       * can prefetch more).
+       *
+       * How we think descriptor caching behaves (A7XX+):
+       *
+       *    sample(set, index):                  // in any shader stage
+       *       desc = l1_desc_cache[type].lookup(set.address, index)
+       *       if not found:
+       *          desc = l2_state_cache.lookup(...)    // A750+ only
+       *          if not found:
+       *             desc = memory.read(...)           // slow
+       *          l1_desc_cache[type].insert(desc)
+       *       return fetch_texels(desc)
+       *
+       * l1_desc_cache: 32 texture/SSBO, 32 sampler/UBO
+       *                (on A7XX gen1 it's probably 16 tex/SSBO, 16 sampler/UBO).
+       * l2_state_cache: shared by all descriptor types.
+       *
+       * The compiler doesn't know which shaders run together, so each stage
+       * gets a fixed limit.
+       */
+      uint32_t max_desc_prefetches_fs;
+      uint32_t max_desc_prefetches_non_fs;
+      uint32_t max_desc_prefetches_binning_vs;
+
+      /* Whether resbase can be used. It doesn't exist on a6xx, and on
+       * a7xx gen1 it hangs the GPU, even when its result is unused.
+       */
+      bool has_resbase;
+
+      /* Whether GRAS_QUALITY_BUFFER_INFO.TILE_MODE exists (a740+). Without it
+       * the fragment shading rate attachment is always read as linear.
+       */
+      bool has_fsr_attachment_tile_mode;
+
+      /* Whether SUBPASS_FENCE can be used as a lighter-weight GMEM-only
+       * UCHE invalidate and slice-local wait for by-region barriers.
+       */
+      bool has_subpass_fence;
+
       /* On a750+ SUBPASS_FENCE also implicitly does CCU_RESOLVE_CLEAN */
       bool subpass_fence_cleans_resolve;
+
+      /* Whether SP_PS_CNTL_1.WAVE_PAIR_MODE can dispatch FS wave pairs two
+       * at a time (A8XX_WAVE_PAIR_ENABLE). The two pairs get registers
+       * together.
+       */
+      bool has_fs_wave_pair_mode;
    } props;
 
 #define FD_QUIRK(info, name) (info)->quirks.name
    struct {
+      /* Set RB_DBG_ECO_CNTL b24 for 2d blits
+       */
+      bool QCTDD04536579 : 1;
+      /* Two back-to-back draws in EARLY_Z_LATE_Z mode with D32_SFLOAT_S8_UINT
+       * depth/stencil, which differ in whether stencil test is enabled, may
+       * hang the GPU.
+       */
+      bool QCTDD05884411_stencil_toggle : 1;
       /* movs performs half->full conversion if src_type is half, regardless
        * of dst_type
        */
       bool QCTDD06363318_movs_half : 1;
+      /* alias.tex gives wrong results when a tex instruction has a half and
+       * a full alias register with the same number, e.g. hr40.x and r40.x.
+       */
+      bool QCTDD07824087_alias_fp_hp : 1;
+      /* On a7xx gen1/gen2, when the FS varyings in VPC take an odd number of
+       * vec4 slots (+ some conditions about number of contexts and visible
+       * prims that are impossible to detect), VPC_PS_CNTL::NUMNONPOSVAR has to
+       * be padded by one more vec4. Otherwise something goes wrong with varying
+       * storage alloc/dealloc: sometimes we get garbage in loaded varyings,
+       * unless (ei) is removed or moved much later. The padding of
+       * ::NUMNONPOSVAR is what prop driver is doing on a7xx gen1/gen2 and
+       * doesn't do on gen3.
+       */
+      bool QCTDD08049535_numnonposvar_alignment : 1;
       /* Is lock/unlock sequence needed at end of compute shader? */
       bool QCTDD08407086_cs_lock_unlock : 1;
       /* Having zero consts in one FS may corrupt consts in follow up FSs,
@@ -518,14 +646,37 @@ struct fd_dev_info {
       bool QCTDD09112208_cmdbuf_start_cs : 1;
       /* Need fake bary.f for (ei) if last input is flat: */
       bool QCTDD10204462_flat_ei : 1;
+      /* a750-specific HW bug workaround for ray tracing */
+      bool QCTDD10497382_rt_workaround;
       /* Do not use a0 in early preamble. */
       bool QCTDD10789828_no_a0_ep : 1;
+      /* Hw calculates pvtmem address using wave128, so driver needs
+       * to account for this by doubling the pvtmem size in per-wave
+       * layout.
+       */
+      bool QCTDD10982019_double_pvtmem_size : 1;
       /* On a7xx alias.tex may hang when in between mova and (ul). */
       bool QCTDD11147232_alias_mova : 1;
+      /* When ldc.k writes in an early preamble reach c256 or beyond, the
+       * consts of a draw may be lost. A (sy)nop before shpe is needed,
+       * the (sy) on shpe itself isn't enough. Applies to all stages.
+       */
+      bool QCTDD11168486_ep_ldc_k_sync : 1;
       /* On some HW alias.tex may hang when predicated (i.e. between
        * predt/predf and prede).
        */
       bool QCTDD11183148_alias_pred : 1;
+      /* On A830 indexed draws with a lot of degenerate primitives (triangles or
+       * lines where two indices are equal) can cause a GPC fault: it happens
+       * once about 32768 of such primitives are processed without the
+       * WFI in between, while earlier draws are still being
+       * rasterized and no visibility stream is used. The count accumulates
+       * over draws and instances, and indirect draws are affected too.
+       *
+       * The fault happens only when HW itself discards such primitives early.
+       * The workaround is needed only with KGSL.
+       */
+      bool QCTDD11454083_indexed_draw_degenerate_prims : 1;
       /* Whether r8g8 UBWC fast-clear work correctly. */
       bool QCTDD12766770_r8g8_fc_alignment : 1;
       /* When there is a main shader with single ALU instruction
@@ -559,8 +710,23 @@ fd_dev_gpu_id(const struct fd_dev_id *id)
    return id->gpu_id;
 }
 
+/**
+ * Table entry for a single GPU version
+ */
+struct fd_dev_rec {
+   struct fd_dev_id id;
+   const char *name;
+   const struct fd_dev_info *info;
+};
+
+const struct fd_dev_rec *fd_dev_rec_at(unsigned index);
+const struct fd_dev_rec *fd_dev_rec_find(const struct fd_dev_id *id);
+
 /* Unmodified dev info as defined in freedreno_devices.py */
 const struct fd_dev_info *fd_dev_info_raw(const struct fd_dev_id *id);
+
+/* Complain where the table disagrees with the kernel, which knows. */
+void fd_dev_check_gmem_size(const struct fd_dev_id *id, uint32_t gmem_size);
 
 /* Helper to check if GPU is known before going any further */
 static inline uint8_t

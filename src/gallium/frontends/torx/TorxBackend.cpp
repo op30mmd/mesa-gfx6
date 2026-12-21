@@ -110,7 +110,7 @@ class TorxBackend final
          fprintf(stderr, "TorxBackend: Mismatched device id, expected %s got %s\n",
                  torx_backend->ml_dev->id, torx_device_id);
          free(torx_device_id);
-         return Error::InvalidProgram;
+         return Error::DelegateInvalidCompatibility;
       }
       free(torx_device_id);
 
@@ -118,12 +118,21 @@ class TorxBackend final
       if (handle == nullptr) {
          return Error::MemoryAllocationFailed;
       }
-
       /* Layout defined by torx_blob_header/torx_io_map in torx_backend.h. */
       const uint8_t *blob = static_cast<const uint8_t *>(processed->data());
       const size_t blob_size = processed->size();
       const struct torx_blob_header *hdr =
          reinterpret_cast<const struct torx_blob_header *>(blob);
+
+      if (blob_size >= sizeof(hdr->identifier) &&
+          memcmp(hdr->identifier, TORX_BLOB_IDENTIFIER,
+                 sizeof(hdr->identifier)) != 0) {
+         fprintf(stderr, "TorxBackend: delegate payload is not in format "
+                 TORX_BLOB_IDENTIFIER "; compile the program again with "
+                 "this version of Mesa\n");
+         processed->Free();
+         return Error::DelegateInvalidCompatibility;
+      }
 
       if (blob_size < sizeof(*hdr) ||
           hdr->subgraph_size > blob_size - sizeof(*hdr) ||
@@ -170,24 +179,6 @@ class TorxBackend final
       return handle;
    }
 
-   /* Transpose a 4-D tensor between NCHW and NHWC layouts (byte-wise). */
-   static void transpose_nchw_nhwc(int8_t *dst, const int8_t *src,
-                                   ssize_t N, ssize_t C, ssize_t H, ssize_t W,
-                                   bool to_nhwc)
-   {
-      for (ssize_t n = 0; n < N; n++)
-         for (ssize_t c = 0; c < C; c++)
-            for (ssize_t h = 0; h < H; h++)
-               for (ssize_t w = 0; w < W; w++) {
-                  ssize_t nchw = ((n * C + c) * H + h) * W + w;
-                  ssize_t nhwc = ((n * H + h) * W + w) * C + c;
-                  if (to_nhwc)
-                     dst[nhwc] = src[nchw];
-                  else
-                     dst[nchw] = src[nhwc];
-               }
-   }
-
    Error execute(
       BackendExecutionContext &context,
       DelegateHandle *handle,
@@ -195,16 +186,11 @@ class TorxBackend final
    {
       auto ehandle = static_cast<ExecutionHandle *>(handle);
 
-      /* TODO: In the future, tensors should carry information about their
-       * memory layout so the backend can avoid these explicit transposes.
-       */
-
-      /* --- Prepare and transpose inputs (NCHW -> NHWC) --- */
+      /* --- Prepare inputs --- */
       unsigned gallium_in_count = 0;
       unsigned input_idxs[MAX_IO_TENSORS];
       void    *input_data[MAX_IO_TENSORS];
       bool     input_signed[MAX_IO_TENSORS];
-      void    *in_nhwc_bufs[MAX_IO_TENSORS];
 
       for (unsigned i = 0; i < ehandle->num_inputs; i++) {
          unsigned gallium_idx = ehandle->inputs[i];
@@ -213,28 +199,11 @@ class TorxBackend final
             continue;
 
          auto &t = args[i]->toTensor();
-         if (t.dim() != 4) {
-            fprintf(stderr, "TorxBackend: expected 4-D input tensor, got %zd-D\n",
-                    (ssize_t)t.dim());
-            for (unsigned j = 0; j < gallium_in_count; j++)
-               free(in_nhwc_bufs[j]);
-            return Error::InvalidArgument;
-         }
-
-         ssize_t N = t.sizes()[0], C = t.sizes()[1];
-         ssize_t H = t.sizes()[2], W = t.sizes()[3];
-         auto *nhwc = static_cast<int8_t *>(malloc(N * C * H * W));
-
-         /* Direct int8 — just transpose */
-         const int8_t *sdata = static_cast<const int8_t *>(t.data_ptr());
-         transpose_nchw_nhwc(nhwc, sdata,
-                             N, C, H, W, true);
 
          unsigned gi = gallium_in_count++;
          input_idxs[gi] = gallium_idx;
          input_signed[gi] = true;
-         in_nhwc_bufs[gi] = nhwc;
-         input_data[gi] = nhwc;
+         input_data[gi] = t.mutable_data_ptr();
       }
 
       /* --- Execute on NPU (skip for Q/DQ-only delegates) --- */
@@ -244,17 +213,11 @@ class TorxBackend final
             gallium_in_count, input_idxs, input_data, input_signed);
       }
 
-      for (unsigned i = 0; i < gallium_in_count; i++)
-         free(in_nhwc_bufs[i]);
-
-      /* --- Read and transpose outputs (NHWC -> NCHW) --- */
+      /* --- Read outputs --- */
       unsigned gallium_out_count = 0;
       unsigned output_idxs[MAX_IO_TENSORS];
       void    *output_data[MAX_IO_TENSORS];
       bool     output_signed[MAX_IO_TENSORS];
-      void    *out_nhwc_bufs[MAX_IO_TENSORS];
-      /* Track which output index maps to which args entry. */
-      unsigned out_args_idx[MAX_IO_TENSORS];
 
       for (unsigned i = 0; i < ehandle->num_outputs; i++) {
          unsigned gallium_idx = ehandle->outputs[i];
@@ -265,21 +228,11 @@ class TorxBackend final
          }
 
          auto &t = args[ehandle->num_inputs + i]->toTensor();
-         if (t.dim() != 4) {
-            fprintf(stderr, "TorxBackend: expected 4-D output tensor, got %zd-D\n",
-                    (ssize_t)t.dim());
-            return Error::InvalidArgument;
-         }
-
-         ssize_t N = t.sizes()[0], C = t.sizes()[1];
-         ssize_t H = t.sizes()[2], W = t.sizes()[3];
-
          unsigned gi = gallium_out_count++;
+
+         output_data[gi] = t.mutable_data_ptr();
          output_idxs[gi] = gallium_idx;
          output_signed[gi] = true;
-         out_nhwc_bufs[gi] = malloc(N * C * H * W);
-         output_data[gi] = out_nhwc_bufs[gi];
-         out_args_idx[gi] = i;
       }
 
       if (ehandle->subgraph && gallium_out_count > 0) {
@@ -288,26 +241,16 @@ class TorxBackend final
             gallium_out_count, output_idxs, output_data, output_signed);
       }
 
-      for (unsigned gi = 0; gi < gallium_out_count; gi++) {
-         unsigned i = out_args_idx[gi];
-         auto &t = args[ehandle->num_inputs + i]->toTensor();
-         ssize_t N = t.sizes()[0], C = t.sizes()[1];
-         ssize_t H = t.sizes()[2], W = t.sizes()[3];
-
-         /* Direct int8 → just transpose NHWC→NCHW */
-         transpose_nchw_nhwc(static_cast<int8_t *>(t.mutable_data_ptr()),
-                             static_cast<const int8_t *>(out_nhwc_bufs[gi]),
-                             N, C, H, W, false);
-         free(out_nhwc_bufs[gi]);
-      }
-
       return Error::Ok;
    }
 
    void destroy(DelegateHandle *handle) const override
    {
       auto ehandle = static_cast<ExecutionHandle *>(handle);
-      if (ehandle && ehandle->subgraph && torx_backend && torx_backend->ml_dev)
+      if (!ehandle)
+         return;
+
+      if (ehandle->subgraph && torx_backend && torx_backend->ml_dev)
          torx_backend->ml_dev->ml_subgraph_destroy(
             torx_backend->ml_dev, ehandle->subgraph);
    }

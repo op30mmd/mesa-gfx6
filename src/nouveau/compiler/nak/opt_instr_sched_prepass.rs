@@ -1,12 +1,12 @@
 // Copyright © 2025 Valve Corporation
 // SPDX-License-Identifier: MIT
 
-use crate::api::{GetDebugFlags, DEBUG};
+use crate::api::{DEBUG, GetDebugFlags};
 use crate::ir::*;
 use crate::liveness::{BlockLiveness, LiveSet, Liveness, SimpleLiveness};
 use crate::opt_instr_sched_common::{
-    calc_statistics, estimate_variable_latency, side_effect_type, DepGraph,
-    EdgeLabel, FutureReadyInstr, ReadyInstr, SideEffect,
+    DepGraph, EdgeLabel, FutureReadyInstr, ReadyInstr, SideEffect,
+    calc_statistics, estimate_variable_latency, side_effect_type,
 };
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
@@ -579,8 +579,17 @@ impl<'a> GenerateOrder<'a> {
                 );
                 dep_instr.num_uses -= 1;
                 if dep_instr.num_uses <= 0 {
-                    future_ready_instrs
-                        .insert(FutureReadyInstr::new(g, edge.head_idx));
+                    let label = &g.nodes[edge.head_idx].label;
+                    // dep_instr.ready_cycle is the earliest beginning cycle for the
+                    // instruction, but we need the earliest end cycle for the instruction.
+                    let ready_cycle = dep_instr
+                        .ready_cycle
+                        .saturating_sub(label.exec_latency);
+
+                    future_ready_instrs.insert(FutureReadyInstr {
+                        ready_cycle: Reverse(ready_cycle),
+                        index: edge.head_idx,
+                    });
                 }
             }
 
@@ -631,7 +640,7 @@ impl InstructionOrder {
         assert_eq!(self.order.len(), instrs.len());
 
         let mut instrs: Vec<Option<Instr>> =
-            instrs.into_iter().map(|instr| Some(instr)).collect();
+            instrs.into_iter().map(Some).collect();
 
         self.order.iter().map(move |&i| {
             std::mem::take(&mut instrs[i]).expect("Instruction scheduled twice")
@@ -738,12 +747,12 @@ impl ScheduleUnit {
         }
     }
 
-    fn to_instrs(self) -> Vec<Instr> {
+    fn into_instrs(self) -> Vec<Instr> {
         let mut instrs = Vec::new();
         instrs.extend(self.phi_dsts);
         match self.new_order {
             Some(order) => instrs.extend(order.apply(self.instrs)),
-            None => instrs.extend(self.instrs.into_iter()),
+            None => instrs.extend(self.instrs),
         }
         instrs.extend(self.phi_srcs);
         instrs.extend(self.branch);
@@ -862,17 +871,14 @@ impl Function {
             for (ip, instr) in
                 std::mem::take(&mut block.instrs).into_iter().enumerate()
             {
-                let starts_block = match instr.op {
-                    Op::PhiDsts(_) => true,
-                    _ => false,
-                };
+                let starts_block = matches!(instr.op, Op::PhiDsts(_));
                 let ends_block = match instr.op {
                     Op::PhiSrcs(_) => true,
                     _ => instr.op.is_branch(),
                 };
 
                 // First use the live set before the instr
-                if !starts_block && unit.live_in_count == None {
+                if !starts_block && unit.live_in_count.is_none() {
                     unit.live_in_count =
                         Some(PerRegFile::new_with(|f| live_set.count(f)));
                 }
@@ -993,7 +999,7 @@ impl Function {
                 u.schedule(sm, max_regs, schedule_type, thresholds);
             }
 
-            block.instrs = u.to_instrs();
+            block.instrs = u.into_instrs();
         }
 
         #[cfg(debug_assertions)]

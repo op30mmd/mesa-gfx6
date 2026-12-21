@@ -99,6 +99,13 @@ Define("INTEL_DEVICE_MAX_SLICES", 8)
 Define("INTEL_DEVICE_MAX_SUBSLICES", 8, "Maximum on gfx11")
 Define("INTEL_DEVICE_MAX_EUS_PER_SUBSLICE", 16, "Maximum on gfx11")
 Define("INTEL_DEVICE_MAX_PIXEL_PIPES", 16, "Maximum on DG2")
+Define("INTEL_DEVICE_MAX_SUBSLICE_MASKS",
+       "INTEL_DEVICE_MAX_SLICES * DIV_ROUND_UP(INTEL_DEVICE_MAX_SUBSLICES, 8)",
+       "Maximum number of sublice masks")
+Define("INTEL_DEVICE_MAX_EU_MASKS",
+       "INTEL_DEVICE_MAX_SLICES * INTEL_DEVICE_MAX_SUBSLICES * "
+       "DIV_ROUND_UP(INTEL_DEVICE_MAX_EUS_PER_SUBSLICE, 8)",
+       "Maximum number of eu masks")
 
 Enum("intel_platform",
      [EnumValue("INTEL_PLATFORM_GFX3", value=1),
@@ -278,6 +285,7 @@ Struct("intel_device_info",
         Member("bool", "has_context_isolation"),
         Member("bool", "has_set_pat_uapi"),
         Member("bool", "has_indirect_unroll"),
+        Member("bool", "has_64bit_semaphore_token"),
         Member("bool", "supports_low_latency_hint"),
         Member("bool", "xe2_has_no_compression_hint"),
         Member("bool", "xe_has_state_cache_perf_fix"),
@@ -353,7 +361,7 @@ Struct("intel_device_info",
                comment="A bit mask of the slices available."),
 
         Member("uint8_t", "subslice_masks",
-               array="INTEL_DEVICE_MAX_SLICES * DIV_ROUND_UP(INTEL_DEVICE_MAX_SUBSLICES, 8)",
+               array="INTEL_DEVICE_MAX_SUBSLICE_MASKS",
                compiler_field=True,
                ray_tracing_field=True,
                comment=dedent("""\
@@ -366,8 +374,7 @@ Struct("intel_device_info",
                subslices are enabled, see subslice_masks[].""")),
 
         Member("uint8_t", "eu_masks",
-               array=("INTEL_DEVICE_MAX_SLICES * INTEL_DEVICE_MAX_SUBSLICES * "
-                      "DIV_ROUND_UP(INTEL_DEVICE_MAX_EUS_PER_SUBSLICE, 8)"),
+               array=("INTEL_DEVICE_MAX_EU_MASKS"),
                comment=dedent("""\
                An array of bit mask of EUs available, use eu_slice_stride &
                eu_subslice_stride to access this array.""")),
@@ -444,6 +451,7 @@ Struct("intel_device_info",
         Member("intel_device_info_urb_desc", "urb"),
         Member("unsigned", "max_constant_urb_size_kb"),
         Member("unsigned", "mesh_max_constant_urb_size_kb"),
+        Member("unsigned", "slm_size_per_ss_in_kb"),
         Member("unsigned", "engine_class_prefetch", array="INTEL_ENGINE_CLASS_INVALID"),
         Member("unsigned", "engine_class_supported_count", array="INTEL_ENGINE_CLASS_INVALID"),
         Member("unsigned", "mem_alignment"),

@@ -349,12 +349,12 @@ panvk_meta_desc_copy_rsd(struct panvk_device *dev)
    PAN_NIR_SET_BLAKE3_INTERNAL(b.shader, &key);
 
    struct pan_compile_inputs inputs = {
-      .gpu_id = phys_dev->kmod.dev->props.gpu_id,
-      .gpu_variant = phys_dev->kmod.dev->props.gpu_variant,
+      .arch = PAN_ARCH,
+      .model = phys_dev->model,
       .fau.reserved = DIV_ROUND_UP(sizeof(struct pan_nir_desc_copy_info), 4),
    };
 
-   pan_preprocess_nir(b.shader, inputs.gpu_id);
+   pan_preprocess_nir(b.shader, PAN_ARCH);
 
    VkResult result = panvk_per_arch(create_internal_shader)(
       dev, b.shader, &inputs, &shader);
@@ -414,14 +414,12 @@ panvk_per_arch(meta_get_copy_desc_job)(
          desc_info->others.count[i] +
          (i > 0 ? copy_info.desc_copy.limits[i - 1] : 0);
 
-   for (uint32_t i = 0; i < ARRAY_SIZE(desc_state->sets); i++) {
-      const struct panvk_descriptor_set *set = desc_state->sets[i];
-
-      if (!set)
-         continue;
-
-      copy_info.sets[i] = set->descs.dev;
-      copy_info.set_desc_counts[i] = set->desc_count;
+   for (uint32_t i = 0; i < ARRAY_SIZE(desc_state->user_descriptor_tables);
+        i++) {
+      const struct panvk_descriptor_table *table =
+         &desc_state->user_descriptor_tables[i];
+      copy_info.sets[i] = table->dev_addr;
+      copy_info.set_desc_counts[i] = table->desc_count;
    }
 
    for (uint32_t i = 0; i < ARRAY_SIZE(desc_info->others.count); i++) {

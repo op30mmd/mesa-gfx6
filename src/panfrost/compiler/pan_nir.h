@@ -79,7 +79,7 @@ pan_nir_load_va_desc(nir_builder *b, unsigned num_components, unsigned bit_size,
 }
 
 static inline nir_def *
-pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle)
+pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle, nir_alu_type reg_type)
 {
    /* Dword 7 of the buffer descriptor type is unused by hardware and is
     * reserved for software to do whatever it wants with it.  By convention,
@@ -87,9 +87,28 @@ pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle)
     */
    nir_def *cvt = pan_nir_load_va_desc(b, 1, 32, handle, 7 * 4);
 
-   /* CONSTANT 0000 L */
-   nir_def *zero_cvt = nir_imm_int(b, 95 << 12 | 231);
-   cvt = nir_bcsel(b, nir_ieq_imm(b, cvt, 0), zero_cvt, cvt);
+   /* In case of a NullDescriptor, the loaded all-zeroes conversion descriptor
+    * is invalid and cannot be used.
+    * We therefore return a valid conversion descriptor depending on the
+    * reg_type and rely on the OOB memory address from LEA_BUF to read zeroes
+    * and ignore writes.*/
+   nir_def *null_cvt;
+   switch (nir_alu_type_get_base_type(reg_type)) {
+   case nir_type_int:
+   case nir_type_uint:
+   case nir_type_bool:
+      /* R16_UINT RGBA */
+      null_cvt = nir_imm_int(b, 132 << 12);
+      break;
+   case nir_type_float:
+      /* R16_FLOAT RGBA */
+      null_cvt = nir_imm_int(b, 199 << 12);
+      break;
+   default:
+      UNREACHABLE("unexpected nir_alu_type");
+   }
+
+   cvt = nir_bcsel(b, nir_ieq_imm(b, cvt, 0), null_cvt, cvt);
 
    return cvt;
 }
@@ -99,7 +118,8 @@ pan_nir_load_va_buf_size_el(nir_builder *b, nir_def *handle)
 {
    nir_def *size = pan_nir_load_va_desc(b, 1, 32, handle, 1 * 4);
    nir_def *stride = pan_nir_load_va_desc(b, 1, 32, handle, 4 * 4);
-   return nir_udiv(b, size, stride);
+   nir_def *zero = nir_imm_int(b, 0);
+   return nir_bcsel(b, nir_ieq(b, size, zero), zero, nir_udiv(b, size, stride));
 }
 
 static inline nir_def *
@@ -180,57 +200,6 @@ pan_nir_load_va_tex_samples(nir_builder *b, nir_def *handle)
    return nir_if_phi(b, samples, zero);
 }
 
-struct pan_nir_add_imm {
-   nir_def *def;
-   uint8_t def_comp;
-   int64_t imm;
-};
-
-static inline struct pan_nir_add_imm
-pan_nir_def_as_add_imm(nir_def *def, uint8_t imm_bits, bool imm_sign)
-{
-   struct pan_nir_add_imm orig = { def };
-
-   nir_scalar s = nir_get_scalar(def, 0);
-   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
-      return orig;
-
-   nir_scalar x = nir_scalar_chase_alu_src(s, 0);
-   nir_scalar y = nir_scalar_chase_alu_src(s, 1);
-
-   nir_scalar i;
-   if (nir_scalar_is_const(x)) {
-      i = x;
-      s = y;
-   } else if (nir_scalar_is_const(y)) {
-      i = y;
-      s = x;
-   } else {
-      return orig;
-   }
-
-   struct pan_nir_add_imm add_imm = {
-      .def = s.def,
-      .def_comp = (uint8_t)s.comp,
-   };
-
-   if (imm_sign) {
-      int64_t imm = nir_scalar_as_int(i);
-      if (imm < u_intN_min(imm_bits) || imm > u_intN_max(imm_bits))
-         return orig;
-
-      add_imm.imm = imm;
-      return add_imm;
-   } else {
-      uint64_t imm = nir_scalar_as_uint(i);
-      if (imm > u_uintN_max(imm_bits))
-         return orig;
-
-      add_imm.imm = imm;
-      return add_imm;
-   }
-}
-
 bool pan_nir_lower_bool_to_bitsize(nir_shader *shader);
 
 bool pan_nir_lower_vertex_id(nir_shader *shader);
@@ -242,16 +211,17 @@ bool pan_nir_lower_image_64bit(nir_shader *shader);
 bool pan_nir_lower_var_special_pan(nir_shader *shader);
 bool pan_nir_lower_noperspective_vs(nir_shader *shader);
 
-bool pan_nir_lower_vs_inputs(nir_shader *shader, uint64_t gpu_id);
+bool pan_nir_lower_vs_inputs(nir_shader *shader);
 
-bool pan_nir_lower_vs_outputs(nir_shader *shader, uint64_t gpu_id,
+bool pan_nir_lower_vs_outputs(nir_shader *shader, unsigned arch,
                               const struct pan_varying_layout *varying_layout,
                               bool has_idvs, bool *needs_extended_fifo);
 
-bool pan_nir_lower_fs_inputs(nir_shader *shader, uint64_t gpu_id,
+bool pan_nir_lower_fs_inputs(nir_shader *shader, unsigned arch,
                              const struct pan_varying_layout *varying_layout,
                              struct pan_shader_info *info);
 
+bool pan_nir_lower_trig(nir_shader *shader);
 bool pan_nir_lower_helper_invocation(nir_shader *shader);
 bool pan_nir_lower_sample_pos(nir_shader *shader);
 bool pan_nir_remove_xfb(nir_shader *nir);
@@ -290,10 +260,16 @@ nir_intrinsic_pan_bi_tex_flags(const nir_intrinsic_instr *instr)
    return flags;
 }
 
+enum pan_bi_sample_loc {
+   PAN_SAMPLE_LOC_CENTER,
+   PAN_SAMPLE_LOC_CENTROID,
+   PAN_SAMPLE_LOC_SAMPLE,
+   PAN_SAMPLE_LOC_EXPLICIT,
+};
+
 PRAGMA_DIAGNOSTIC_PUSH
 PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
 struct pan_va_tex_flags {
-   bool skip : 1;
    bool wide_indices : 1;
    bool array_enable : 1;
    bool texel_offset : 1;
@@ -309,17 +285,12 @@ struct pan_va_tex_flags {
     * from the raw direction vector.
     */
    bool projection_enable : 1;
-   unsigned _pad : 19;
+   enum pan_bi_sample_loc var_sample_loc : 2;
+   bool var_buf_src_f16 : 1;
+   unsigned _pad : 17;
 };
 PRAGMA_DIAGNOSTIC_POP
 static_assert(sizeof(struct pan_va_tex_flags) == 4, "Must fit in uint32_t");
-
-enum pan_bi_sample_loc {
-   PAN_SAMPLE_LOC_CENTER,
-   PAN_SAMPLE_LOC_CENTROID,
-   PAN_SAMPLE_LOC_SAMPLE,
-   PAN_SAMPLE_LOC_EXPLICIT,
-};
 
 enum pan_bi_varying_name {
    PAN_VARYING_NAME_POINT = 0,
@@ -339,10 +310,12 @@ static_assert(sizeof(struct pan_bi_var_special_flags) == 4, "Must fit in uint32_
 
 void pan_nir_lower_mediump_io(nir_shader *nir);
 
-bool pan_nir_lower_tex(nir_shader *nir, uint64_t gpu_id);
-bool pan_nir_lower_image(nir_shader *nir, uint64_t gpu_id);
+bool pan_nir_lower_tex(nir_shader *nir, unsigned arch);
+bool pan_nir_lower_image(nir_shader *nir, unsigned arch);
+bool pan_nir_opt_var_tex(nir_shader *nir, unsigned arch);
 
 bool pan_nir_lower_mem_to_global(nir_shader *nir);
+bool pan_nir_lower_global_base(nir_shader *nir);
 
 nir_alu_type
 pan_unpacked_type_for_format(const struct util_format_description *desc);
@@ -353,7 +326,8 @@ bool pan_nir_lower_framebuffer(nir_shader *shader,
                                unsigned blend_shader_nr_samples,
                                bool broken_ld_special);
 
-bool pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest,
+bool pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest, unsigned arch,
+                              const struct pan_model *model,
                               unsigned fragcolor_nr_cbufs);
 
 uint32_t pan_nir_collect_noperspective_varyings_fs(nir_shader *s);
@@ -362,12 +336,14 @@ bool pan_nir_resize_varying_io(nir_shader *nir,
                                struct pan_varying_layout *varying_fmt,
                                const struct pan_varying_layout *varying_layout);
 
-bool pan_nir_fuse_io_cvt(nir_shader *nir, uint64_t gpu_id,
+bool pan_nir_fuse_io_cvt(nir_shader *nir,
                          const struct pan_varying_layout *layout);
 
 bool pan_nir_opt_push_ubo(nir_shader *nir,
                           uint32_t pushable_ubos,
                           struct pan_fau_layout *fau,
                           uint32_t *ubo_mask_out);
+
+bool pan_nir_lower_subgroups(nir_shader *nir, unsigned arch);
 
 #endif /* __PAN_NIR_H__ */

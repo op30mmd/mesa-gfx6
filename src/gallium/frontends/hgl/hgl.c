@@ -91,8 +91,26 @@ hgl_st_framebuffer_validate_textures(struct pipe_frontend_drawable *drawable,
 	if (buffer->width != width || buffer->height != height) {
 		TRACE("validate_textures: size changed: %d, %d -> %d, %d\n",
 			buffer->width, buffer->height, width, height);
-		for (i = 0; i < ST_ATTACHMENT_COUNT; i++)
+
+		/* The front buffer may still be attached to the window. Move it
+		 * aside so it stays alive until a new frame has been presented.
+		 */
+		if (buffer->textures[ST_ATTACHMENT_FRONT_LEFT] != NULL) {
+			if (buffer->stale_front == NULL) {
+				buffer->stale_front =
+					buffer->textures[ST_ATTACHMENT_FRONT_LEFT];
+				buffer->textures[ST_ATTACHMENT_FRONT_LEFT] = NULL;
+			} else {
+				pipe_resource_reference(
+					&buffer->textures[ST_ATTACHMENT_FRONT_LEFT], NULL);
+			}
+		}
+
+		for (i = 0; i < ST_ATTACHMENT_COUNT; i++) {
+			if (i == ST_ATTACHMENT_FRONT_LEFT)
+				continue;
 			pipe_resource_reference(&buffer->textures[i], NULL);
+		}
 	}
 
 	memset(&templat, 0, sizeof(templat));
@@ -193,20 +211,6 @@ hgl_st_framebuffer_validate(struct st_context *st,
 }
 
 
-static int
-hgl_st_manager_get_param(struct pipe_frontend_screen *fscreen, enum st_manager_param param)
-{
-	CALLED();
-
-	switch (param) {
-		case ST_MANAGER_BROKEN_INVALIDATE:
-			return 1;
-	}
-
-	return 0;
-}
-
-
 static uint32_t hgl_fb_ID = 0;
 
 /**
@@ -256,6 +260,7 @@ hgl_destroy_st_framebuffer(struct hgl_buffer *buffer)
 	int i;
 	for (i = 0; i < ST_ATTACHMENT_COUNT; i++)
 		pipe_resource_reference(&buffer->textures[i], NULL);
+	pipe_resource_reference(&buffer->stale_front, NULL);
 
 	FREE(buffer);
 }
@@ -311,6 +316,11 @@ hgl_get_st_visual(struct st_visual* visual, ulong options)
 
 	assert(visual);
 
+	/* The callers pass uninitialized storage; initialize every field so
+	 * buffer_mask and samples don't contain stack garbage.
+	 */
+	memset(visual, 0, sizeof(*visual));
+
 	// Determine color format
 	if ((options & HGL_INDEX) != 0) {
 		// Index color
@@ -362,7 +372,7 @@ hgl_create_display(struct pipe_screen* screen)
 	display->fscreen = CALLOC_STRUCT(pipe_frontend_screen);
 	assert(display->fscreen);
 	display->fscreen->screen = screen;
-	display->fscreen->get_param = hgl_st_manager_get_param;
+	display->fscreen->broken_invalidate = true;
 	// display->fscreen->st_screen is used by llvmpipe
 
 	return display;

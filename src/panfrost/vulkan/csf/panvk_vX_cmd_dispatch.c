@@ -29,6 +29,7 @@
 #include "pan_desc.h"
 #include "pan_encoder.h"
 #include "pan_props.h"
+#include "pan_shader.h"
 
 #include <vulkan/vulkan_core.h>
 
@@ -227,9 +228,12 @@ panvk_per_arch(cmd_dispatch_shader)(
          cs_move64_to(b, cs_reg64(b, PANVK_COMPUTE_FAU), fau_ptr);
       }
 
-      if (compute_state_dirty(cmdbuf, CS))
-         cs_move64_to(b, cs_reg64(b, PANVK_COMPUTE_SPD),
-                      panvk_priv_mem_dev_addr(cs->spd));
+      if (compute_state_dirty(cmdbuf, CS)) {
+         uint64_t spd_addr =
+	    pan_shader_get_spd_addr(&cs->info,
+	                            panvk_priv_mem_dev_addr(cs->spd));
+         cs_move64_to(b, cs_reg64(b, PANVK_COMPUTE_SPD), spd_addr);
+      }
 
       cs_move64_to(b, cs_reg64(b, PANVK_COMPUTE_TSD), tsd);
 
@@ -360,13 +364,7 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    if (!tsd)
       return;
 
-   if (compute_state_dirty(cmdbuf, DESC_STATE) ||
-       compute_state_dirty(cmdbuf, CS)) {
-      result = panvk_per_arch(cmd_prepare_push_descs)(
-         cmdbuf, desc_state, cs_desc_info->used_set_mask);
-      if (result != VK_SUCCESS)
-         return;
-   }
+   desc_state->push_set.consumed = true;
 
    panvk_per_arch(cmd_prepare_dispatch_sysvals)(cmdbuf, info);
 

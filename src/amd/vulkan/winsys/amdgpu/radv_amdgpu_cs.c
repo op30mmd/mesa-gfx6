@@ -11,9 +11,10 @@
 #include <stdlib.h>
 #include "drm-uapi/amdgpu_drm.h"
 
-#include "tools/radv_debug.h"
 #include "util/detect_os.h"
+#include "util/hash_table.h"
 #include "util/os_time.h"
+#include "util/stack_array.h"
 #include "util/u_memory.h"
 #include "ac_cmdbuf_cp.h"
 #include "ac_debug.h"
@@ -77,6 +78,9 @@ struct radv_amdgpu_cs {
    unsigned hw_ip;
 
    struct hash_table *annotations;
+
+   /* The header dword of the last CP DMA packet in the command buffer. */
+   uint32_t *last_cp_dma_header;
 };
 
 struct radv_winsys_sem_counts {
@@ -212,6 +216,11 @@ radv_amdgpu_cs_domain(const struct radeon_winsys *_ws)
 {
    const struct radv_amdgpu_winsys *ws = (const struct radv_amdgpu_winsys *)_ws;
 
+   if (ws->cs_domain_mode == RADV_AMDGPU_CS_DOMAIN_VRAM)
+      return RADEON_DOMAIN_VRAM;
+   if (ws->cs_domain_mode == RADV_AMDGPU_CS_DOMAIN_GTT)
+      return RADEON_DOMAIN_GTT;
+
    /* On small-BAR GPUs (<= 256 MiB CPU-visible VRAM without ReBAR), keep
     * transient command buffers in WC GTT so they do not compete for BAR space
     * unless explicitly forced via RADV_PERFTEST=sam.
@@ -225,11 +234,9 @@ radv_amdgpu_cs_domain(const struct radeon_winsys *_ws)
     * If there is no PCIe info, assume there is enough bandwidth.
     */
    const uint32_t bandwidth_mbps_threshold = 8 * 0.985 * 1024;
-   bool enough_bandwidth = ws->info.pcie_bandwidth_mbps >= bandwidth_mbps_threshold;
+   bool enough_bandwidth = !ws->info.pcie_bandwidth_mbps || ws->info.pcie_bandwidth_mbps >= bandwidth_mbps_threshold;
 
-   bool use_sam =
-      (enough_vram && enough_bandwidth && ws->info.has_dedicated_vram && !(ws->perftest & RADV_PERFTEST_NO_SAM)) ||
-      (ws->perftest & RADV_PERFTEST_SAM);
+   bool use_sam = enough_vram && enough_bandwidth && ws->info.has_dedicated_vram;
    return use_sam ? RADEON_DOMAIN_VRAM : RADEON_DOMAIN_GTT;
 }
 
@@ -242,7 +249,7 @@ radv_amdgpu_cs_bo_create(struct radv_amdgpu_cs *cs, uint32_t ib_size)
    const bool can_always_use_ib2 = cs->ws->info.gfx_level >= GFX8 && cs->hw_ip == AMD_IP_GFX;
    const bool avoid_vram = cs->is_secondary && !can_always_use_ib2;
    const enum radeon_bo_domain domain = avoid_vram ? RADEON_DOMAIN_GTT : radv_amdgpu_cs_domain(ws);
-   const enum radeon_bo_flag gtt_wc_flag = avoid_vram ? 0 : RADEON_FLAG_GTT_WC;
+   const enum radeon_bo_flag gtt_wc_flag = domain == RADEON_DOMAIN_GTT ? 0 : RADEON_FLAG_GTT_WC;
    /* Bypass GL2 because command buffers are read only once and it's better for latency. */
    const enum radeon_bo_flag flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
                                      RADEON_FLAG_READ_ONLY | RADEON_FLAG_GL2_BYPASS | gtt_wc_flag;
@@ -274,6 +281,7 @@ radv_amdgpu_cs_get_new_ib(struct ac_cmdbuf *_cs, uint32_t ib_size)
    cs->base.max_dw = ib_size / 4 - 4;
    cs->ib.size = 0;
    cs->ib.ip_type = cs->hw_ip;
+   cs->last_cp_dma_header = NULL;
 
    if (cs->chain_ib)
       cs->ib_size_ptr = &cs->ib.size;
@@ -305,8 +313,8 @@ radv_amdgpu_cs_create(struct radeon_winsys *ws, enum amd_ip_type ip_type, bool i
    cs->ws = radv_amdgpu_winsys(ws);
    radv_amdgpu_init_cs(cs, ip_type);
 
-   cs->chain_ib = cs->ws->chain_ib && (ip_type == AMD_IP_GFX || ip_type == AMD_IP_COMPUTE) &&
-                  !(is_secondary && !cs->ws->info.can_chain_ib2);
+   cs->chain_ib =
+      (ip_type == AMD_IP_GFX || ip_type == AMD_IP_COMPUTE) && !(is_secondary && !cs->ws->info.can_chain_ib2);
 
    VkResult result = radv_amdgpu_cs_get_new_ib(&cs->base, ib_size);
    if (result != VK_SUCCESS) {
@@ -382,16 +390,14 @@ radv_amdgpu_cs_emit_nops(struct radv_amdgpu_cs *cs, const unsigned num_dw)
       radeon_emit_unchecked(&cs->base, nop_packet);
 }
 
-static void
+static bool
 radv_amdgpu_cs_add_ib_buffer(struct radv_amdgpu_cs *cs, struct radeon_winsys_bo *bo, uint64_t va, uint32_t cdw)
 {
    if (cs->num_ib_buffers == cs->max_num_ib_buffers) {
       unsigned max_num_ib_buffers = MAX2(1, cs->max_num_ib_buffers * 2);
       struct radv_amdgpu_ib *ib_buffers = realloc(cs->ib_buffers, max_num_ib_buffers * sizeof(*ib_buffers));
-      if (!ib_buffers) {
-         cs->status = VK_ERROR_OUT_OF_HOST_MEMORY;
-         return;
-      }
+      if (!ib_buffers)
+         return false;
       cs->max_num_ib_buffers = max_num_ib_buffers;
       cs->ib_buffers = ib_buffers;
    }
@@ -399,6 +405,7 @@ radv_amdgpu_cs_add_ib_buffer(struct radv_amdgpu_cs *cs, struct radeon_winsys_bo 
    cs->ib_buffers[cs->num_ib_buffers].bo = bo;
    cs->ib_buffers[cs->num_ib_buffers].va = va;
    cs->ib_buffers[cs->num_ib_buffers++].cdw = cdw;
+   return true;
 }
 
 static void
@@ -407,6 +414,19 @@ radv_amdgpu_restore_last_ib(struct radv_amdgpu_cs *cs)
    struct radv_amdgpu_ib *ib = &cs->ib_buffers[--cs->num_ib_buffers];
    assert(ib->bo);
    cs->ib_buffer = ib->bo;
+}
+
+static void
+radv_amdgpu_cs_set_error(struct radv_amdgpu_cs *cs, VkResult result)
+{
+   cs->status = result;
+   cs->base.cdw = 0;
+
+   /* If the current IB has been finalized, make the last IB current again to keep the CS in a
+    * consistent state until it's reset or destroyed.
+    */
+   if (!cs->ib_buffer)
+      radv_amdgpu_restore_last_ib(cs);
 }
 
 static void
@@ -419,31 +439,40 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
       return;
    }
 
+   if (!cs->chain_ib && cs->ws->info.max_submitted_ibs[cs->hw_ip] == 1) {
+      /* This IP can't submit more than one IB, the CS can't grow. */
+      fprintf(stderr, "radv/amdgpu: Failed to grow the command buffer, only one IB is allowed for this IP.\n");
+      radv_amdgpu_cs_set_error(cs, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
    const uint32_t ib_alignment = cs->ws->info.ip[cs->hw_ip].ib_alignment;
 
-   cs->ws->base.cs_finalize(_cs);
-
-   uint64_t ib_size = MAX2(min_size * 4 + 16, cs->base.max_dw * 4 * 2);
-
-   ib_size = align(MIN2(ib_size, ~C_3F3_IB_SIZE), ib_alignment);
-
-   VkResult result = radv_amdgpu_cs_bo_create(cs, ib_size);
-
+   VkResult result = cs->ws->base.cs_finalize(_cs);
    if (result != VK_SUCCESS) {
-      cs->base.cdw = 0;
-      cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      radv_amdgpu_restore_last_ib(cs);
+      radv_amdgpu_cs_set_error(cs, result);
+      return;
+   }
+
+   const uint64_t max_ib_bytes = ROUND_DOWN_TO(~C_3F3_IB_SIZE * 4, ib_alignment);
+   uint64_t ib_bytes = MAX2(min_size * 4 + 16, cs->base.max_dw * 4 * 2);
+
+   ib_bytes = MIN2(align64(ib_bytes, ib_alignment), max_ib_bytes);
+
+   result = radv_amdgpu_cs_bo_create(cs, ib_bytes);
+   if (result != VK_SUCCESS) {
+      radv_amdgpu_cs_set_error(cs, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
       return;
    }
 
    cs->ib_mapped = radv_buffer_map(&cs->ws->base, cs->ib_buffer);
    if (!cs->ib_mapped) {
       cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
-      cs->base.cdw = 0;
+      cs->ib_buffer = NULL;
 
       /* VK_ERROR_MEMORY_MAP_FAILED is not valid for vkEndCommandBuffer. */
-      cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      radv_amdgpu_restore_last_ib(cs);
+      radv_amdgpu_cs_set_error(cs, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
    }
 
@@ -461,7 +490,24 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
    cs->base.buf = (uint32_t *)cs->ib_mapped;
    cs->base.cdw = 0;
    cs->base.reserved_dw = 0;
-   cs->base.max_dw = ib_size / 4 - 4;
+   cs->base.max_dw = ib_bytes / 4 - 4;
+   cs->last_cp_dma_header = NULL;
+}
+
+static void
+radv_amdgpu_cs_set_last_cp_dma_header(struct ac_cmdbuf *_cs, uint32_t *ib_ptr)
+{
+   struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
+
+   cs->last_cp_dma_header = ib_ptr;
+}
+
+static uint32_t *
+radv_amdgpu_cs_get_last_cp_dma_header(struct ac_cmdbuf *_cs)
+{
+   struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
+
+   return cs->last_cp_dma_header;
 }
 
 static void
@@ -512,9 +558,14 @@ radv_amdgpu_cs_finalize(struct ac_cmdbuf *_cs)
       radv_amdgpu_winsys_cs_pad(_cs, 0);
    }
 
-   /* Append the current (last) IB to the array of IB buffers. */
-   radv_amdgpu_cs_add_ib_buffer(cs, cs->ib_buffer, cs->ib_buffer->va,
-                                cs->chain_ib ? G_3F3_IB_SIZE(*cs->ib_size_ptr) : cs->base.cdw);
+   /* Append the current (last) IB to the array of IB buffers. If that fails, keep it as the current
+    * IB so that it's freed or reused when the CS is destroyed or reset.
+    */
+   if (!radv_amdgpu_cs_add_ib_buffer(cs, cs->ib_buffer, cs->ib_buffer->va,
+                                     cs->chain_ib ? G_3F3_IB_SIZE(*cs->ib_size_ptr) : cs->base.cdw)) {
+      cs->status = VK_ERROR_OUT_OF_HOST_MEMORY;
+      return cs->status;
+   }
 
    /* Prevent freeing this BO twice. */
    cs->ib_buffer = NULL;
@@ -533,6 +584,7 @@ radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
    cs->base.cdw = 0;
    cs->base.reserved_dw = 0;
    cs->status = VK_SUCCESS;
+   cs->last_cp_dma_header = NULL;
 
    for (unsigned i = 0; i < cs->num_buffers; ++i) {
       unsigned hash = cs->handles[i].bo_handle & (ARRAY_SIZE(cs->buffer_hash_table) - 1);
@@ -743,6 +795,9 @@ radv_amdgpu_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_c
          if (parent->base.cdw + cdw > parent->base.max_dw)
             radv_amdgpu_cs_grow(&parent->base, cdw);
 
+         if (parent->status != VK_SUCCESS)
+            return;
+
          parent->base.reserved_dw = MAX2(parent->base.reserved_dw, parent->base.cdw + cdw);
 
          mapped = radv_buffer_map(&ws->base, ib->bo);
@@ -802,17 +857,23 @@ radv_amdgpu_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
                             false);
 
       /* Keep pointers for patching later. */
-      uint64_t *ib_va_ptr = (uint64_t *)(cs->base.buf + cs->base.cdw - 3);
+      uint32_t *ib_va_ptr = cs->base.buf + cs->base.cdw - 3;
       uint32_t *ib_size_ptr = cs->base.buf + cs->base.cdw - 1;
 
-      /* Writeback L2 because CP isn't coherent with L2 on GFX6-8. */
+      /* L2 should typically already be invalidated here, but GFX8 seems to need another L2
+       * invalidation after the above WRITE_DATA packet.
+       */
       if (cs->ws->info.gfx_level == GFX8) {
          ac_emit_cp_acquire_mem(&cs->base, GFX8, AMD_IP_COMPUTE, V_581A_MICRO_ENGINE,
                                 S_0301F0_TC_WB_ACTION_ENA(1) | S_0301F0_TC_NC_ACTION_ENA(1), NULL, NULL);
       }
 
       /* Finalize the current CS. */
-      cs->ws->base.cs_finalize(_cs);
+      VkResult result = cs->ws->base.cs_finalize(_cs);
+      if (result != VK_SUCCESS) {
+         radv_amdgpu_cs_set_error(cs, result);
+         return;
+      }
 
       /* Chain the current CS to the DGC CS. */
       _cs->buf[_cs->cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
@@ -823,30 +884,34 @@ radv_amdgpu_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
       /* Allocate a new CS BO with initial size. */
       const uint64_t ib_size = radv_amdgpu_cs_get_initial_size(cs->ws, cs->hw_ip);
 
-      VkResult result = radv_amdgpu_cs_bo_create(cs, ib_size);
+      result = radv_amdgpu_cs_bo_create(cs, ib_size);
       if (result != VK_SUCCESS) {
-         cs->base.cdw = 0;
-         cs->status = result;
+         radv_amdgpu_cs_set_error(cs, result);
          return;
       }
 
       cs->ib_mapped = radv_buffer_map(&cs->ws->base, cs->ib_buffer);
       if (!cs->ib_mapped) {
-         cs->base.cdw = 0;
-         cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
+         cs->ib_buffer = NULL;
+
+         radv_amdgpu_cs_set_error(cs, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
 
       cs->ws->base.cs_add_buffer(&cs->base, cs->ib_buffer);
 
       /* Chain back the trailer (DGC CS) to the newly created one. */
-      *ib_va_ptr = radv_amdgpu_winsys_bo(cs->ib_buffer)->base.va;
+      const uint64_t new_ib_va = radv_amdgpu_winsys_bo(cs->ib_buffer)->base.va;
+      ib_va_ptr[0] = new_ib_va;
+      ib_va_ptr[1] = new_ib_va >> 32;
       cs->ib_size_ptr = ib_size_ptr;
 
       cs->base.buf = (uint32_t *)cs->ib_mapped;
       cs->base.cdw = 0;
       cs->base.reserved_dw = 0;
       cs->base.max_dw = ib_size / 4 - 4;
+      cs->last_cp_dma_header = NULL;
    }
 }
 
@@ -1030,6 +1095,8 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
    const unsigned ib_array_size = MIN2(RADV_MAX_IBS_PER_SUBMIT, num_ibs);
 
    STACK_ARRAY(struct radv_amdgpu_cs_ib_info, ibs, ib_array_size);
+   if (!ibs)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    struct drm_amdgpu_bo_list_entry *handles = NULL;
    unsigned num_handles = 0;
@@ -1061,6 +1128,12 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
       unsigned num_submitted_ibs = 0;
       unsigned ibs_per_ip[AMD_NUM_IP_TYPES] = {0};
 
+      /* Reserve slots for the preambles/postambles. */
+      for (unsigned i = 0; i < preamble_count; ++i)
+         ibs_per_ip[radv_amdgpu_cs(preambles[i])->hw_ip]++;
+      for (unsigned i = 0; i < postamble_count; ++i)
+         ibs_per_ip[radv_amdgpu_cs(postamble_cs[i])->hw_ip]++;
+
       /* Copy preambles to the submission. */
       for (unsigned i = 0; i < preamble_count; ++i) {
          /* Assume that the full preamble fits into 1 IB. */
@@ -1073,11 +1146,10 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
          assert(cs->num_ib_buffers == 1);
          ib = radv_amdgpu_cs_ib_to_info(cs, cs->ib_buffers[0]);
 
-         if (secure && ((ib.ip_type == AMDGPU_HW_IP_GFX) || (ib.ip_type == AMDGPU_HW_IP_DMA)))
+         if (secure && ib.ip_type == AMDGPU_HW_IP_GFX)
             ib.flags |= AMDGPU_IB_FLAGS_SECURE;
 
          ibs[num_submitted_ibs++] = ib;
-         ibs_per_ip[cs->hw_ip]++;
       }
 
       for (unsigned i = 0; i < ib_per_submit && cs_idx < cs_count; ++i) {
@@ -1128,7 +1200,7 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
          if (uses_shadow_regs && ib.ip_type == AMDGPU_HW_IP_GFX)
             ib.flags |= AMDGPU_IB_FLAG_PREEMPT;
 
-         if (secure && ((ib.ip_type == AMDGPU_HW_IP_GFX) || (ib.ip_type == AMDGPU_HW_IP_DMA)))
+         if (secure && ib.ip_type == AMDGPU_HW_IP_GFX)
             ib.flags |= AMDGPU_IB_FLAGS_SECURE;
 
          assert(num_submitted_ibs < ib_array_size);
@@ -1151,8 +1223,10 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
          ib = radv_amdgpu_cs_ib_to_info(cs, cs->ib_buffers[0]);
 
          ibs[num_submitted_ibs++] = ib;
-         ibs_per_ip[cs->hw_ip]++;
       }
+
+      /* Only signal the client semaphore if this is the last submit. */
+      sem_info->cs_emit_signal = cs_idx == cs_count;
 
       /* Submit the CS. */
       request.number_of_ibs = num_submitted_ibs;
@@ -1195,8 +1269,12 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
             return VK_ERROR_DEVICE_LOST;
          }
 
-         sync_accumulate("radv", &fd, fd2);
+         ret = sync_accumulate("radv", &fd, fd2);
          close(fd2);
+         if (ret < 0) {
+            close(fd);
+            return VK_ERROR_DEVICE_LOST;
+         }
       }
       for (unsigned i = 0; i < sem_info->wait.timeline_syncobj_count; ++i) {
          int fd2;
@@ -1210,15 +1288,19 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
             uint64_t point;
             ret = ac_drm_cs_syncobj_query2(ctx->ws->dev, &sem_info->wait.syncobj[i + sem_info->wait.syncobj_count],
                                            &point, 1, 0);
-            if (!ret && point >= sem_info->wait.points[i])
+            if (!ret && sem_info->wait.points[i] && point >= sem_info->wait.points[i])
                continue;
 
             close(fd);
             return VK_ERROR_DEVICE_LOST;
          }
 
-         sync_accumulate("radv", &fd, fd2);
+         ret = sync_accumulate("radv", &fd, fd2);
          close(fd2);
+         if (ret < 0) {
+            close(fd);
+            return VK_ERROR_DEVICE_LOST;
+         }
       }
       ret = ac_drm_cs_syncobj_import_sync_file(ctx->ws->dev, queue_syncobj, fd);
       close(fd);
@@ -1368,11 +1450,10 @@ radv_amdgpu_winsys_get_cpu_addr(void *_cs, uint64_t addr, struct ac_addr_info *i
 
       if (addr >= bo->base.va && addr - bo->base.va < bo->base.size) {
          void *map = radv_buffer_map(&cs->ws->base, &bo->base);
-         if (map) {
+         if (map)
             info->cpu_addr = (char *)map + (addr - bo->base.va);
-            info->valid = true;
-            return;
-         }
+         info->valid = true;
+         return;
       }
    }
    u_rwlock_rdlock(&cs->ws->global_bo_list.lock);
@@ -1380,12 +1461,11 @@ radv_amdgpu_winsys_get_cpu_addr(void *_cs, uint64_t addr, struct ac_addr_info *i
       struct radv_amdgpu_winsys_bo *bo = cs->ws->global_bo_list.bos[i];
       if (addr >= bo->base.va && addr - bo->base.va < bo->base.size) {
          void *map = radv_buffer_map(&cs->ws->base, &bo->base);
-         if (map) {
-            u_rwlock_rdunlock(&cs->ws->global_bo_list.lock);
-            info->valid = true;
+         if (map)
             info->cpu_addr = (char *)map + (addr - bo->base.va);
-            return;
-         }
+         info->valid = true;
+         u_rwlock_rdunlock(&cs->ws->global_bo_list.lock);
+         return;
       }
    }
    u_rwlock_rdunlock(&cs->ws->global_bo_list.lock);
@@ -1421,57 +1501,66 @@ radv_amdgpu_winsys_cs_dump(struct ac_cmdbuf *_cs, FILE *file, const int *trace_i
                          type == RADV_CS_DUMP_TYPE_POSTAMBLE_IBS;
    const bool dump_ctx_rolls = type == RADV_CS_DUMP_TYPE_CTX_ROLLS;
 
-   if (cs->chain_ib) {
+   if (cs->chain_ib && dump_ibs) {
       struct radv_amdgpu_cs_ib_info ib_info = radv_amdgpu_cs_ib_to_info(cs, cs->ib_buffers[0]);
 
       struct ac_addr_info addr_info;
       radv_amdgpu_winsys_get_cpu_addr(cs, ib_info.ib_mc_address, &addr_info);
       assert(addr_info.cpu_addr);
 
-      if (dump_ibs) {
-         struct ac_ib_parser ib_parser = {
-            .f = file,
-            .ib = addr_info.cpu_addr,
-            .num_dw = cs->ib_buffers[0].cdw,
-            .trace_ids = trace_ids,
-            .trace_id_count = trace_id_count,
-            .gfx_level = ws->info.gfx_level,
-            .vcn_version = ws->info.vcn_ip_version,
-            .family = ws->info.family,
-            .ip_type = cs->hw_ip,
-            .addr_callback = radv_amdgpu_winsys_get_cpu_addr,
-            .addr_callback_data = cs,
-            .annotations = cs->annotations,
-         };
+      struct ac_ib_parser ib_parser = {
+         .f = file,
+         .ib = addr_info.cpu_addr,
+         .num_dw = cs->ib_buffers[0].cdw,
+         .trace_ids = trace_ids,
+         .trace_id_count = trace_id_count,
+         .gfx_level = ws->info.gfx_level,
+         .vcn_version = ws->info.vcn_ip_version,
+         .sdma_version = ws->info.sdma_ip_version,
+         .family = ws->info.family,
+         .ip_type = cs->hw_ip,
+         .addr_callback = radv_amdgpu_winsys_get_cpu_addr,
+         .addr_callback_data = cs,
+         .annotations = cs->annotations,
+      };
 
-         char name[64];
-         snprintf(name, sizeof(name), "%s IB", radv_amdgpu_get_dump_ibs_str(type));
+      char name[64];
+      snprintf(name, sizeof(name), "%s IB", radv_amdgpu_get_dump_ibs_str(type));
 
-         ac_parse_ib(&ib_parser, name);
-      } else {
-         uint32_t *ib_dw = addr_info.cpu_addr;
-         ac_gather_context_rolls(file, &ib_dw, &cs->ib_buffers[0].cdw, 1, cs->annotations, &ws->info);
-      }
+      ac_parse_ib(&ib_parser, name);
    } else {
-      uint32_t **ibs = dump_ctx_rolls ? malloc(cs->num_ib_buffers * sizeof(uint32_t *)) : NULL;
-      uint32_t *ib_dw_sizes = dump_ctx_rolls ? malloc(cs->num_ib_buffers * sizeof(uint32_t)) : NULL;
+      /* Context rolls are gathered from every IB, chained or not. */
+      uint32_t *ib_dw_sizes = NULL;
+      uint32_t **ibs = NULL;
+
+      if (dump_ctx_rolls) {
+         ibs = calloc(cs->num_ib_buffers, sizeof(uint32_t *));
+         if (!ibs)
+            return;
+
+         ib_dw_sizes = calloc(cs->num_ib_buffers, sizeof(uint32_t));
+         if (!ib_dw_sizes) {
+            free(ibs);
+            return;
+         }
+      }
 
       for (unsigned i = 0; i < cs->num_ib_buffers; i++) {
          struct radv_amdgpu_ib *ib = &cs->ib_buffers[i];
-         char name[64];
          void *mapped;
 
          mapped = radv_buffer_map(&ws->base, ib->bo);
          if (!mapped)
             continue;
 
-         if (cs->num_ib_buffers > 1) {
-            snprintf(name, sizeof(name), "%s IB (chunk %d)", radv_amdgpu_get_dump_ibs_str(type), i);
-         } else {
-            snprintf(name, sizeof(name), "%s IB", radv_amdgpu_get_dump_ibs_str(type));
-         }
-
          if (dump_ibs) {
+            char name[64];
+            if (cs->num_ib_buffers > 1) {
+               snprintf(name, sizeof(name), "%s IB (chunk %d)", radv_amdgpu_get_dump_ibs_str(type), i);
+            } else {
+               snprintf(name, sizeof(name), "%s IB", radv_amdgpu_get_dump_ibs_str(type));
+            }
+
             struct ac_ib_parser ib_parser = {
                .f = file,
                .ib = mapped,
@@ -1480,6 +1569,7 @@ radv_amdgpu_winsys_cs_dump(struct ac_cmdbuf *_cs, FILE *file, const int *trace_i
                .trace_id_count = trace_id_count,
                .gfx_level = ws->info.gfx_level,
                .vcn_version = ws->info.vcn_ip_version,
+               .sdma_version = ws->info.sdma_ip_version,
                .family = ws->info.family,
                .ip_type = cs->hw_ip,
                .addr_callback = radv_amdgpu_winsys_get_cpu_addr,
@@ -1517,12 +1607,20 @@ radv_amdgpu_winsys_cs_annotate(struct ac_cmdbuf *_cs, const char *annotation)
    struct hash_entry *entry = _mesa_hash_table_search(cs->annotations, _cs->buf + _cs->cdw);
    if (entry) {
       char *old_annotation = entry->data;
-      char *new_annotation = calloc(strlen(old_annotation) + strlen(annotation) + 5, 1);
+      char *new_annotation;
+
+      new_annotation = calloc(strlen(old_annotation) + strlen(annotation) + 5, 1);
+      if (!new_annotation)
+         return;
+
       sprintf(new_annotation, "%s -> %s", old_annotation, annotation);
       free(old_annotation);
       _mesa_hash_table_insert(cs->annotations, _cs->buf + _cs->cdw, new_annotation);
    } else {
-      _mesa_hash_table_insert(cs->annotations, _cs->buf + _cs->cdw, strdup(annotation));
+      char *new_annotation = strdup(annotation);
+      if (!new_annotation)
+         return;
+      _mesa_hash_table_insert(cs->annotations, _cs->buf + _cs->cdw, new_annotation);
    }
 }
 
@@ -1906,6 +2004,8 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
    ws->base.cs_create = radv_amdgpu_cs_create;
    ws->base.cs_destroy = radv_amdgpu_cs_destroy;
    ws->base.cs_grow = radv_amdgpu_cs_grow;
+   ws->base.cs_set_last_cp_dma_header = radv_amdgpu_cs_set_last_cp_dma_header;
+   ws->base.cs_get_last_cp_dma_header = radv_amdgpu_cs_get_last_cp_dma_header;
    ws->base.cs_finalize = radv_amdgpu_cs_finalize;
    ws->base.cs_reset = radv_amdgpu_cs_reset;
    ws->base.cs_chain = radv_amdgpu_cs_chain;

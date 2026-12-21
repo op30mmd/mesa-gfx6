@@ -114,6 +114,7 @@ struct vk_meta_device {
    bool use_stencil_export;
 
    bool use_rect_list_pipeline;
+   bool sw_clamp_int_blits;
 
    struct {
       /* Optimal workgroup size for each possible chunk size. This should be
@@ -185,7 +186,7 @@ enum vk_meta_object_key_type {
    VK_META_OBJECT_KEY_HPLOC,
 
    /* Should be used as an offset for driver-specific object types. */
-   VK_META_OBJECT_KEY_DRIVER_OFFSET = 0x80000000,
+   VK_META_OBJECT_KEY_DRIVER_OFFSET = 0x40000000,
 };
 
 uint64_t vk_meta_lookup_object(struct vk_meta_device *meta,

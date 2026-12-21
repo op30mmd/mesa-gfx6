@@ -27,11 +27,10 @@
 #include "etnaviv_compiler.h"
 #include "etnaviv_compiler_nir.h"
 #include "etnaviv_debug.h"
-#include "etnaviv_disk_cache.h"
 #include "util/ralloc.h"
 
 struct etna_compiler *
-etna_compiler_create(const char *renderer, const struct etna_core_info *info)
+etna_compiler_create(const struct etna_core_info *info)
 {
    struct etna_compiler *compiler = rzalloc(NULL, struct etna_compiler);
    bool has_sign_floor_ceil = etna_core_has_feature(info, ETNA_FEATURE_HAS_SIGN_FLOOR_CEIL);
@@ -45,14 +44,12 @@ etna_compiler_create(const char *renderer, const struct etna_core_info *info)
       .float_mul_add16 = nir_float_muladd_support_has_fmad | nir_float_muladd_support_fuse,
       .float_mul_add32 = nir_float_muladd_support_has_fmad | nir_float_muladd_support_fuse,
       .float_mul_add64 = nir_float_muladd_support_has_fmad | nir_float_muladd_support_fuse,
-      .lower_uadd_carry = true,
-      .lower_usub_borrow = true,
-      .lower_mul_high = true,
+      .lower_mul_high = info->halti < 2,
+      .lower_mul_2x32_64 = true,
       .lower_bitops = true,
       .lower_bitfield_insert = info->halti < 5,
       .lower_flrp32 = true,
       .lower_fmod = true,
-      .lower_fdph = true,
       .lower_insert_byte = true,
       .lower_insert_word = true,
       .lower_fdiv = true, /* !specs->has_new_transcendentals */
@@ -71,13 +68,17 @@ etna_compiler_create(const char *renderer, const struct etna_core_info *info)
       .lower_pack_64_2x32_split = true,
       .lower_pack_half_2x16 = true,
       .lower_pack_snorm_2x16 = true,
+      .lower_pack_snorm_4x8 = true,
       .lower_pack_split = true,
       .lower_pack_unorm_2x16 = true,
+      .lower_pack_unorm_4x8 = true,
       .lower_unpack_32_2x16_split = true,
       .lower_unpack_64_2x32_split = true,
       .lower_unpack_half_2x16 = true,
       .lower_unpack_snorm_2x16 = true,
+      .lower_unpack_snorm_4x8 = true,
       .lower_unpack_unorm_2x16 = true,
+      .lower_unpack_unorm_4x8 = true,
       .lower_find_lsb = true,
       .lower_ifind_msb = true,
       .lower_ufind_msb = true,
@@ -91,15 +92,12 @@ etna_compiler_create(const char *renderer, const struct etna_core_info *info)
       compiler = NULL;
    }
 
-   etna_disk_cache_init(compiler, renderer);
-
    return compiler;
 }
 
 void
 etna_compiler_destroy(const struct etna_compiler *compiler)
 {
-   disk_cache_destroy(compiler->disk_cache);
    ralloc_free((void *)compiler);
 }
 

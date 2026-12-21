@@ -48,7 +48,7 @@ radv_create_buffer(struct radv_device *device, const VkBufferCreateInfo *pCreate
 
    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
 
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    /* reject buffers that are larger than maxBufferSize on Android, which
     * might not have VK_KHR_maintenance4
     */
@@ -185,8 +185,7 @@ radv_get_buffer_memory_requirements(struct radv_device *device, VkDeviceSize siz
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
-   pMemoryRequirements->memoryRequirements.memoryTypeBits =
-      ((1u << pdev->memory_properties.memoryTypeCount) - 1u) & ~pdev->memory_types_32bit;
+   pMemoryRequirements->memoryRequirements.memoryTypeBits = device->memory_types_allowed;
 
    /* Force 32-bit address-space for descriptor buffers usage because they are passed to shaders
     * through 32-bit pointers.
@@ -194,7 +193,9 @@ radv_get_buffer_memory_requirements(struct radv_device *device, VkDeviceSize siz
    if (usage &
        (VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
         VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT | VK_BUFFER_USAGE_2_DESCRIPTOR_HEAP_BIT_EXT))
-      pMemoryRequirements->memoryRequirements.memoryTypeBits = pdev->memory_types_32bit;
+      pMemoryRequirements->memoryRequirements.memoryTypeBits &= pdev->memory_types_32bit;
+   else
+      pMemoryRequirements->memoryRequirements.memoryTypeBits &= ~pdev->memory_types_32bit;
 
    if (flags & VK_BUFFER_CREATE_PROTECTED_BIT)
       pMemoryRequirements->memoryRequirements.memoryTypeBits &= pdev->memory_types_protected;
@@ -206,6 +207,19 @@ radv_get_buffer_memory_requirements(struct radv_device *device, VkDeviceSize siz
          pMemoryRequirements->memoryRequirements.alignment = radv_dgc_get_buffer_alignment(device);
       else
          pMemoryRequirements->memoryRequirements.alignment = 16;
+   }
+
+   /* The base address of the bitstream buffer also needs to be aligned to bitstream_address_alignment. */
+   if (usage & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR) {
+      pMemoryRequirements->memoryRequirements.alignment =
+         MAX2(pMemoryRequirements->memoryRequirements.alignment,
+              pdev->info.video_caps.enc[AC_VIDEO_CODEC_AVC].bitstream_address_alignment);
+   }
+
+   if (usage & VK_BUFFER_USAGE_2_VIDEO_DECODE_SRC_BIT_KHR) {
+      pMemoryRequirements->memoryRequirements.alignment =
+         MAX2(pMemoryRequirements->memoryRequirements.alignment,
+              pdev->info.video_caps.dec[AC_VIDEO_CODEC_AVC].bitstream_address_alignment);
    }
 
    /* Top level acceleration structures need the bottom 6 bits to store
@@ -278,10 +292,7 @@ radv_bo_create(struct radv_device *device, struct vk_object_base *object, uint64
    /* Pad the BO with an extra VM page to mitigate OOB access from SMEM instructions.
     * This doesn't allocate extra memory, just writes an extra page table entry.
     */
-   if (device->compiler_info.key.mitigate_smem_oob && !is_internal)
-      flags |= RADEON_FLAG_VM_PAD_1PAGE;
-
-   if (pdev->info.has_smem_partial_oob_access_bug && !is_internal)
+   if (radv_use_vm_pad_1page(pdev) && !is_internal)
       flags |= RADEON_FLAG_VM_PAD_1PAGE;
 
    result = ws->buffer_create(ws, size, alignment, domain, flags, priority, address, out_bo);
@@ -335,15 +346,15 @@ radv_bo_virtual_bind(struct radv_device *device, struct vk_object_base *object, 
 }
 
 VkResult
-radv_bo_from_fd(struct radv_device *device, int fd, unsigned priority, struct radv_device_memory *mem,
-                uint64_t *alloc_size)
+radv_bo_from_fd(struct radv_device *device, int fd, enum radeon_bo_flag flags, unsigned priority,
+                struct radv_device_memory *mem, uint64_t *alloc_size)
 {
    struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_instance *instance = radv_physical_device_instance(pdev);
    struct radeon_winsys *ws = device->ws;
    VkResult result;
 
-   result = ws->buffer_from_fd(ws, fd, priority, &mem->bo, alloc_size);
+   result = ws->buffer_from_fd(ws, fd, flags, priority, &mem->bo, alloc_size);
    if (result != VK_SUCCESS)
       return result;
 

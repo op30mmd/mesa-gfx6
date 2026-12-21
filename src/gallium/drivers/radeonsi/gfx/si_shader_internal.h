@@ -29,7 +29,7 @@ struct si_shader_args {
    struct ac_arg small_prim_cull_info;
    struct ac_arg gs_attr_address;
    /* API VS */
-   struct ac_arg vb_descriptors[5];
+   union si_vbo_args vbo;
    /* VS state bits. See the VS_STATE_* and GS_STATE_* definitions. */
    struct ac_arg vs_state_bits;
    struct ac_arg vs_blit_inputs;
@@ -43,8 +43,8 @@ struct si_shader_args {
    /* CS */
    struct ac_arg block_size;
    struct ac_arg cs_user_data[2];
-   struct ac_arg cs_shaderbuf[3];
-   struct ac_arg cs_image[3];
+   struct ac_arg cs_shaderbuf[8];
+   struct ac_arg cs_image[8];
    /* TS and MS */
    struct ac_arg task_ring_addr;
    struct ac_arg mesh_scratch_ring_addr;

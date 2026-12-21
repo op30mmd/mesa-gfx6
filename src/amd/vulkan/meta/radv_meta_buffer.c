@@ -38,10 +38,9 @@ struct radv_fill_or_copy_memory_key {
 };
 
 static VkResult
-get_fill_or_copy_memory_pipeline(struct radv_device *device,
-                                 const ac_cs_clear_copy_buffer_options *const options,
-                                 const ac_cs_clear_copy_buffer_dispatch *const dispatch,
-                                 VkPipeline *pipeline_out, VkPipelineLayout *layout_out)
+get_fill_or_copy_memory_pipeline(struct radv_device *device, const ac_cs_clear_copy_buffer_options *const options,
+                                 const ac_cs_clear_copy_buffer_dispatch *const dispatch, VkPipeline *pipeline_out,
+                                 VkPipelineLayout *layout_out)
 {
    struct radv_fill_or_copy_memory_key key;
    VkResult result;
@@ -99,7 +98,13 @@ radv_clear_copy_buffer_options(const struct radv_cmd_buffer *const cmd_buffer)
       .info = &pdev->info,
       .nir_options = &device->compiler_info.nir_options[MESA_SHADER_COMPUTE],
       .addr_user_data = true,
-      .fail_if_slow = true,
+      .is_compute_queue = cmd_buffer->qf == RADV_QUEUE_COMPUTE,
+      /* Don't fail if CP DMA can't use L2. We prefer to use the compute path in that case.
+       * CP DMA (the fallback) doesn't support conditional rendering.
+       */
+      .fail_if_slow =
+         (pdev->drirc.performance.buffer_meta_path == RADV_BUFFER_META_PATH_AUTO && pdev->info.cp_dma_use_L2) &&
+         (!cmd_buffer->state.cond_render.enabled || cmd_buffer->state.cond_render.suspend_count),
    };
 
    return options;
@@ -110,10 +115,13 @@ radv_clear_copy_buffer_info(const struct radv_cmd_buffer *const cmd_buffer, cons
                             const uint64_t dst_va, const uint64_t size, const VkAddressCopyFlagsKHR src_copy_flags,
                             const VkAddressCopyFlagsKHR dst_copy_flags)
 {
+   const struct radv_device *const device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *const pdev = radv_device_physical(device);
    const ac_cs_clear_copy_buffer_info info = {
       .dst_offset = dst_va,
       .src_offset = src_va,
       .size = size,
+      .dwords_per_thread = radv_buffer_meta_path_get_dwords_per_thread(pdev->drirc.performance.buffer_meta_path),
       .dst_is_vram = dst_copy_flags & VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR,
       .src_is_vram = src_copy_flags & VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR,
       .dst_is_sparse = dst_copy_flags & VK_ADDRESS_COPY_SPARSE_BIT_KHR,
@@ -124,8 +132,7 @@ radv_clear_copy_buffer_info(const struct radv_cmd_buffer *const cmd_buffer, cons
 }
 
 static void
-radv_compute_fill_memory(struct radv_cmd_buffer *cmd_buffer,
-                         const ac_cs_clear_copy_buffer_options *const options,
+radv_compute_fill_memory(struct radv_cmd_buffer *cmd_buffer, const ac_cs_clear_copy_buffer_options *const options,
                          const ac_cs_clear_copy_buffer_dispatch *const dispatch)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
@@ -148,8 +155,7 @@ radv_compute_fill_memory(struct radv_cmd_buffer *cmd_buffer,
 }
 
 static void
-radv_compute_copy_memory(struct radv_cmd_buffer *cmd_buffer,
-                         const ac_cs_clear_copy_buffer_options *const options,
+radv_compute_copy_memory(struct radv_cmd_buffer *cmd_buffer, const ac_cs_clear_copy_buffer_options *const options,
                          const ac_cs_clear_copy_buffer_dispatch *const dispatch, const uint64_t size)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
@@ -175,29 +181,41 @@ radv_compute_copy_memory(struct radv_cmd_buffer *cmd_buffer,
    radv_utrace_end_compute_copy_memory(cmd_buffer);
 }
 
+static bool
+radv_prepare_cs_clear_copy_buffer(const struct radv_cmd_buffer *cmd_buffer,
+                                  const ac_cs_clear_copy_buffer_options *options,
+                                  const ac_cs_clear_copy_buffer_info *info, ac_cs_clear_copy_buffer_dispatch *out)
+{
+   const struct radv_device *const device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *const pdev = radv_device_physical(device);
+   const bool use_compute = ac_prepare_cs_clear_copy_buffer(options, info, out);
+
+   if (pdev->drirc.performance.buffer_meta_path == RADV_BUFFER_META_PATH_CP_DMA && out->cpdma_supported &&
+       (!cmd_buffer->state.cond_render.enabled || cmd_buffer->state.cond_render.suspend_count))
+      return false;
+
+   assert(use_compute || !radv_buffer_meta_path_forces_compute(pdev->drirc.performance.buffer_meta_path));
+   assert(use_compute || out->cpdma_supported);
+
+   return use_compute;
+}
+
 static uint32_t
 radv_fill_memory_internal(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *image, uint64_t dst_va,
-                          uint64_t size, uint32_t value, VkAddressCopyFlagsKHR dst_copy_flags)
+                          uint64_t size, uint32_t value, VkAddressCopyFlagsKHR dst_copy_flags, bool cp_coherent)
 {
    assert(!(dst_va & 3));
    assert(!(size & 3));
-
-   const struct radv_device *const device = radv_cmd_buffer_device(cmd_buffer);
-
-   if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
-      radv_sdma_fill_memory(device, cmd_buffer->cs, dst_va, size, value);
-      return 0;
-   }
+   assert(cmd_buffer->qf == RADV_QUEUE_GENERAL || cmd_buffer->qf == RADV_QUEUE_COMPUTE);
 
    const ac_cs_clear_copy_buffer_options options = radv_clear_copy_buffer_options(cmd_buffer);
    ac_cs_clear_copy_buffer_dispatch dispatch = {0};
-   ac_cs_clear_copy_buffer_info info =
-      radv_clear_copy_buffer_info(cmd_buffer, 0, dst_va, size, 0, dst_copy_flags);
+   ac_cs_clear_copy_buffer_info info = radv_clear_copy_buffer_info(cmd_buffer, 0, dst_va, size, 0, dst_copy_flags);
 
    info.clear_value[0] = value;
    info.clear_value_size = sizeof(uint32_t);
 
-   const bool use_compute = ac_prepare_cs_clear_copy_buffer(&options, &info, &dispatch);
+   const bool use_compute = radv_prepare_cs_clear_copy_buffer(cmd_buffer, &options, &info, &dispatch);
    uint32_t flush_bits = 0;
 
    if (use_compute) {
@@ -207,9 +225,11 @@ radv_fill_memory_internal(struct radv_cmd_buffer *cmd_buffer, const struct radv_
                    radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                                          VK_ACCESS_2_SHADER_WRITE_BIT, 0, image, NULL);
    } else if (size) {
-      const struct radv_physical_device *pdev = radv_device_physical(device);
+      const struct radv_physical_device *pdev = radv_device_physical(radv_cmd_buffer_device(cmd_buffer));
 
-      radv_cp_dma_fill_memory(cmd_buffer, dst_va, size, value);
+      assert(!cmd_buffer->state.cond_render.enabled || cmd_buffer->state.cond_render.suspend_count);
+      radv_cp_dma_fill_memory(cmd_buffer, dst_va, size, value, image || cp_coherent);
+      flush_bits = AC_BARRIER_SYNC_CP_DMA;
 
       if (image) {
          if (pdev->info.gfx_level == GFX6 && !pdev->info.cp_dma_use_L2) {
@@ -224,8 +244,8 @@ radv_fill_memory_internal(struct radv_cmd_buffer *cmd_buffer, const struct radv_
                flush_bits |= AC_BARRIER_SYNC_AND_INV_CB_META;
             }
          } else {
-            flush_bits = radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COPY_BIT,
-                                               VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, image, NULL);
+            flush_bits |= radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                                VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, image, NULL);
          }
       }
    }
@@ -235,9 +255,9 @@ radv_fill_memory_internal(struct radv_cmd_buffer *cmd_buffer, const struct radv_
 
 uint32_t
 radv_fill_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t va, uint64_t size, uint32_t value,
-                 VkAddressCopyFlagsKHR copy_flags)
+                 VkAddressCopyFlagsKHR copy_flags, bool cp_coherent)
 {
-   return radv_fill_memory_internal(cmd_buffer, NULL, va, size, value, copy_flags);
+   return radv_fill_memory_internal(cmd_buffer, NULL, va, size, value, copy_flags, cp_coherent);
 }
 
 uint32_t
@@ -252,20 +272,30 @@ radv_fill_image(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *ima
 
    radv_cs_add_buffer(device->ws, cs->b, bo);
 
-   return radv_fill_memory_internal(cmd_buffer, image, va, size, value, copy_flags);
+   assert(cmd_buffer->qf == RADV_QUEUE_GENERAL || cmd_buffer->qf == RADV_QUEUE_COMPUTE);
+
+   return radv_fill_memory_internal(cmd_buffer, image, va, size, value, copy_flags, false);
 }
 
-uint32_t
-radv_fill_buffer(struct radv_cmd_buffer *cmd_buffer, struct radeon_winsys_bo *bo, uint64_t va, uint64_t size,
-                 uint32_t value)
+ALWAYS_INLINE static void
+radv_cmd_fill_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t dst_va, uint64_t fill_size, uint32_t data,
+                     VkAddressCopyFlagsKHR dst_copy_flags)
 {
-   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-   const VkAddressCopyFlagsKHR copy_flags = radv_get_copy_flags_from_bo(bo);
-   struct radv_cmd_stream *cs = cmd_buffer->cs;
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
 
-   radv_cs_add_buffer(device->ws, cs->b, bo);
+   radv_suspend_conditional_rendering(cmd_buffer);
 
-   return radv_fill_memory(cmd_buffer, va, size, value, copy_flags);
+   radv_meta_begin(cmd_buffer);
+
+   if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+      radv_sdma_fill_memory(device, cmd_buffer->cs, dst_va, fill_size, data);
+   } else {
+      radv_fill_memory(cmd_buffer, dst_va, fill_size, data, dst_copy_flags, false);
+   }
+
+   radv_meta_end(cmd_buffer);
+
+   radv_resume_conditional_rendering(cmd_buffer);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -274,18 +304,16 @@ radv_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSi
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(radv_buffer, dst_buffer, dstBuffer);
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const uint64_t dst_va = vk_buffer_address(&dst_buffer->vk, dstOffset);
+   const uint64_t fill_size = vk_buffer_range(&dst_buffer->vk, dstOffset, fillSize) & ~3ull;
+   struct radv_cmd_stream *cs = cmd_buffer->cs;
 
-   radv_suspend_conditional_rendering(cmd_buffer);
+   radv_cs_add_buffer(device->ws, cs->b, dst_buffer->bo);
 
-   radv_meta_begin(cmd_buffer);
+   const VkAddressCopyFlagsKHR dst_copy_flags = radv_get_copy_flags_from_bo(dst_buffer->bo);
 
-   fillSize = vk_buffer_range(&dst_buffer->vk, dstOffset, fillSize) & ~3ull;
-
-   radv_fill_buffer(cmd_buffer, dst_buffer->bo, vk_buffer_address(&dst_buffer->vk, dstOffset), fillSize, data);
-
-   radv_meta_end(cmd_buffer);
-
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_cmd_fill_memory(cmd_buffer, dst_va, fill_size, data, dst_copy_flags);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -293,42 +321,42 @@ radv_CmdFillMemoryKHR(VkCommandBuffer commandBuffer, const VkDeviceAddressRangeK
                       VkAddressCommandFlagsKHR dstFlags, uint32_t data)
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
-   VkAddressCopyFlagsKHR dst_copy_flags = radv_get_copy_flags_from_command_flags(dstFlags);
+   const VkAddressCopyFlagsKHR dst_copy_flags = radv_get_copy_flags_from_command_flags(dstFlags);
 
-   radv_suspend_conditional_rendering(cmd_buffer);
-
-   radv_meta_begin(cmd_buffer);
-
-   radv_fill_memory(cmd_buffer, pDstRange->address, pDstRange->size, data, dst_copy_flags);
-
-   radv_meta_end(cmd_buffer);
-
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_cmd_fill_memory(cmd_buffer, pDstRange->address, pDstRange->size, data, dst_copy_flags);
 }
 
 void
 radv_copy_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uint64_t dst_va, uint64_t size,
                  VkAddressCopyFlagsKHR src_copy_flags, VkAddressCopyFlagsKHR dst_copy_flags)
 {
-   const struct radv_device *const device = radv_cmd_buffer_device(cmd_buffer);
-
-   if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
-      radv_sdma_copy_memory(device, cmd_buffer->cs, src_va, dst_va, size,
-                            cmd_buffer->vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT);
-      return;
-   }
+   assert(cmd_buffer->qf == RADV_QUEUE_GENERAL || cmd_buffer->qf == RADV_QUEUE_COMPUTE);
 
    const ac_cs_clear_copy_buffer_options options = radv_clear_copy_buffer_options(cmd_buffer);
    ac_cs_clear_copy_buffer_dispatch dispatch = {0};
    ac_cs_clear_copy_buffer_info info =
       radv_clear_copy_buffer_info(cmd_buffer, src_va, dst_va, size, src_copy_flags, dst_copy_flags);
 
-   const bool use_compute = ac_prepare_cs_clear_copy_buffer(&options, &info, &dispatch);
+   const bool use_compute = radv_prepare_cs_clear_copy_buffer(cmd_buffer, &options, &info, &dispatch);
 
    if (use_compute) {
       radv_compute_copy_memory(cmd_buffer, &options, &dispatch, size);
    } else if (size) {
+      assert(!cmd_buffer->state.cond_render.enabled || cmd_buffer->state.cond_render.suspend_count);
       radv_cp_dma_copy_memory(cmd_buffer, src_va, dst_va, size);
+   }
+}
+
+ALWAYS_INLINE static void
+radv_cmd_copy_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uint64_t dst_va, uint64_t size,
+                     VkAddressCopyFlagsKHR src_copy_flags, VkAddressCopyFlagsKHR dst_copy_flags)
+{
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+
+   if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+      radv_sdma_copy_memory(device, cmd_buffer->cs, src_va, dst_va, size);
+   } else {
+      radv_copy_memory(cmd_buffer, src_va, dst_va, size, src_copy_flags, dst_copy_flags);
    }
 }
 
@@ -359,7 +387,7 @@ radv_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pCop
       if (unlikely(region->size >= 128 * 1024) && oland_dbg_meta_dma_enabled())
          fprintf(stderr, "oland-dbg: copy_buffer size=%llu src_buf=%llu+%llu dst_buf=%llu+%llu\n", (unsigned long long)region->size, (unsigned long long)src_buffer->vk.size, (unsigned long long)region->srcOffset, (unsigned long long)dst_buffer->vk.size, (unsigned long long)region->dstOffset);
 
-      radv_copy_memory(cmd_buffer, src_va, dst_va, region->size, src_copy_flags, dst_copy_flags);
+      radv_cmd_copy_memory(cmd_buffer, src_va, dst_va, region->size, src_copy_flags, dst_copy_flags);
    }
 
    radv_meta_end(cmd_buffer);
@@ -382,8 +410,8 @@ radv_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMemoryInf
       VkAddressCopyFlagsKHR src_copy_flags = radv_get_copy_flags_from_command_flags(region->srcFlags);
       VkAddressCopyFlagsKHR dst_copy_flags = radv_get_copy_flags_from_command_flags(region->dstFlags);
 
-      radv_copy_memory(cmd_buffer, region->srcRange.address, region->dstRange.address, region->srcRange.size,
-                       src_copy_flags, dst_copy_flags);
+      radv_cmd_copy_memory(cmd_buffer, region->srcRange.address, region->dstRange.address, region->srcRange.size,
+                           src_copy_flags, dst_copy_flags);
    }
 
    radv_meta_end(cmd_buffer);
@@ -396,7 +424,6 @@ radv_update_memory_cp(struct radv_cmd_buffer *cmd_buffer, uint64_t va, const voi
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    uint64_t words = size / 4;
-   bool mec = radv_cmd_buffer_uses_mec(cmd_buffer);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
    assert(size < RADV_BUFFER_UPDATE_THRESHOLD);
@@ -404,7 +431,8 @@ radv_update_memory_cp(struct radv_cmd_buffer *cmd_buffer, uint64_t va, const voi
    radv_emit_cache_flush(cmd_buffer, false);
    radeon_check_space(device->ws, cs->b, words + 4);
 
-   ac_emit_cp_write_data(cs->b, V_371_MICRO_ENGINE, mec ? V_371_MEMORY : V_371_MEM_GRBM, va, words, data, false);
+   ac_emit_cp_write_data(cs->b, V_371_MICRO_ENGINE, cmd_buffer->is_mec ? V_371_MEMORY : V_371_MEM_GRBM, va, words, data,
+                         false);
 
    if (radv_device_fault_detection_enabled(device))
       radv_cmd_buffer_trace_emit(cmd_buffer);
@@ -420,18 +448,44 @@ radv_update_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t va, uint64_t siz
    if (!size)
       return;
 
-   if (size < RADV_BUFFER_UPDATE_THRESHOLD && cmd_buffer->qf != RADV_QUEUE_TRANSFER) {
+   assert(cmd_buffer->qf == RADV_QUEUE_GENERAL || cmd_buffer->qf == RADV_QUEUE_COMPUTE);
+
+   if (size < RADV_BUFFER_UPDATE_THRESHOLD) {
       radv_update_memory_cp(cmd_buffer, va, data, size);
    } else {
-      uint32_t buf_offset;
+      uint64_t src_va;
 
-      radv_cmd_buffer_upload_data(cmd_buffer, size, data, &buf_offset);
+      radv_cmd_buffer_upload_data(cmd_buffer, size, 4, data, &src_va);
 
-      const VkAddressCopyFlagsKHR src_copy_flags = radv_get_copy_flags_from_bo(cmd_buffer->upload.upload_bo);
-      const uint64_t src_va = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + buf_offset;
-
+      const VkAddressCopyFlagsKHR src_copy_flags =
+         radv_get_copy_flags_from_bo(cmd_buffer->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].bo);
       radv_copy_memory(cmd_buffer, src_va, va, size, src_copy_flags, dst_copy_flags);
    }
+}
+
+ALWAYS_INLINE static void
+radv_cmd_update_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t dst_va, uint64_t data_size, const void *data,
+                       VkAddressCopyFlagsKHR dst_copy_flags)
+{
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+
+   radv_suspend_conditional_rendering(cmd_buffer);
+
+   radv_meta_begin(cmd_buffer);
+
+   if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+      uint64_t src_va;
+
+      radv_cmd_buffer_upload_data(cmd_buffer, data_size, 4, data, &src_va);
+
+      radv_sdma_copy_memory(device, cmd_buffer->cs, src_va, dst_va, data_size);
+   } else {
+      radv_update_memory(cmd_buffer, dst_va, data_size, data, dst_copy_flags);
+   }
+
+   radv_meta_end(cmd_buffer);
+
+   radv_resume_conditional_rendering(cmd_buffer);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -444,19 +498,11 @@ radv_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDevice
    const uint64_t dst_va = vk_buffer_address(&dst_buffer->vk, dstOffset);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
-   const VkAddressCopyFlagsKHR dst_copy_flags = radv_get_copy_flags_from_bo(dst_buffer->bo);
-
-   radv_suspend_conditional_rendering(cmd_buffer);
-
-   radv_meta_begin(cmd_buffer);
-
    radv_cs_add_buffer(device->ws, cs->b, dst_buffer->bo);
 
-   radv_update_memory(cmd_buffer, dst_va, dataSize, pData, dst_copy_flags);
+   const VkAddressCopyFlagsKHR dst_copy_flags = radv_get_copy_flags_from_bo(dst_buffer->bo);
 
-   radv_meta_end(cmd_buffer);
-
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_cmd_update_memory(cmd_buffer, dst_va, dataSize, pData, dst_copy_flags);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -465,15 +511,7 @@ radv_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer, const VkDeviceAddressRang
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
 
-   VkAddressCopyFlagsKHR dst_copy_flags = radv_get_copy_flags_from_command_flags(dstFlags);
+   const VkAddressCopyFlagsKHR dst_copy_flags = radv_get_copy_flags_from_command_flags(dstFlags);
 
-   radv_suspend_conditional_rendering(cmd_buffer);
-
-   radv_meta_begin(cmd_buffer);
-
-   radv_update_memory(cmd_buffer, pDstRange->address, dataSize, pData, dst_copy_flags);
-
-   radv_meta_end(cmd_buffer);
-
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_cmd_update_memory(cmd_buffer, pDstRange->address, dataSize, pData, dst_copy_flags);
 }

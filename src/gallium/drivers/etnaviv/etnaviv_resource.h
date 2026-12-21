@@ -30,13 +30,13 @@
 #include "etnaviv_internal.h"
 #include "etnaviv_tiling.h"
 #include "pipe/p_state.h"
-#include "util/format/u_format.h"
 #include "util/list.h"
-#include "util/hash_table.h"
 #include "util/u_helpers.h"
 #include "util/u_range.h"
 
 #include "drm-uapi/drm_fourcc.h"
+
+#define ETNA_RESOURCE_FLAG_CPU_READ    (PIPE_RESOURCE_FLAG_DRV_PRIV << 0)
 
 struct etna_context;
 struct etna_screen;
@@ -142,6 +142,15 @@ etna_resource_level_ts_mark_invalid(struct etna_resource_level *lvl)
       lvl->ts_meta->v0.valid = 0;
    else
       lvl->ts_valid = false;
+}
+
+static inline uint64_t
+etna_resource_level_clear_value(const struct etna_resource_level *lvl)
+{
+   if (unlikely(lvl->ts_meta))
+      return lvl->ts_meta->v0.clear_value;
+   else
+      return lvl->clear_value;
 }
 
 /* returns TRUE if lvl has valid, unflushed TS data */
@@ -282,32 +291,6 @@ etna_resource_older(struct etna_resource *a, struct etna_resource *b)
 /* returns TRUE if the resource needs a resolve to itself */
 bool etna_resource_needs_flush(struct etna_resource *res);
 
-/* is the resource only used on the sampler? */
-static inline bool
-etna_resource_sampler_only(const struct pipe_resource *pres)
-{
-   return (pres->bind & (PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET |
-                         PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_BLENDABLE)) ==
-          PIPE_BIND_SAMPLER_VIEW;
-}
-
-static inline bool
-etna_format_hw_tileable(bool use_blt, enum pipe_format format)
-{
-   if (use_blt)
-      return true;
-
-   /* RS can only tile 16bpp or 32bpp formats */
-   return util_format_get_blocksize(format) == 2 ||
-          util_format_get_blocksize(format) == 4;
-}
-
-static inline bool
-etna_resource_hw_tileable(bool use_blt, const struct pipe_resource *pres)
-{
-   return etna_format_hw_tileable(use_blt, pres->format);
-}
-
 bool
 etna_resource_needs_rb_swap(const struct etna_screen *screen,
                             const struct etna_resource *rsc);
@@ -355,6 +338,10 @@ etna_buffer_resource(struct pipe_resource *p)
 void
 etna_resource_used(struct etna_context *ctx, struct pipe_resource *prsc,
                    enum etna_resource_status status);
+
+bool
+etna_buffer_resource_realloc(struct etna_context *ctx,
+                             struct etna_buffer_resource *rsc);
 
 static inline void
 resource_read(struct etna_context *ctx, struct pipe_resource *prsc)

@@ -255,8 +255,14 @@ main(int argc, char **argv)
 
    struct backend *backend;
    switch (fd_dev_gen(dev_id)) {
+   case 3:
+      backend = a3xx_init(dev, dev_id);
+      break;
    case 4:
       backend = a4xx_init(dev, dev_id);
+      break;
+   case 5:
+      backend = a5xx_init(dev, dev_id);
       break;
    case 6:
       backend = a6xx_init<A6XX>(dev, dev_id);

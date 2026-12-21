@@ -144,19 +144,14 @@ CheckGeometricAperture( MFVideoArea *pArea, DWORD Width, DWORD Height )
 // Internal Functions
 //
 
-// internal function to check if the media type is valid.
-// CheckMediaType is used for both input types and output types
+// internal function to check if the input media type is valid.
 HRESULT
-CDX12EncHMFT::CheckMediaType( IMFMediaType *pmt, bool bInputType )
+CDX12EncHMFT::CheckInputMediaType( IMFMediaType *pmt )
 {
    HRESULT hr;
    UINT32 Width, Height;
-   GUID subType;
    MFVideoArea VideoArea;
-   UINT32 uiProfile;
-   enum pipe_video_profile videoProfile = PIPE_VIDEO_PROFILE_UNKNOWN;
 
-   CHECKHR_GOTO( pmt->GetGUID( MF_MT_SUBTYPE, &subType ), done );
    CHECKHR_GOTO( MFGetAttributeSize( pmt, MF_MT_FRAME_SIZE, &Width, &Height ), done );
    hr = pmt->GetBlob( MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8 *) &VideoArea, sizeof( MFVideoArea ), NULL );
    if( SUCCEEDED( hr ) )
@@ -174,74 +169,8 @@ CDX12EncHMFT::CheckMediaType( IMFMediaType *pmt, bool bInputType )
       }
    }
 
-   hr = MF_E_INVALIDMEDIATYPE;
-   switch( subType.Data1 )
-   {
-      case FOURCC_H264:
-      {
-         // This subtype is only valid when checking Output Type
-         CHECKBOOL_GOTO( bInputType == false, MF_E_INVALIDMEDIATYPE, done );
+   CHECKHR_GOTO( CheckInputMediaSubType( pmt ), done );
 
-         enum eAVEncH264VProfile AVEncProfile = eAVEncH264VProfile_Main;
-         (void) pmt->GetUINT32( MF_MT_VIDEO_PROFILE, (UINT32 *) &AVEncProfile );
-         CHECKBOOL_GOTO( ( AVEncProfile == eAVEncH264VProfile_Base ) || ( AVEncProfile == eAVEncH264VProfile_ConstrainedBase ) ||
-                            ( AVEncProfile == eAVEncH264VProfile_Main ) || ( AVEncProfile == eAVEncH264VProfile_High ) ||
-                            ( AVEncProfile == eAVEncH264VProfile_High10 ) || ( AVEncProfile == eAVEncH264VProfile_ConstrainedHigh ),
-                         MF_E_INVALIDMEDIATYPE,
-                         done );
-         uiProfile = (UINT32) AVEncProfile;
-         hr = S_OK;
-      }
-      break;
-      case FOURCC_HEVC:
-      {
-         // This subtype is only valid when checking Output Type
-         CHECKBOOL_GOTO( bInputType == false, MF_E_INVALIDMEDIATYPE, done );
-
-         enum eAVEncH265VProfile AVEncProfile = eAVEncH265VProfile_Main_420_8;
-         (void) pmt->GetUINT32( MF_MT_VIDEO_PROFILE, (UINT32 *) &AVEncProfile );
-         CHECKBOOL_GOTO( ( AVEncProfile == eAVEncH265VProfile_Main_420_8 ) || ( AVEncProfile == eAVEncH265VProfile_Main_420_10 ) ||
-                            ( AVEncProfile == eAVEncH265VProfile_Main_422_8 ) ||
-                            ( AVEncProfile == eAVEncH265VProfile_Main_422_10 ) ||
-                            ( AVEncProfile == eAVEncH265VProfile_Main_444_8 ) || ( AVEncProfile == eAVEncH265VProfile_Main_444_10 ),
-                         MF_E_INVALIDMEDIATYPE,
-                         done );
-         uiProfile = (UINT32) AVEncProfile;
-         hr = S_OK;
-      }
-      break;
-      case FOURCC_AV01:
-      {
-         // This subtype is only valid when checking Output Type
-         CHECKBOOL_GOTO( bInputType == false, MF_E_INVALIDMEDIATYPE, done );
-
-         enum eAVEncAV1VProfile AVEncProfile = eAVEncAV1VProfile_Main_420_8;
-         (void) pmt->GetUINT32( MF_MT_VIDEO_PROFILE, (UINT32 *) &AVEncProfile );
-         CHECKBOOL_GOTO( ( AVEncProfile == eAVEncAV1VProfile_Main_420_8 ) || ( AVEncProfile == eAVEncAV1VProfile_Main_420_10 ),
-                         MF_E_INVALIDMEDIATYPE,
-                         done );
-         uiProfile = (UINT32) AVEncProfile;
-         hr = S_OK;
-      }
-      break;
-      case FOURCC_NV12:
-      case FOURCC_P010:
-      case FOURCC_AYUV:
-      case FOURCC_Y210:
-      case FOURCC_Y410:
-      case FOURCC_YUY2:
-      {
-         // These subtypes are only valid when checking Input Type
-         CHECKBOOL_GOTO( bInputType == true, MF_E_INVALIDMEDIATYPE, done );
-         hr = S_OK;
-      }
-      break;
-      default:
-         MFE_ERROR( "[dx12 hmft 0x%p] Invalid media subtype", this );
-         CHECKHR_GOTO( MF_E_INVALIDMEDIATYPE, done );
-   }
-
-   if( bInputType )
    {   // Input Type checking
       if( m_uiOutputWidth != Width || m_uiOutputHeight != Height )
       {
@@ -306,14 +235,42 @@ CDX12EncHMFT::CheckMediaType( IMFMediaType *pmt, bool bInputType )
          }
       }
    }
-   else
-   {   // Output Type checking
-      UINT32 uiInterlaceMode, uiNominalRange;
-      if( m_pVlScreen )
+
+done:
+   return hr;
+}
+
+// internal function to check if the output media type is valid.
+HRESULT
+CDX12EncHMFT::CheckOutputMediaType( IMFMediaType *pmt )
+{
+   HRESULT hr;
+   UINT32 Width, Height;
+   MFVideoArea VideoArea;
+   enum pipe_video_profile videoProfile = PIPE_VIDEO_PROFILE_UNKNOWN;
+
+   CHECKHR_GOTO( MFGetAttributeSize( pmt, MF_MT_FRAME_SIZE, &Width, &Height ), done );
+   hr = pmt->GetBlob( MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8 *) &VideoArea, sizeof( MFVideoArea ), NULL );
+   if( SUCCEEDED( hr ) )
+   {
+      if( TRUE == CheckGeometricAperture( &VideoArea, Width, Height ) )
       {
-         videoProfile = ConvertAVEncVProfileToPipeVideoProfile( m_pVlScreen, uiProfile, m_Codec );
+         Width = VideoArea.Area.cx;
+         Height = VideoArea.Area.cy;
       }
-      CHECKBOOL_GOTO( videoProfile != PIPE_VIDEO_PROFILE_UNKNOWN, MF_E_INVALIDMEDIATYPE, done );
+      else
+      {
+         hr = MF_E_INVALIDMEDIATYPE;
+         MFE_ERROR( "[dx12 hmft 0x%p] Geometric aperture error (MF_MT_MINIMUM_DISPLAY_APERTURE)", this );
+         goto done;
+      }
+   }
+
+   CHECKHR_GOTO( CheckOutputMediaSubType( pmt, videoProfile ), done );
+   CHECKBOOL_GOTO( videoProfile != PIPE_VIDEO_PROFILE_UNKNOWN, MF_E_INVALIDMEDIATYPE, done );
+
+   {  // Output Type checking
+      UINT32 uiInterlaceMode, uiNominalRange;
 
       // Fetch the capabilities of this encoder
       encoder_capabilities encoderCapabilities( this );
@@ -359,7 +316,7 @@ CDX12EncHMFT::InternalCheckInputType( IMFMediaType *pType )
    CHECKHR_GOTO( pType->IsEqual( m_spAvailableInputType.Get(), &dwIsEqualFlags ), done );
    if( ( dwIsEqualFlags & MF_MEDIATYPE_EQUAL_MAJOR_TYPES ) && ( dwIsEqualFlags & MF_MEDIATYPE_EQUAL_FORMAT_TYPES ) )
    {
-      CHECKHR_GOTO( CheckMediaType( pType, true ), done );
+      CHECKHR_GOTO( CheckInputMediaType( pType ), done );
       bSuccess = TRUE;
    }
 
@@ -382,7 +339,7 @@ CDX12EncHMFT::InternalCheckOutputType( IMFMediaType *pType )
    CHECKHR_GOTO( pType->IsEqual( m_spAvailableOutputType.Get(), &dwIsEqualFlags ), done );
    if( ( dwIsEqualFlags & MF_MEDIATYPE_EQUAL_MAJOR_TYPES ) && ( dwIsEqualFlags & MF_MEDIATYPE_EQUAL_FORMAT_TYPES ) )
    {
-      CHECKHR_GOTO( CheckMediaType( pType, false ), done );
+      CHECKHR_GOTO( CheckOutputMediaType( pType ), done );
       bSuccess = TRUE;
    }
    if( !bSuccess )
@@ -515,7 +472,7 @@ CDX12EncHMFT::OnOutputTypeChanged()
 
    // correct basic settings based on profile
    (void) m_spOutputType->GetUINT32( MF_MT_VIDEO_PROFILE, (UINT32 *) &m_uiProfile );
-   m_outputPipeProfile = ConvertAVEncVProfileToPipeVideoProfile( m_pVlScreen, m_uiProfile, m_Codec );
+   m_outputPipeProfile = ConvertAVEncVProfileToPipeVideoProfile( m_pVlScreen, m_uiProfile );
 
    // Fetch the capabilities of this encoder
    CHECKHR_GOTO( m_EncoderCapabilities.initialize( m_pPipeContext->screen, m_outputPipeProfile ), done );
@@ -523,21 +480,18 @@ CDX12EncHMFT::OnOutputTypeChanged()
    // Handle MF_MT_VIDEO_LEVEL (optional)
    CHECKHR_GOTO( CheckMediaTypeLevel( m_spOutputType.Get(), m_uiOutputWidth, m_uiOutputHeight, m_EncoderCapabilities, &m_uiLevel ),
                  done );
-   switch( m_Codec )
+#if MFT_CODEC_H264ENC
+   if( m_uiProfile == eAVEncH264VProfile_Base || m_uiProfile == eAVEncH264VProfile_ConstrainedBase )
    {
-      case D3D12_VIDEO_ENCODER_CODEC_H264:
-         if( m_uiProfile == eAVEncH264VProfile_Base || m_uiProfile == eAVEncH264VProfile_ConstrainedBase )
-         {
-            m_uiBFrameCount = 0;
-            m_bCabacEnable = false;
-         }
-         else if( m_uiProfile == eAVEncH264VProfile_ConstrainedHigh )
-         {
-            m_uiBFrameCount = 0;
-            m_bCabacEnable = true;
-         }
-         break;
+      m_uiBFrameCount = 0;
+      m_bCabacEnable = false;
    }
+   else if( m_uiProfile == eAVEncH264VProfile_ConstrainedHigh )
+   {
+      m_uiBFrameCount = 0;
+      m_bCabacEnable = true;
+   }
+#endif
 
    if( bResolutionChange )
    {
@@ -854,7 +808,7 @@ CDX12EncHMFT::InitializeEncoder( pipe_video_profile videoProfile, UINT32 Width, 
    CHECKNULL_GOTO( m_spDeviceManager, MF_E_DXGI_DEVICE_NOT_INITIALIZED, done );
    if( !m_pPipeVideoCodec )
    {
-      pipe_video_codec encoderSettings = { 0 };
+      pipe_video_codec encoderSettings = {};
 
       CHECKNULL_GOTO( ( m_hThread = CreateThread( NULL,
                                                   0,
@@ -1105,9 +1059,7 @@ CDX12EncHMFT::ConfigureBitstreamOutputSampleAttributes( IMFSample *pSample,
 
    // Set video format attributes
    CHECKHR_GOTO( pSample->SetUINT32( MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive ), done );
-   CHECKHR_GOTO(
-      pSample->SetUINT32( MF_MT_VIDEO_PROFILE, ConvertPipeProfileToSpecProfile( pDX12EncodeContext->encoderPicInfo.base.profile ) ),
-      done );
+   CHECKHR_GOTO( pSample->SetUINT32( MF_MT_VIDEO_PROFILE, m_uiProfile ), done );
    CHECKHR_GOTO( pSample->SetUINT32( MF_MT_VIDEO_LEVEL, m_pPipeVideoCodec->level ), done );
 
    // Set last slice flag
@@ -1572,8 +1524,6 @@ CDX12EncHMFT::ProcessDX12EncodeContext( CDX12EncHMFT *pThis,
             ComPtr<IMFMediaBuffer> pendingBuffer;
             std::vector<struct codec_unit_location_t> pendingMetadata;
             pendingMetadata.reserve( 16 );
-            uint32_t actual_slice_count = 0;
-
             for( uint32_t slice_idx = 0; slice_idx < num_slice_buffers; slice_idx++ )
             {
                // Wait for the current slice fence to complete, using pLastSliceFence as a short-circuit.
@@ -1628,7 +1578,6 @@ CDX12EncHMFT::ProcessDX12EncodeContext( CDX12EncHMFT *pThis,
                      break;
                   }
 
-                  actual_slice_count++;
                }
                else if( firstCompletedFenceIdx == 1 /* last slice fence signaled */ )
                {
@@ -1853,12 +1802,10 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
          pipe_enc_feedback_metadata metadata = {};
          unsigned int encoded_bitstream_bytes = 0u;
          uint64_t ResolveStatsCompletionFenceValue = 0;
-         HANDLE fence_handle = (HANDLE) pThis->m_pPipeContext->screen->fence_get_win32_handle( pThis->m_pPipeContext->screen,
-                                                                                               pDX12EncodeContext->pAsyncFence,
-                                                                                               &ResolveStatsCompletionFenceValue );
-         if( !fence_handle || FAILED( pThis->m_spDevice->OpenSharedHandle(
-                                 fence_handle,
-                                 IID_PPV_ARGS( pDX12EncodeContext->spAsyncFence.ReleaseAndGetAddressOf() ) ) ) )
+         pThis->m_ScreenInteropInfo.fence_get_win32_object( pDX12EncodeContext->pAsyncFence,
+                                                           pDX12EncodeContext->spAsyncFence.ReleaseAndGetAddressOf(),
+                                                           &ResolveStatsCompletionFenceValue );
+         if( !pDX12EncodeContext->spAsyncFence )
          {
             debug_printf( "[dx12 hmft 0x%p] Failed to open frame pAsyncFence\n", pThis );
             MFE_ERROR( "[dx12 hmft 0x%p] Failed to open frame pAsyncFence", pThis );
@@ -1868,8 +1815,6 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
             delete pDX12EncodeContext;
             break;
          }
-
-         CloseHandle( fence_handle );
 
          {
             bool bFlushing = pThis->m_bFlushing;
@@ -2508,6 +2453,8 @@ CDX12EncHMFT::ProcessMessage( MFT_MESSAGE_TYPE eMessage, ULONG_PTR ulParam )
          }
          break;
       }
+      default:
+         break;
    }
 done:
    MFE_INFO( "[dx12 hmft 0x%p] ProcessMessage - type=%s, param=0x%p, hr=0x%x",
@@ -2710,10 +2657,7 @@ CDX12EncHMFT::ProcessInput( DWORD dwInputStreamIndex, IMFSample *pSample, DWORD 
 
          if( fence_to_wait )
          {
-            HANDLE fence_handle =
-               (HANDLE) m_pPipeContext->screen->fence_get_win32_handle( m_pPipeContext->screen, fence_to_wait, &fence_value );
-            if( fence_handle )
-               CloseHandle( fence_handle );
+            m_ScreenInteropInfo.fence_get_win32_object( fence_to_wait, nullptr, &fence_value );
          }
 
          assert( m_pPipeVideoBlitter );
@@ -2742,19 +2686,12 @@ CDX12EncHMFT::ProcessInput( DWORD dwInputStreamIndex, IMFSample *pSample, DWORD 
          m_pPipeVideoBlitter->end_frame( m_pPipeVideoBlitter, dst_buffer, &vpblit_params.base );
          m_pPipeVideoBlitter->flush( m_pPipeVideoBlitter );
 
-         // Get D3D12 fence handle for synchronization
-         HANDLE fence_handle = (HANDLE) m_pPipeContext->screen->fence_get_win32_handle(
-            m_pPipeContext->screen,
+         // Get D3D12 fence object for synchronization
+         m_ScreenInteropInfo.fence_get_win32_object(
             pDX12EncodeContext->pPipeFenceReconstructedPictureCompletionFence,
+            pDX12EncodeContext->spReconstructedPictureCompletionFence.ReleaseAndGetAddressOf(),
             &pDX12EncodeContext->ReconstructedPictureCompletionFenceValue );
-         if( fence_handle )
-         {
-            CHECKHR_GOTO( m_spDevice->OpenSharedHandle(
-                             fence_handle,
-                             IID_PPV_ARGS( pDX12EncodeContext->spReconstructedPictureCompletionFence.ReleaseAndGetAddressOf() ) ),
-                          done );
-            CloseHandle( fence_handle );
-         }
+         CHECKNULL_GOTO( pDX12EncodeContext->spReconstructedPictureCompletionFence, E_FAIL, done );
       }
 
       HMFT_ETW_EVENT_STOP( "ReconstructedPictureSubmit", this );

@@ -44,10 +44,12 @@ amdgpu_fence_create(struct amdgpu_cs *acs)
    struct amdgpu_fence *fence = CALLOC_STRUCT(amdgpu_fence);
    struct amdgpu_ctx *ctx = acs->ctx;
 
+   if (!fence)
+      return NULL;
+
    fence->reference.count = 1;
    fence->aws = ctx->aws;
    amdgpu_ctx_reference(&fence->ctx, ctx);
-   fence->ctx = ctx;
    fence->ip_type = acs->ip_type;
    if (ac_drm_cs_create_syncobj2(ctx->aws->dev, 0, &fence->syncobj)) {
       free(fence);
@@ -279,8 +281,8 @@ static struct radeon_winsys_ctx *amdgpu_ctx_create(struct radeon_winsys *rws, un
    struct amdgpu_ctx *ctx = CALLOC_STRUCT(amdgpu_ctx);
    int r;
    struct amdgpu_bo_alloc_request alloc_buffer = {};
-   assert(!(flags & PIPE_CONTEXT_REALTIME_PRIORITY)); /* not supported */
-   uint32_t amdgpu_priority = flags & PIPE_CONTEXT_HIGH_PRIORITY ? AMDGPU_CTX_PRIORITY_HIGH :
+   uint32_t amdgpu_priority = flags & PIPE_CONTEXT_REALTIME_PRIORITY ? AMDGPU_CTX_PRIORITY_VERY_HIGH:
+                              flags & PIPE_CONTEXT_HIGH_PRIORITY ? AMDGPU_CTX_PRIORITY_HIGH :
                               flags & PIPE_CONTEXT_LOW_PRIORITY ? AMDGPU_CTX_PRIORITY_LOW :
                                                                   AMDGPU_CTX_PRIORITY_NORMAL;
    ac_drm_device *dev;
@@ -297,8 +299,9 @@ static struct radeon_winsys_ctx *amdgpu_ctx_create(struct radeon_winsys *rws, un
 
    while (1) {
       r = ac_drm_cs_ctx_create2(dev, amdgpu_priority, &ctx->ctx_handle);
-      if (r == -EACCES && amdgpu_priority == AMDGPU_CTX_PRIORITY_HIGH) {
-         /* Try again with a lower priority. */
+      if (r == -EACCES && amdgpu_priority >= AMDGPU_CTX_PRIORITY_HIGH) {
+         /* Try again with a lower priority. Chances are we're not
+          * privileged enough to get VERY_HIGH or HIGH. */
          amdgpu_priority = AMDGPU_CTX_PRIORITY_NORMAL;
          continue;
       }
@@ -374,95 +377,6 @@ static void amdgpu_pad_gfx_compute_ib(struct amdgpu_winsys *aws, enum amd_ip_typ
    assert(((*num_dw + leave_dw_space) & pad_dw_mask) == 0);
 }
 
-static int amdgpu_submit_gfx_nop(struct amdgpu_ctx *ctx)
-{
-   struct amdgpu_bo_alloc_request request = {0};
-   struct drm_amdgpu_bo_list_in bo_list_in;
-   struct drm_amdgpu_cs_chunk_ib ib_in = {0};
-   ac_drm_bo bo;
-   amdgpu_va_handle va_handle = NULL;
-   struct drm_amdgpu_cs_chunk chunks[2];
-   struct drm_amdgpu_bo_list_entry list;
-   unsigned noop_dw_size;
-   void *cpu = NULL;
-   uint64_t seq_no;
-   uint64_t va;
-   int r;
-
-   /* Older amdgpu doesn't report if the reset is complete or not. Detect
-    * it by submitting a no-op job. If it reports an error, then assume
-    * that the reset is not complete.
-    */
-   uint32_t temp_ctx_handle;
-   r = ac_drm_cs_ctx_create2(ctx->aws->dev, AMDGPU_CTX_PRIORITY_NORMAL, &temp_ctx_handle);
-   if (r)
-      return r;
-
-   request.preferred_heap = AMDGPU_GEM_DOMAIN_VRAM;
-   request.alloc_size = 4096;
-   request.phys_alignment = 4096;
-   r = ac_drm_bo_alloc(ctx->aws->dev, &request, &bo);
-   if (r)
-      goto destroy_ctx;
-
-   r = ac_drm_va_range_alloc(ctx->aws->dev, amdgpu_gpu_va_range_general,
-                             request.alloc_size, request.phys_alignment,
-                             0, &va, &va_handle,
-                             AMDGPU_VA_RANGE_32_BIT | AMDGPU_VA_RANGE_HIGH);
-   if (r)
-      goto destroy_bo;
-
-   uint32_t kms_handle;
-   ac_drm_bo_export(ctx->aws->dev, bo, amdgpu_bo_handle_type_kms, &kms_handle);
-
-   r = ac_drm_bo_va_op_raw(ctx->aws->dev, kms_handle, 0, request.alloc_size, va,
-                           AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE,
-                           AMDGPU_VA_OP_MAP);
-   if (r)
-      goto destroy_bo;
-
-   r = ac_drm_bo_cpu_map(ctx->aws->dev, bo, &cpu);
-   if (r)
-      goto destroy_bo;
-
-   noop_dw_size = ctx->aws->info.ip[AMD_IP_GFX].ib_pad_dw_mask + 1;
-   ((uint32_t*)cpu)[0] = PKT3(PKT3_NOP, noop_dw_size - 2, 0);
-
-   ac_drm_bo_cpu_unmap(ctx->aws->dev, bo);
-
-   list.bo_handle = kms_handle;
-   ac_drm_bo_export(ctx->aws->dev, bo, amdgpu_bo_handle_type_kms, &list.bo_handle);
-   list.bo_priority = 0;
-
-   bo_list_in.list_handle = ~0;
-   bo_list_in.bo_number = 1;
-   bo_list_in.bo_info_size = sizeof(struct drm_amdgpu_bo_list_entry);
-   bo_list_in.bo_info_ptr = (uint64_t)(uintptr_t)&list;
-
-   ib_in.ip_type = AMD_IP_GFX;
-   ib_in.ib_bytes = noop_dw_size * 4;
-   ib_in.va_start = va;
-
-   chunks[0].chunk_id = AMDGPU_CHUNK_ID_BO_HANDLES;
-   chunks[0].length_dw = sizeof(struct drm_amdgpu_bo_list_in) / 4;
-   chunks[0].chunk_data = (uintptr_t)&bo_list_in;
-
-   chunks[1].chunk_id = AMDGPU_CHUNK_ID_IB;
-   chunks[1].length_dw = sizeof(struct drm_amdgpu_cs_chunk_ib) / 4;
-   chunks[1].chunk_data = (uintptr_t)&ib_in;
-
-   r = ac_drm_cs_submit_raw2(ctx->aws->dev, temp_ctx_handle, 0, 2, chunks, &seq_no);
-
-destroy_bo:
-   if (va_handle)
-      ac_drm_va_range_free(va_handle);
-   ac_drm_bo_free(ctx->aws->dev, bo);
-destroy_ctx:
-   ac_drm_cs_ctx_free(ctx->aws->dev, temp_ctx_handle);
-
-   return r;
-}
-
 static void
 amdgpu_ctx_set_sw_reset_status(struct radeon_winsys_ctx *rwctx, enum pipe_reset_status status,
                                const char *format, ...)
@@ -528,16 +442,9 @@ amdgpu_ctx_query_reset_status(struct radeon_winsys_ctx *rwctx, bool full_reset_o
                *    calls return NO_ERROR, the context reset was encountered and
                *    completed. If a reset status is repeatedly returned, the context may
                *    be in the process of resetting.
-               *
-               * Starting with drm_minor >= 54 amdgpu reports if the reset is complete,
-               * so don't do anything special. On older kernels, submit a no-op cs. If it
-               * succeeds then assume the reset is complete.
                */
                if (!(flags & AMDGPU_CTX_QUERY2_FLAGS_RESET_IN_PROGRESS))
                   *reset_completed = true;
-
-               if (ctx->aws->info.drm_minor < 54 && ctx->aws->info.has_graphics)
-                  *reset_completed = amdgpu_submit_gfx_nop(ctx) == 0;
             }
          }
       } else {
@@ -838,6 +745,8 @@ static void amdgpu_init_cs_context(struct amdgpu_winsys *aws,
                                    struct amdgpu_cs_context *csc,
                                    enum amd_ip_type ip_type)
 {
+   util_queue_fence_init(&csc->flush_completed);
+
    for (unsigned i = 0; i < ARRAY_SIZE(csc->chunk_ib); i++) {
       enum amd_ip_type ib_ip_type = i == IB_GANG_MAIN ? AMD_IP_COMPUTE : ip_type;
       csc->chunk_ib[i].ip_type = ib_ip_type;
@@ -901,6 +810,7 @@ static void amdgpu_destroy_cs_context(struct amdgpu_winsys *aws, struct amdgpu_c
    FREE(csc->syncobj_dependencies.points);
    FREE(csc->syncobj_to_signal.list);
    FREE(csc->syncobj_to_signal.points);
+   util_queue_fence_destroy(&csc->flush_completed);
 }
 
 
@@ -926,7 +836,6 @@ static void amdgpu_cs_destroy(struct radeon_cmdbuf *rcs)
    assert(acs);
 
    amdgpu_cs_sync_flush(rcs);
-   util_queue_fence_destroy(&acs->flush_completed);
    p_atomic_dec(&acs->aws->num_cs);
    radeon_bo_reference(&acs->aws->dummy_sws.base, &acs->preamble_ib_bo, NULL);
    radeon_bo_reference(&acs->aws->dummy_sws.base, &acs->main_ib.big_buffer, NULL);
@@ -939,7 +848,7 @@ static void amdgpu_cs_destroy(struct radeon_cmdbuf *rcs)
    for (unsigned i = 0; i < ARRAY_SIZE(acs->csc); i++)
       amdgpu_destroy_cs_context(acs->aws, &acs->csc[i]);
    amdgpu_fence_reference(&acs->next_fence, NULL);
-   FREE(acs);
+   FREE_CL(acs);
 }
 
 static bool
@@ -953,12 +862,10 @@ amdgpu_cs_create(struct radeon_cmdbuf *rcs,
    struct amdgpu_ctx *ctx = (struct amdgpu_ctx*)rwctx;
    struct amdgpu_cs *acs;
 
-   acs = CALLOC_STRUCT(amdgpu_cs);
+   acs = CALLOC_STRUCT_CL(amdgpu_cs);
    if (!acs) {
       return false;
    }
-
-   util_queue_fence_init(&acs->flush_completed);
 
    acs->aws = ctx->aws;
    acs->ctx = ctx;
@@ -977,24 +884,10 @@ amdgpu_cs_create(struct radeon_cmdbuf *rcs,
       acs->queue_index = AMDGPU_QUEUE_USES_ALT_FENCE;
       acs->uses_alt_fence = true;
    } else {
-      switch (ip_type) {
-      case AMD_IP_GFX:
-         if (ctx->flags & PIPE_CONTEXT_HIGH_PRIORITY)
-            acs->queue_index = AMDGPU_QUEUE_GFX_HIGH_PRIO;
-         else
-            acs->queue_index = AMDGPU_QUEUE_GFX;
-         break;
-      case AMD_IP_COMPUTE:
-         acs->queue_index = AMDGPU_QUEUE_COMPUTE;
-         break;
-      case AMD_IP_SDMA:
-         acs->queue_index = AMDGPU_QUEUE_SDMA;
-         break;
-      default:
-         UNREACHABLE("invalid IP type");
-      }
 
-      assert(acs->queue_index < AMDGPU_MAX_QUEUES);
+      acs->queue_index = amdgpu_ip_to_queue_index(ip_type, ctx->flags);
+      if (acs->queue_index == AMDGPU_MAX_QUEUES)
+         return false;
    }
 
    ac_drm_cs_chunk_fence_info_to_data(acs->ctx->user_fence_bo_kms_handle, acs->ip_type * 4,
@@ -1007,8 +900,10 @@ amdgpu_cs_create(struct radeon_cmdbuf *rcs,
 
      /* only csc will use for buffer_indices_hashlist. */
       acs->csc[i].buffer_indices_hashlist = acs->buffer_indices_hashlist;
-      acs->csc[i].aws = ctx->aws;
+      acs->csc[i].acs = acs;
    }
+
+   acs->last_submit_fence = &acs->csc[0].flush_completed;
 
    p_atomic_inc(&ctx->aws->num_cs);
    rcs->priv = acs;
@@ -1186,7 +1081,8 @@ static void amdgpu_add_slab_backing_buffers(struct amdgpu_cs_context *csc)
        * Mask out the SYNCHRONIZED flag because the backing buffer of slabs shouldn't add its
        * BO fences to fence dependencies. Only the slab entries should do that.
        */
-      real_buffer->usage |= slab_buffer->usage & ~RADEON_USAGE_SYNCHRONIZED;
+      if (real_buffer)
+         real_buffer->usage |= slab_buffer->usage & ~RADEON_USAGE_SYNCHRONIZED;
    }
 }
 
@@ -1305,13 +1201,13 @@ static void amdgpu_cs_add_syncobj_signal(struct radeon_cmdbuf *rcs,
    add_fence_to_list(&csc->syncobj_to_signal, (struct amdgpu_fence*)fence, timeline_point);
 }
 
-static int amdgpu_cs_submit_ib_kernelq(struct amdgpu_cs *acs,
+static int amdgpu_cs_submit_ib_kernelq(struct amdgpu_cs_context *csc,
                                        unsigned num_real_buffers,
                                        struct drm_amdgpu_bo_list_entry *bo_list_real,
                                        uint64_t *seq_no)
 {
+   struct amdgpu_cs *acs = csc->acs;
    struct amdgpu_winsys *aws = acs->aws;
-   struct amdgpu_cs_context *csc = amdgpu_csc_get_submitted(acs);
    struct drm_amdgpu_bo_list_in bo_list_in;
    struct drm_amdgpu_cs_chunk chunks[8];
    unsigned num_chunks = 0;
@@ -1489,6 +1385,15 @@ struct cond_exec_skip_count {
    amdgpu_pkt_add_dw((uint64_t)number >> 32); \
 } while (0)
 
+#define add_dbg_count_write_data_pkt_sdma(number) do { \
+   amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_WRITE, SDMA_WRITE_SUB_OPCODE_LINEAR, 0)); \
+   amdgpu_pkt_add_dw(userq->write_data_pkt_dbg_count_va); \
+   amdgpu_pkt_add_dw(userq->write_data_pkt_dbg_count_va >> 32); \
+   amdgpu_pkt_add_dw(1); \
+   amdgpu_pkt_add_dw(number); \
+   amdgpu_pkt_add_dw((uint64_t)number >> 32); \
+} while (0)
+
 static void amdgpu_cs_add_userq_packets(struct amdgpu_winsys *aws,
                                         struct amdgpu_userq *userq,
                                         struct amdgpu_cs_context *csc,
@@ -1500,7 +1405,7 @@ static void amdgpu_cs_add_userq_packets(struct amdgpu_winsys *aws,
    if (userq->ip_type == AMD_IP_GFX || userq->ip_type == AMD_IP_COMPUTE) {
       struct cond_exec_skip_count *cond_exec_skip_counts = NULL;
 
-      if ((csc->aws->info.gfx_level == GFX11_5 || csc->aws->info.gfx_level == GFX11_7) && userq->ip_type == AMD_IP_GFX) {
+      if ((aws->info.gfx_level == GFX11_5 || aws->info.gfx_level == GFX11_7) && userq->ip_type == AMD_IP_GFX) {
          /* index 0 holds skip count for skipping the entire job. Rest for FENCE_WAIT_MULTI
           * packet pre-emption going to end of the job.
           */
@@ -1521,7 +1426,7 @@ static void amdgpu_cs_add_userq_packets(struct amdgpu_winsys *aws,
          unsigned max_num_fences_fwm;
          unsigned num_fences_in_iter;
 
-         if (csc->aws->info.has_dedicated_vram || csc->aws->info.gfx_level >= GFX12)
+         if (aws->info.has_dedicated_vram || aws->info.gfx_level >= GFX12)
             max_num_fences_fwm = 32;
          else
             max_num_fences_fwm = 4;
@@ -1538,7 +1443,7 @@ static void amdgpu_cs_add_userq_packets(struct amdgpu_winsys *aws,
                amdgpu_pkt_add_dw(fence_info[i + j].value >> 32);
             }
 
-            if ((csc->aws->info.gfx_level == GFX11_5 || csc->aws->info.gfx_level == GFX11_7) &&
+            if ((aws->info.gfx_level == GFX11_5 || aws->info.gfx_level == GFX11_7) &&
                 userq->ip_type == AMD_IP_GFX) {
                amdgpu_pkt_add_dw(PKT3(PKT3_COND_EXEC, 3, 0));
                amdgpu_pkt_add_dw(0);
@@ -1610,13 +1515,78 @@ static void amdgpu_cs_add_userq_packets(struct amdgpu_winsys *aws,
       amdgpu_pkt_add_dw(PKT3(PKT3_PROTECTED_FENCE_SIGNAL, 0, 0));
       amdgpu_pkt_add_dw(0);
 
-      if ((csc->aws->info.gfx_level == GFX11_5 || csc->aws->info.gfx_level == GFX11_7) &&
+      if ((aws->info.gfx_level == GFX11_5 || aws->info.gfx_level == GFX11_7) &&
           userq->ip_type == AMD_IP_GFX) {
          for (unsigned i = 0; i < 1 + DIV_ROUND_UP(num_fences, 4); i++)
             *cond_exec_skip_counts[i].count_dw_ptr = (amdgpu_pkt_get_next_wptr() -
                                                          cond_exec_skip_counts[i].start_wptr) |
                                                          S_224_EXEC_USERQ_OVERRULE_CMD(1);
       }
+   } else if (userq->ip_type == AMD_IP_SDMA) {
+      if (aws->userq_job_log)
+         add_dbg_count_write_data_pkt_sdma(1);
+
+      /* TBD: 64bit fence dependencies support to be added when available */
+      /* FENCE_WAIT_MULTI-equivalent for SDMA packet that can wait on several fences
+       * with one packet, it waits on each dependency fence individually using POLL_REGMEM.
+       */
+      for (unsigned i = 0; i < num_fences; i++) {
+         amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_POLL_REGMEM, 0, 0) |
+                              WAIT_REG_MEM_GREATER_OR_EQUAL << 28 | SDMA_POLL_MEM);
+         amdgpu_pkt_add_dw(fence_info[i].va);
+         amdgpu_pkt_add_dw(fence_info[i].va >> 32);
+         assert(fence_info[i].value < UINT32_MAX);
+         amdgpu_pkt_add_dw((uint32_t)fence_info[i].value);
+         amdgpu_pkt_add_dw(0xffffffff);
+         amdgpu_pkt_add_dw(SDMA_POLL_INTERVAL | SDMA_POLL_RETRY_INDEFINITELY << 16);
+      }
+
+      if (aws->userq_job_log)
+         add_dbg_count_write_data_pkt_sdma(2);
+
+      /* An IB packet must end on an 8 DW boundary -- the next dword after it
+       * must land on an 8-dword boundary. Our IB packet below is 6 dwords long, 
+       * so pad with x NOPs first, such that (next_wptr + 6 + x) % 8 == 0
+       */
+      for (unsigned i = 0, pad_count = (2 - (uint32_t)amdgpu_pkt_get_next_wptr()) & 7;
+           i < pad_count; i++)
+         amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_NOP, 0, 0));
+
+      /* Indirect Buffer packet
+       */
+      assert((csc->chunk_ib[IB_MAIN].ib_bytes / 4) < (1u << 20));
+      amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_INDIRECT_BUFFER, 0, 0));
+      amdgpu_pkt_add_dw((uint32_t)csc->chunk_ib[IB_MAIN].va_start);
+      amdgpu_pkt_add_dw(csc->chunk_ib[IB_MAIN].va_start >> 32);
+      amdgpu_pkt_add_dw((csc->chunk_ib[IB_MAIN].ib_bytes / 4));
+      amdgpu_pkt_add_dw(amdgpu_bo_get_va(userq->sdma_data.csa_bo));
+      amdgpu_pkt_add_dw(amdgpu_bo_get_va(userq->sdma_data.csa_bo) >> 32);
+
+      /* Add 9 for the two fence packets below (4 dwords each, low + high 32
+       * bits of the sequence number) plus the trailing protected fence
+       * packet (1 dword). Calculating userq_fence_seq_num this way to
+       * match with the kernel fence that is returned in the userq_wait
+       * ioctl.
+       */
+      userq->user_fence_seq_num = __next_wptr + 9;
+
+      /* SDMA release-mem equivalent (Low 32 bits)
+       */
+      assert((userq->user_fence_va & 0x3) == 0);
+      amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_FENCE, 0, SDMA_FENCE_MTYPE_UC));
+      amdgpu_pkt_add_dw(userq->user_fence_va);
+      amdgpu_pkt_add_dw(userq->user_fence_va >> 32);
+      amdgpu_pkt_add_dw((uint32_t)userq->user_fence_seq_num);
+
+      /* High 32 bits of the 64-bit fence sequence number too,
+       */
+      assert(((userq->user_fence_va + 4) & 0x3) == 0);
+      amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_FENCE, 0, SDMA_FENCE_MTYPE_UC));
+      amdgpu_pkt_add_dw(userq->user_fence_va + 4);
+      amdgpu_pkt_add_dw((userq->user_fence_va + 4) >> 32);
+      amdgpu_pkt_add_dw((uint32_t)(userq->user_fence_seq_num >> 32));
+
+      amdgpu_pkt_add_dw(SDMA_PACKET(SDMA_OPCODE_FENCE, SDMA_FENCE_SUB_OPCODE_PROTECTED, 0));
    } else {
       mesa_loge("amdgpu: unsupported userq ip submission = %d\n", userq->ip_type);
    }
@@ -1625,7 +1595,7 @@ static void amdgpu_cs_add_userq_packets(struct amdgpu_winsys *aws,
 }
 
 static int amdgpu_cs_submit_ib_userq(struct amdgpu_userq *userq,
-                                     struct amdgpu_cs *acs,
+                                     struct amdgpu_cs_context *csc,
                                      uint32_t *shared_buf_kms_handles_write,
                                      unsigned num_shared_buf_write,
                                      uint32_t *shared_buf_kms_handles_read,
@@ -1634,8 +1604,8 @@ static int amdgpu_cs_submit_ib_userq(struct amdgpu_userq *userq,
                                      uint64_t vm_timeline_point)
 {
    int r = 0;
+   struct amdgpu_cs *acs = csc->acs;
    struct amdgpu_winsys *aws = acs->aws;
-   struct amdgpu_cs_context *csc = amdgpu_csc_get_submitted(acs);
 
    /* Syncobj dependencies. +1 for vm timeline. */
    uint16_t num_syncobj_dependencies = csc->syncobj_dependencies.num + 1;
@@ -1655,12 +1625,15 @@ static int amdgpu_cs_submit_ib_userq(struct amdgpu_userq *userq,
    syncobj_dependencies_list[num_syncobj_dependencies - 1] = aws->vm_timeline_syncobj;
    syncobj_dependencies_points[num_syncobj_dependencies - 1] = vm_timeline_point;
 
-   /* Syncobj signals. Adding 1 for cs submission fence. */
-   unsigned num_syncobj_to_signal = csc->syncobj_to_signal.num + 1;
+   /* Syncobj signals. Adding 1 for cs submission fence (has to fit in a 16bit uint) */
+   if (csc->syncobj_to_signal.num > UINT16_MAX - 1)
+      return -EINVAL;
+
+   uint16_t num_syncobj_to_signal = csc->syncobj_to_signal.num + 1;
    uint32_t *syncobj_signal_list =
       (uint32_t*)alloca(num_syncobj_to_signal * sizeof(uint32_t));
    uint64_t *syncobj_signal_points =
-      (uint64_t*)alloca(num_syncobj_to_signal * sizeof(uint32_t));
+      (uint64_t*)alloca(num_syncobj_to_signal * sizeof(uint64_t));
 
    for (unsigned i = 0; i < csc->syncobj_to_signal.num; i++) {
       struct amdgpu_fence *fence =
@@ -1732,7 +1705,8 @@ static int amdgpu_cs_submit_ib_userq(struct amdgpu_userq *userq,
     * data, need to ensure that new packets added to user queue ring buffer are updated to.
     * memory. To ensure memory is updated, mfence is used.
     */
-   *userq->wptr_bo_map = userq->next_wptr;
+   uint64_t wptr_value = amdgpu_userq_dw_to_native_unit(userq, userq->next_wptr);
+   *userq->wptr_bo_map = wptr_value;
    /* Ringing the doorbell will have gpu execute new packets that were added in user queue
     * ring buffer. Before ringing the doorbell needed to ensure that mqd data is updated to
     * memory. To ensure memory is updated, mfence is used.
@@ -1740,7 +1714,7 @@ static int amdgpu_cs_submit_ib_userq(struct amdgpu_userq *userq,
 #if DETECT_CC_GCC && (DETECT_ARCH_X86 || DETECT_ARCH_X86_64)
    asm volatile ("mfence" : : : "memory");
 #endif
-   userq->doorbell_bo_map[AMDGPU_USERQ_DOORBELL_INDEX] = userq->next_wptr;
+   userq->doorbell_bo_map[userq->doorbell_index] = wptr_value;
    r = ac_drm_userq_signal(aws->dev, &userq_signal_data);
 
    if (aws->userq_job_log) {
@@ -1767,9 +1741,9 @@ enum queue_type {
 template<enum queue_type queue_type>
 static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
 {
-   struct amdgpu_cs *acs = (struct amdgpu_cs*)job;
+   struct amdgpu_cs_context *csc = (struct amdgpu_cs_context *)job;
+   struct amdgpu_cs *acs = csc->acs;
    struct amdgpu_winsys *aws = acs->aws;
-   struct amdgpu_cs_context *csc = amdgpu_csc_get_submitted(acs);
    int r;
    uint64_t seq_no = 0;
    bool has_user_fence = amdgpu_cs_has_user_fence(acs);
@@ -1846,6 +1820,8 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
       }
    }
 
+   bool out_of_memory = false;
+
    /* Since the kernel driver doesn't synchronize execution between different
     * rings automatically, we have to add fence dependencies manually. This gathers sequence
     * numbers from BOs and sets the next sequence number in the BOs.
@@ -1877,14 +1853,18 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
                                      &csc->buffer_lists[AMDGPU_BO_REAL], false);
 
       /* We need to set the usage because it determines the BO priority. */
-      real_buffer->usage |= buffer->usage;
+      if (real_buffer) {
+         real_buffer->usage |= buffer->usage;
+      } else {
+         out_of_memory = true;
+         break;
+      }
    }
 
    /* Sparse BOs: Add fence dependencies, update seq_no in BOs, add real buffers. */
    unsigned num_real_buffers_except_sparse = csc->buffer_lists[AMDGPU_BO_REAL].num_buffers;
    struct amdgpu_cs_buffer *sparse_buffers = csc->buffer_lists[AMDGPU_BO_SPARSE].buffers;
    unsigned num_sparse_buffers = csc->buffer_lists[AMDGPU_BO_SPARSE].num_buffers;
-   bool out_of_memory = false;
 
    for (unsigned i = 0; i < num_sparse_buffers; i++) {
       struct amdgpu_cs_buffer *buffer = &sparse_buffers[i];
@@ -1918,9 +1898,9 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
             amdgpu_do_add_buffer(csc, &backing->bo->b, &csc->buffer_lists[AMDGPU_BO_REAL], true);
          if (!real_buffer) {
             mesa_loge("%s: failed to add sparse backing buffer\n", __func__);
-            simple_mtx_unlock(&sparse_bo->commit_lock);
             r = -ENOMEM;
             out_of_memory = true;
+            break;
          }
 
          real_buffer->usage = buffer->usage;
@@ -2096,9 +2076,8 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
    }
    simple_mtx_unlock(&aws->bo_fence_lock);
 
-#if MESA_DEBUG
    /* Prepare the buffer list. */
-   if (aws->debug_all_bos) {
+   if (unlikely(aws->debug_all_bos)) {
       /* The buffer list contains all buffers. This is a slow path that
        * ensures that no buffer is missing in the BO list.
        */
@@ -2125,7 +2104,6 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
       }
       simple_mtx_unlock(&aws->global_bo_list_lock);
    }
-#endif
 
    if (acs->ip_type == AMD_IP_GFX && queue_type != USERQ)
       aws->gfx_bo_list_counter += num_submit_real_buffers;
@@ -2138,7 +2116,7 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
       r = 0;
    } else {
       if (queue_type != USERQ) {
-         r = amdgpu_cs_submit_ib_kernelq(acs, num_submit_real_buffers, bo_list, &seq_no);
+         r = amdgpu_cs_submit_ib_kernelq(csc, num_submit_real_buffers, bo_list, &seq_no);
 
          if (!r) {
             /* Success. */
@@ -2156,7 +2134,7 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
          }
       } else {
          struct amdgpu_userq *userq = &queue->userq;
-         r = amdgpu_cs_submit_ib_userq(userq, acs, shared_buf_kms_handles, num_shared_buf_write,
+         r = amdgpu_cs_submit_ib_userq(userq, csc, shared_buf_kms_handles, num_shared_buf_write,
                                        &shared_buf_kms_handles[num_real_buffers - num_shared_buf_read],
                                        num_shared_buf_read, &seq_no, vm_timeline_point);
          if (!r) {
@@ -2224,6 +2202,17 @@ static void amdgpu_cs_submit_ib(void *job, void *gdata, int thread_index)
    }
 
    amdgpu_cs_context_cleanup(aws, csc);
+
+   if (aws->bo_history_logfile && queue_type != USERQ) {
+      const uint64_t timestamp = os_time_get_nano();
+      fprintf(aws->bo_history_logfile, "ts=%llu, ctx=%u ip=%u, seqno=%" PRIu64 ", BOs=",
+              (long long) timestamp, acs->ctx->ctx_handle, acs->ip_type, seq_no);
+      for (unsigned i = 0; i < num_submit_real_buffers; i++) {
+         fprintf(aws->bo_history_logfile, "h=%u ", bo_list[i].bo_handle);
+      }
+      fprintf(aws->bo_history_logfile, "\n");
+      fflush(aws->bo_history_logfile);
+   }
 }
 
 /* Make sure the previous submission is completed. */
@@ -2231,8 +2220,10 @@ void amdgpu_cs_sync_flush(struct radeon_cmdbuf *rcs)
 {
    struct amdgpu_cs *acs = amdgpu_cs(rcs);
 
-   /* Wait for any pending ioctl of this CS to complete. */
-   util_queue_fence_wait(&acs->flush_completed);
+   /* Wait for the newest submit. Earlier submits on this CS run in order on
+    * the same queue thread, so this also waits for those.
+    */
+   util_queue_fence_wait(acs->last_submit_fence);
 }
 
 static bool amdgpu_pad_ib(struct radeon_cmdbuf *rcs)
@@ -2299,7 +2290,7 @@ static int amdgpu_cs_flush(struct radeon_cmdbuf *rcs,
 {
    struct amdgpu_cs *acs = amdgpu_cs(rcs);
    struct amdgpu_winsys *aws = acs->aws;
-   struct amdgpu_cs_context *csc_current = amdgpu_csc_get_current(acs);
+   struct amdgpu_cs_context * const csc_current = amdgpu_csc_get_current(acs);
    int error_code = 0;
 
    if (!amdgpu_pad_ib(rcs))
@@ -2322,6 +2313,8 @@ static int amdgpu_cs_flush(struct radeon_cmdbuf *rcs,
          acs->next_fence = NULL;
       } else {
          csc_current->fence = amdgpu_fence_create(acs);
+         if (!csc_current->fence)
+            return -1;
       }
       if (fence)
          amdgpu_fence_reference(fence, csc_current->fence);
@@ -2333,8 +2326,6 @@ static int amdgpu_cs_flush(struct radeon_cmdbuf *rcs,
          for (unsigned j = 0; j < num_buffers; j++)
             p_atomic_inc(&buffers[j].bo->num_active_ioctls);
       }
-
-      amdgpu_cs_sync_flush(rcs);
 
       csc_current->chunk_ib[IB_MAIN].ib_bytes *= 4; /* Convert from dwords to bytes. */
       csc_current->chunk_ib[IB_GANG_MAIN].ib_bytes *= 4;
@@ -2348,29 +2339,38 @@ static int amdgpu_cs_flush(struct radeon_cmdbuf *rcs,
          csc_current->chunk_ib[IB_GANG_MAIN].ib_bytes = 0;
       }
 
-      amdgpu_csc_swap(acs);
-      csc_current = amdgpu_csc_get_current(acs);
-      struct amdgpu_cs_context *csc_submitted = amdgpu_csc_get_submitted(acs);
-
       if (aws->info.userq_ip_mask & BITFIELD_BIT(acs->ip_type)) {
-         util_queue_add_job(&aws->cs_queue, acs, &acs->flush_completed,
+         util_queue_add_job(&aws->cs_queue, csc_current,
+                            &csc_current->flush_completed,
                             amdgpu_cs_submit_ib<USERQ>, NULL, 0);
       } else {
-         util_queue_add_job(&aws->cs_queue, acs, &acs->flush_completed,
+         util_queue_add_job(&aws->cs_queue, csc_current,
+                            &csc_current->flush_completed,
                             acs->uses_alt_fence ?
                                amdgpu_cs_submit_ib<KERNELQ_ALT_FENCE>
                                : amdgpu_cs_submit_ib<KERNELQ>,
                             NULL, 0);
       }
 
+      acs->last_submit_fence = &csc_current->flush_completed;
+
+      int next_idx = (acs->current_csc_index + 1) % AMDGPU_CS_NUM_CONTEXTS;
+      struct amdgpu_cs_context * const csc_next = &acs->csc[next_idx];
+
+      /* csc_next may still be in the submit queue from an earlier flush.
+       * Wait for it to be idle before we start modifying it.
+       */
+      util_queue_fence_wait(&csc_next->flush_completed);
+      acs->current_csc_index = next_idx;
+
       if (flags & RADEON_FLUSH_TOGGLE_SECURE_SUBMISSION)
-         csc_current->secure = !csc_submitted->secure;
+         csc_next->secure = !csc_current->secure;
       else
-         csc_current->secure = csc_submitted->secure;
+         csc_next->secure = csc_current->secure;
 
       if (!(flags & PIPE_FLUSH_ASYNC)) {
          amdgpu_cs_sync_flush(rcs);
-         error_code = csc_submitted->error_code;
+         error_code = csc_current->error_code;
       }
    } else {
       if (flags & RADEON_FLUSH_TOGGLE_SECURE_SUBMISSION)

@@ -11,9 +11,9 @@
 #include "panfrost/compiler/pan_compiler.h"
 #include "util/u_dynarray.h"
 
-void midgard_preprocess_nir(nir_shader *nir, uint64_t gpu_id);
-void midgard_postprocess_nir(nir_shader *nir, uint64_t gpu_id);
-void midgard_lower_texture_nir(nir_shader *nir, uint64_t gpu_id);
+void midgard_preprocess_nir(nir_shader *nir);
+void midgard_postprocess_nir(nir_shader *nir, unsigned arch);
+void midgard_lower_texture_nir(nir_shader *nir, unsigned arch);
 
 bool midgard_will_dump_shaders(void);
 
@@ -43,8 +43,6 @@ static const nir_shader_compiler_options midgard_nir_options = {
    .lower_bit_count = true,
    .lower_ifind_msb = true,
    .lower_find_lsb = true,
-   .lower_uadd_carry = true,
-   .lower_usub_borrow = true,
    .lower_ineg = true,
    .lower_fisnormal = true,
    .lower_scmp = true,
@@ -54,7 +52,6 @@ static const nir_shader_compiler_options midgard_nir_options = {
     * eventually */
    .lower_fsign = true,
 
-   .lower_fdph = true,
    .lower_ffract = true,
    .lower_pack_half_2x16 = true,
    .lower_pack_unorm_2x16 = true,

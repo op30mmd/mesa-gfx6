@@ -36,6 +36,7 @@
 
 #include "gallivm/lp_bld_init.h"
 #include "util/macros.h"
+#include "util/u_memory.h"
 
 struct util_format_description;
 struct lp_type;
@@ -53,11 +54,11 @@ struct lp_build_context;
 #define LP_BUILD_FORMAT_CACHE_SIZE 128
 
 /*
- * Note: cache_data needs 16 byte alignment.
+ * Note: cache_data needs cache line alignment.
  */
 struct lp_build_format_cache
 {
-   alignas(16) uint32_t cache_data[LP_BUILD_FORMAT_CACHE_SIZE][4][4];
+   alignas(MESA_CACHE_LINE_SIZE) uint32_t cache_data[LP_BUILD_FORMAT_CACHE_SIZE][4][4];
    uint64_t cache_tags[LP_BUILD_FORMAT_CACHE_SIZE];
 #if LP_BUILD_FORMAT_CACHE_DEBUG
    uint64_t cache_access_total;
@@ -141,6 +142,12 @@ lp_build_rgba8_to_fi32_soa(struct gallivm_state *gallivm,
                           struct lp_type dst_type,
                           LLVMValueRef packed,
                           LLVMValueRef *rgba);
+
+LLVMValueRef
+lp_build_bswap_packed(struct gallivm_state *gallivm,
+                      struct lp_type type,
+                      unsigned bits,
+                      LLVMValueRef packed);
 
 void
 lp_build_fetch_rgba_soa(struct gallivm_state *gallivm,

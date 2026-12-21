@@ -36,10 +36,12 @@
 
 #include "nir/nir_xfb_info.h"
 #include "nir/tgsi_to_nir.h"
+#include "util/perf/cpu_trace.h"
 #include "util/u_atomic.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
+#include "util/shader_stats.h"
 
 static inline bool
 upload_bo(struct etna_context *ctx, struct etna_bo **bo, const void *data, uint32_t size)
@@ -408,6 +410,7 @@ etna_upload_constant_data(struct etna_context *ctx, struct etna_shader_variant *
 bool
 etna_shader_link(struct etna_context *ctx)
 {
+   MESA_TRACE_FUNC();
    if (!ctx->shader.vs || !ctx->shader.fs)
       return false;
 
@@ -516,13 +519,16 @@ dump_shader_info(struct etna_shader_variant *v, struct util_debug_callback *debu
    if (!DBG_ENABLED(ETNA_DBG_SHADERDB))
       return;
 
-   util_debug_message(debug, SHADER_INFO,
-         "%s shader: %u instructions, %u temps, "
-         "%u immediates",
-         etna_shader_stage(v->shader),
-         v->code_size / 4,
-         v->num_temps,
-         v->uniforms.count);
+   const struct vivante_stats stats = {
+      .instrs = v->code_size / 4,
+      .temps = v->num_temps,
+      .uniforms_used = v->uniforms.count / 4,
+      .code_size = v->code_size * 4,
+   };
+
+   const shader_info *info = &v->shader->nir->info;
+
+   vivante_stats_util_debug(debug, _mesa_shader_stage_to_abbrev(info->stage), &stats);
 }
 
 bool
@@ -552,6 +558,7 @@ etna_variant_equal(const void *a, const void *b)
 static struct util_shader_variant *
 etna_variant_compile(UNUSED void *user_data, void *cso, const void *spec_key)
 {
+   MESA_TRACE_FUNC();
    struct etna_shader *shader = cso;
    const struct etna_shader_key *key = spec_key;
 
@@ -563,7 +570,7 @@ etna_variant_compile(UNUSED void *user_data, void *cso, const void *spec_key)
    v->key = *key;
    v->id = ++shader->variant_count;
 
-   if (etna_disk_cache_retrieve(shader->compiler, v))
+   if (etna_disk_cache_retrieve(shader->screen, v))
       return &v->base;
 
    if (!etna_compile_shader(v)) {
@@ -572,7 +579,7 @@ etna_variant_compile(UNUSED void *user_data, void *cso, const void *spec_key)
       return NULL;
    }
 
-   etna_disk_cache_store(shader->compiler, v);
+   etna_disk_cache_store(shader->screen, v);
 
    if (DBG_ENABLED(ETNA_DBG_DUMP_SHADERS))
       etna_dump_shader(v);
@@ -647,6 +654,7 @@ initial_variants_synchronous(struct etna_context *ctx)
 static void
 create_initial_variants_async(void *job, void *gdata, int thread_index)
 {
+   MESA_TRACE_FUNC();
    struct etna_shader *shader = job;
    struct util_debug_callback debug = {};
    static struct etna_shader_key key;
@@ -655,7 +663,8 @@ create_initial_variants_async(void *job, void *gdata, int thread_index)
 }
 
 static void
-gather_tex_lod_samplers(const nir_shader *nir, uint16_t *mask)
+gather_tex_samplers(const nir_shader *nir, uint16_t *lod_mask,
+                    uint16_t *tg4_mask)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -664,11 +673,12 @@ gather_tex_lod_samplers(const nir_shader *nir, uint16_t *mask)
                continue;
 
             const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            assert(tex->sampler_index < 16);
 
-            if (tex->op == nir_texop_txl) {
-               assert(tex->sampler_index < 16);
-               *mask |= BITFIELD_BIT(tex->sampler_index);
-            }
+            if (tex->op == nir_texop_txl)
+               *lod_mask |= BITFIELD_BIT(tex->sampler_index);
+            else if (tex->op == nir_texop_tg4)
+               *tg4_mask |= BITFIELD_BIT(tex->sampler_index);
          }
       }
    }
@@ -698,10 +708,13 @@ etna_create_shader_state(struct pipe_context *pctx,
    shader->nir = (pss->type == PIPE_SHADER_IR_NIR) ? pss->ir.nir :
                   tgsi_to_nir(pss->tokens, pctx->screen, false);
 
-   if (ctx->mag_switchover_half)
-      gather_tex_lod_samplers(shader->nir, &shader->tex_lod_samplers);
+   if (ctx->mag_switchover_half || shader->nir->info.uses_texture_gather)
+      gather_tex_samplers(shader->nir, &shader->tex_lod_samplers,
+                          &shader->tex_tg4_samplers);
 
-   etna_disk_cache_init_shader_key(compiler, shader);
+   shader->textures_used = shader->nir->info.textures_used[0];
+
+   etna_disk_cache_init_shader_key(screen, shader);
 
    if (initial_variants_synchronous(ctx)) {
       struct etna_shader_key key = {};
@@ -755,8 +768,7 @@ etna_set_max_shader_compiler_threads(struct pipe_screen *pscreen,
 {
    struct etna_screen *screen = etna_screen(pscreen);
 
-   util_queue_adjust_num_threads(&screen->shader_compiler_queue, max_threads,
-                                 false);
+   util_queue_adjust_num_threads(&screen->shader_compiler_queue, max_threads);
 }
 
 static bool
@@ -789,7 +801,9 @@ etna_shader_screen_init(struct pipe_screen *pscreen)
    /* Create at least one thread - even on single core CPU systems. */
    num_threads = MAX2(1, num_threads);
 
-   screen->compiler = etna_compiler_create(pscreen->get_name(pscreen), screen->info);
+   etna_disk_cache_init(screen);
+
+   screen->compiler = etna_compiler_create(screen->info);
    if (!screen->compiler)
       return false;
 
@@ -820,5 +834,6 @@ etna_shader_screen_fini(struct pipe_screen *pscreen)
    struct etna_screen *screen = etna_screen(pscreen);
 
    util_queue_destroy(&screen->shader_compiler_queue);
+   disk_cache_destroy(screen->disk_cache);
    etna_compiler_destroy(screen->compiler);
 }

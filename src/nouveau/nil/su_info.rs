@@ -8,7 +8,8 @@ use crate::format::Format;
 use crate::image::ViewType;
 use crate::image::{Image, SampleLayout, View, ViewAccess};
 use mesa_util::bitview::{BitMutView, SetField};
-use nil_rs_bindings::*;
+use mesa_util::format::pipe_format::*;
+use mesa_util::format::*;
 
 fn format_info(fmt: Format) -> Option<(u8, u8)> {
     let fmt: pipe_format = fmt.into();
@@ -191,7 +192,7 @@ fn compute_ms_table(layout: SampleLayout) -> u32 {
     for s in 0..samples {
         let off = layout.sa_offset(s);
         assert!(off.x < 4 && off.y < 4);
-        let s_xy = (off.y << 2 | off.x) as u32;
+        let s_xy = ((off.y << 2) | off.x) as u32;
         map |= s_xy << (s * 4);
     }
     map
@@ -306,12 +307,12 @@ pub extern "C" fn nil_fill_su_info(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nil_buffer_fill_su_info(
-    _dev: &nil_rs_bindings::nv_device_info,
+    dev: &nil_rs_bindings::nv_device_info,
     base_address: u64,
     format: Format,
     num_elements: u32,
 ) -> SuInfo {
-    assert!(format.supports_buffer());
+    assert!(format.supports_buffer(dev));
 
     SuInfo {
         addr_shifted8: (base_address >> 8)

@@ -53,6 +53,11 @@ emit_load_state(struct tu_cs *cs, unsigned opcode, enum a6xx_state_type st,
    tu_cs_emit_qw(cs, offset | (base << 28));
 }
 
+/* Combined image samplers need two CP_LOAD_STATE6 packets per array element and stage, and each packet costs CP time,
+ * so we have to put some limit to reduce CP overhead. From tests preloading more than 16 is never beneficial.
+ */
+#define TU_MAX_PRELOAD_COMBINED_SAMPLERS_PER_STAGE 16
+
 static unsigned
 tu6_load_state_size(struct tu_pipeline *pipeline,
                     struct tu_pipeline_layout *layout)
@@ -98,7 +103,7 @@ tu6_load_state_size(struct tu_pipeline *pipeline,
             /* Because of how we pack combined images and samplers, we
              * currently can't use one packet for the whole array.
              */
-            count = stage_count * binding->array_size * 2;
+            count = stage_count * MIN2(binding->array_size, TU_MAX_PRELOAD_COMBINED_SAMPLERS_PER_STAGE) * 2;
             break;
          case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
          case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
@@ -124,6 +129,10 @@ tu6_emit_load_state(struct tu_device *device,
 
    struct tu_cs cs;
    tu_cs_begin_sub_stream(&pipeline->cs, size, &cs);
+
+   unsigned combined_samplers_budget[MESA_SHADER_STAGES];
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; s++)
+      combined_samplers_budget[s] = TU_MAX_PRELOAD_COMBINED_SAMPLERS_PER_STAGE;
 
    for (unsigned i = 0; i < layout->num_sets; i++) {
       /* From 13.2.7. Descriptor Set Binding:
@@ -226,7 +235,9 @@ tu6_emit_load_state(struct tu_device *device,
                /* TODO: We could emit less CP_LOAD_STATE6 if we used
                 * struct-of-arrays instead of array-of-structs.
                 */
-               for (unsigned i = 0; i < count; i++) {
+               unsigned num = MIN2(count, combined_samplers_budget[stage]);
+               combined_samplers_budget[stage] -= num;
+               for (unsigned i = 0; i < num; i++) {
                   unsigned tex_offset = offset + 2 * i * FDL6_TEX_CONST_DWORDS;
                   unsigned sam_offset = offset + (2 * i + 1) * FDL6_TEX_CONST_DWORDS;
                   emit_load_state(&cs, tu6_stage2opcode(stage),
@@ -309,10 +320,10 @@ static bool
 tu_blend_state_is_dual_src(const struct vk_color_blend_state *cb)
 {
    for (unsigned i = 0; i < cb->attachment_count; i++) {
-      if (tu_blend_factor_is_dual_src((VkBlendFactor)cb->attachments[i].src_color_blend_factor) ||
-          tu_blend_factor_is_dual_src((VkBlendFactor)cb->attachments[i].dst_color_blend_factor) ||
-          tu_blend_factor_is_dual_src((VkBlendFactor)cb->attachments[i].src_alpha_blend_factor) ||
-          tu_blend_factor_is_dual_src((VkBlendFactor)cb->attachments[i].dst_alpha_blend_factor))
+      if (tu_blend_factor_is_dual_src(static_cast<VkBlendFactor>(cb->attachments[i].src_color_blend_factor)) ||
+          tu_blend_factor_is_dual_src(static_cast<VkBlendFactor>(cb->attachments[i].dst_color_blend_factor)) ||
+          tu_blend_factor_is_dual_src(static_cast<VkBlendFactor>(cb->attachments[i].src_alpha_blend_factor)) ||
+          tu_blend_factor_is_dual_src(static_cast<VkBlendFactor>(cb->attachments[i].dst_alpha_blend_factor)))
          return true;
    }
 
@@ -444,7 +455,7 @@ tu6_emit_dynamic_offset(struct tu_cs *cs,
       tu_cs_emit(cs, CP_LOAD_STATE6_1_EXT_SRC_ADDR(0));
       tu_cs_emit(cs, CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(0));
       int size_vec4s = DIV_ROUND_UP(phys_dev->usable_sets, 4);
-      tu_cs_emit_qw(cs, iova | ((uint64_t)A6XX_UBO_1_SIZE(size_vec4s) << 32));
+      tu_cs_emit_qw(cs, iova | (static_cast<uint64_t>(A6XX_UBO_1_SIZE(size_vec4s)) << 32));
    } else {
       if (shader->const_state.dynamic_offset_loc == UINT32_MAX)
          return;
@@ -512,7 +523,7 @@ tu6_setup_streamout(struct tu_cs *cs,
 
    for (unsigned i = 0; i < info->num_outputs; i++) {
       const struct ir3_stream_output *out = &info->output[i];
-      gl_varying_slot slot = (gl_varying_slot) out->location;
+      gl_varying_slot slot = static_cast<gl_varying_slot>(out->location);
       unsigned idx;
 
       /* linkage map sorted by order frag shader wants things, so
@@ -595,7 +606,8 @@ tu6_emit_const(struct tu_cs *cs, uint32_t opcode, enum tu_geom_consts_type type,
                unsigned constlen, enum a6xx_state_block block,
                uint32_t offset, uint32_t size, const uint32_t *dwords) {
    assert(size % 4 == 0);
-   dwords = (uint32_t *)&((uint8_t *)dwords)[offset];
+   dwords = reinterpret_cast<const uint32_t *>(
+      reinterpret_cast<const uint8_t *>(dwords) + offset);
 
    if (!cs->device->physical_device->info->props.load_shader_consts_via_preamble) {
       uint32_t base;
@@ -652,7 +664,7 @@ tu6_emit_const(struct tu_cs *cs, uint32_t opcode, enum tu_geom_consts_type type,
       tu_cs_emit(cs, CP_LOAD_STATE6_1_EXT_SRC_ADDR(0));
       tu_cs_emit(cs, CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(0));
       int size_vec4s = DIV_ROUND_UP(size, 4);
-      tu_cs_emit_qw(cs, iova | ((uint64_t)A6XX_UBO_1_SIZE(size_vec4s) << 32));
+      tu_cs_emit_qw(cs, iova | (static_cast<uint64_t>(A6XX_UBO_1_SIZE(size_vec4s)) << 32));
    }
 }
 
@@ -709,7 +721,7 @@ tu6_vpc_varying_mode(const struct ir3_shader_variant *fs,
       /* If the last geometry shader doesn't statically write these, they're
        * implicitly zero and the FS is supposed to read zero.
        */
-      const gl_varying_slot slot = (gl_varying_slot) fs->inputs[index].slot;
+      const gl_varying_slot slot = static_cast<gl_varying_slot>(fs->inputs[index].slot);
       if (ir3_find_output(last_shader, slot) < 0 &&
           (compmask & 0x1)) {
          *interp_mode |= INTERP_ZERO;
@@ -740,7 +752,7 @@ tu6_emit_vpc_varying_modes(struct tu_cs *cs,
 
    if (fs) {
       for (int i = -1;
-           (i = ir3_next_varying(fs, i)) < (int) fs->inputs_count;) {
+           (i = ir3_next_varying(fs, i)) < static_cast<int>(fs->inputs_count);) {
 
          /* get the mode for input i */
          uint8_t interp_mode;
@@ -902,10 +914,10 @@ tu6_emit_vpc(struct tu_cs *cs,
    uint32_t sp_out[16] = {0};
    uint32_t sp_vpc_dst[8] = {0};
    for (uint32_t i = 0; i < linkage.cnt; i++) {
-      ((uint16_t *) sp_out)[i] =
+      reinterpret_cast<uint16_t *>(sp_out)[i] =
          A6XX_SP_VS_OUTPUT_REG_A_REGID(linkage.var[i].regid) |
          A6XX_SP_VS_OUTPUT_REG_A_COMPMASK(linkage.var[i].compmask);
-      ((uint8_t *) sp_vpc_dst)[i] =
+      reinterpret_cast<uint8_t *>(sp_vpc_dst)[i] =
          A6XX_SP_VS_VPC_DEST_REG_OUTLOC0(linkage.var[i].loc);
    }
 
@@ -914,11 +926,11 @@ tu6_emit_vpc(struct tu_cs *cs,
 
    switch (last_shader->type) {
    case MESA_SHADER_VERTEX:
-      regs = (uint32_t *)sp_out;
+      regs = reinterpret_cast<uint32_t *>(sp_out);
       for (unsigned i = 0; i < sp_out_count; i++)
          crb.add(A6XX_SP_VS_OUTPUT_REG(i, .dword = regs[i]));
 
-      regs = (uint32_t *)sp_vpc_dst;
+      regs = reinterpret_cast<uint32_t *>(sp_vpc_dst);
       for (unsigned i = 0; i < sp_vpc_dst_count; i++)
          crb.add(A6XX_SP_VS_VPC_DEST_REG(i, .dword = regs[i]));
 
@@ -950,11 +962,11 @@ tu6_emit_vpc(struct tu_cs *cs,
 
       break;
    case MESA_SHADER_TESS_EVAL:
-      regs = (uint32_t *)sp_out;
+      regs = reinterpret_cast<uint32_t *>(sp_out);
       for (unsigned i = 0; i < sp_out_count; i++)
          crb.add(A6XX_SP_DS_OUTPUT_REG(i, .dword = regs[i]));
 
-      regs = (uint32_t *)sp_vpc_dst;
+      regs = reinterpret_cast<uint32_t *>(sp_vpc_dst);
       for (unsigned i = 0; i < sp_vpc_dst_count; i++)
          crb.add(A6XX_SP_DS_VPC_DEST_REG(i, .dword = regs[i]));
 
@@ -986,11 +998,11 @@ tu6_emit_vpc(struct tu_cs *cs,
 
       break;
    case MESA_SHADER_GEOMETRY:
-      regs = (uint32_t *)sp_out;
+      regs = reinterpret_cast<uint32_t *>(sp_out);
       for (unsigned i = 0; i < sp_out_count; i++)
          crb.add(A6XX_SP_GS_OUTPUT_REG(i, .dword = regs[i]));
 
-      regs = (uint32_t *)sp_vpc_dst;
+      regs = reinterpret_cast<uint32_t *>(sp_vpc_dst);
       for (unsigned i = 0; i < sp_vpc_dst_count; i++)
          crb.add(A6XX_SP_GS_VPC_DEST_REG(i, .dword = regs[i]));
 
@@ -1206,12 +1218,12 @@ tu6_patch_control_points_size(struct tu_device *dev,
    if (dev->physical_device->info->props.load_shader_consts_via_preamble) {
 #define EMIT_CONST_DWORDS(const_dwords) (6 + const_dwords + 4)
       return EMIT_CONST_DWORDS(4) +
-         EMIT_CONST_DWORDS(HS_PARAMS_SIZE) + 2 + 2;
+         EMIT_CONST_DWORDS(HS_PARAMS_SIZE) + 2 + 2 + 2;
 #undef EMIT_CONST_DWORDS
    } else {
 #define EMIT_CONST_DWORDS(const_dwords) (4 + const_dwords)
       return EMIT_CONST_DWORDS(4) +
-         EMIT_CONST_DWORDS(HS_PARAMS_SIZE) + 2 + 2;
+         EMIT_CONST_DWORDS(HS_PARAMS_SIZE) + 2 + 2 + 2;
 #undef EMIT_CONST_DWORDS
    }
 }
@@ -1265,6 +1277,8 @@ tu6_emit_patch_control_points(struct tu_cs *cs,
 
    const uint32_t wavesize = 64;
    const uint32_t vs_hs_local_mem_size = 16384;
+
+   tu_cs_emit_regs(cs, PC_HS_PARAM_0(CHIP, MAX2(tcs->variant->tess.tcs_vertices_out, patch_control_points)));
 
    uint32_t max_patches_per_wave;
    if (dev->physical_device->info->props.tess_use_shared) {
@@ -1353,12 +1367,20 @@ tu6_emit_program_config(struct tu_cs *cs,
 
    bool shared_consts_enable =
       prog->shared_consts.type == IR3_PUSH_CONSTS_SHARED;
-   tu6_emit_shared_consts_enable<CHIP>(crb, shared_consts_enable);
 
+   /* A6XX: SP_UPDATE_CNTL::GFX_SHARED_CONST only has an effect while HLSQ_SHARED_CONSTS is enabled.
+    * If SP_UPDATE_CNTL is emitted after shared consts are disabled, it _presumably_ doesn't clear
+    * the pending shared consts load of a previous pipeline. If there is an event between the draws,
+    * the second draw executes in the same context as the previous one (an event also flips the
+    * context), and the pending load writes the old shared consts into its const space. So
+    * SP_UPDATE_CNTL must happen before HLSQ_SHARED_CONSTS.
+    */
    crb.add(SP_UPDATE_CNTL(CHIP, .vs_state = true, .hs_state = true,
                           .ds_state = true, .gs_state = true,
                           .fs_state = true, .gfx_uav = true,
-                          .gfx_shared_const = shared_consts_enable));
+                          .gfx_shared_const = CHIP == A6XX));
+
+   tu6_emit_shared_consts_enable<CHIP>(crb, shared_consts_enable);
 
    const struct ir3_shader_variant *vs = variants[MESA_SHADER_VERTEX];
    const struct ir3_shader_variant *hs = variants[MESA_SHADER_TESS_CTRL];
@@ -1372,7 +1394,7 @@ tu6_emit_program_config(struct tu_cs *cs,
 
    for (size_t stage_idx = MESA_SHADER_VERTEX;
         stage_idx <= MESA_SHADER_FRAGMENT; stage_idx++) {
-      mesa_shader_stage stage = (mesa_shader_stage) stage_idx;
+      mesa_shader_stage stage = static_cast<mesa_shader_stage>(stage_idx);
       tu6_emit_dynamic_offset(cs, variants[stage], shaders[stage], prog);
    }
 
@@ -1776,7 +1798,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
 
    struct tu_shader_key keys[ARRAY_SIZE(stage_infos)] = { };
    for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-        stage < ARRAY_SIZE(keys); stage = (mesa_shader_stage) (stage+1)) {
+        stage < ARRAY_SIZE(keys); stage = static_cast<mesa_shader_stage>(stage + 1)) {
       keys[stage].version =
          builder->device->instance->drirc.misc.override_graphics_shader_version;
 
@@ -1833,14 +1855,14 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
          if (ial->depth_att == MESA_VK_ATTACHMENT_NO_INDEX)
             attachments_referenced |= 1;
          else
-            attachments_referenced |= 1u << (ial->depth_att + 1);
+            attachments_referenced |= 1u << (ial->depth_att + TU_DYN_INPUT_ATT_OFFSET);
       }
 
       if (ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED) {
          if (ial->stencil_att == MESA_VK_ATTACHMENT_NO_INDEX)
             attachments_referenced |= 1;
          else
-            attachments_referenced |= 1u << (ial->stencil_att + 1);
+            attachments_referenced |= 1u << (ial->stencil_att + TU_DYN_INPUT_ATT_OFFSET);
       }
 
       keys[MESA_SHADER_FRAGMENT].read_only_input_attachments =
@@ -1898,7 +1920,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       mesa_shader_stage last_pre_rast_stage = MESA_SHADER_VERTEX;
       for (int i = MESA_SHADER_GEOMETRY; i >= MESA_SHADER_VERTEX; i--) {
          if (nir[i]) {
-            last_pre_rast_stage = (mesa_shader_stage)i;
+            last_pre_rast_stage = static_cast<mesa_shader_stage>(i);
             break;
          }
       }
@@ -1964,10 +1986,10 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       memcpy(shader_blake3, pipeline_blake3, sizeof(pipeline_blake3));
 
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < ARRAY_SIZE(nir);
-           stage = (mesa_shader_stage) (stage + 1)) {
+           stage = static_cast<mesa_shader_stage>(stage + 1)) {
          if (stage_infos[stage] || nir[stage]) {
             bool shader_application_cache_hit;
-            shader_blake3[BLAKE3_KEY_LEN] = (unsigned char) stage;
+            shader_blake3[BLAKE3_KEY_LEN] = static_cast<unsigned char>(stage);
             shaders[stage] =
                tu_pipeline_cache_lookup(builder->cache, &shader_blake3,
                                         sizeof(shader_blake3),
@@ -2029,7 +2051,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
          nir_shaders =
             tu_nir_shaders_init(builder->device, &nir_blake3, sizeof(nir_blake3));
          for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-              stage < ARRAY_SIZE(nir); stage = (mesa_shader_stage) (stage + 1)) {
+              stage < ARRAY_SIZE(nir); stage = static_cast<mesa_shader_stage>(stage + 1)) {
             if (!post_link_nir[stage])
                continue;
 
@@ -2040,7 +2062,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       }
 
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < ARRAY_SIZE(nir);
-           stage = (mesa_shader_stage) (stage + 1)) {
+           stage = static_cast<mesa_shader_stage>(stage + 1)) {
          if (!nir[stage])
             continue;
 
@@ -2080,7 +2102,7 @@ done:
    }
 
    for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-        stage < ARRAY_SIZE(nir); stage = (mesa_shader_stage) (stage + 1)) {
+        stage < ARRAY_SIZE(nir); stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (shaders[stage] && shaders[stage]->variant) {
          tu_append_executable(pipeline, shaders[stage]->variant,
                               nir_initial_disasm[stage]);
@@ -2092,7 +2114,7 @@ done:
     */
    if (nir_shaders) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-           stage < ARRAY_SIZE(nir); stage = (mesa_shader_stage) (stage + 1)) {
+           stage < ARRAY_SIZE(nir); stage = static_cast<mesa_shader_stage>(stage + 1)) {
          if (nir_shaders->nir[stage]) {
             post_link_nir[stage] = nir_shaders->nir[stage];
          }
@@ -2107,7 +2129,7 @@ done:
       struct tu_graphics_lib_pipeline *library = builder->libraries[i];
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
            stage < ARRAY_SIZE(library->shaders);
-           stage = (mesa_shader_stage) (stage + 1)) {
+           stage = static_cast<mesa_shader_stage>(stage + 1)) {
          if (!post_link_nir[stage] && library->shaders[stage].nir) {
             post_link_nir[stage] = library->shaders[stage].nir;
             keys[stage] = library->shaders[stage].key;
@@ -2118,6 +2140,15 @@ done:
             vk_pipeline_cache_object_ref(&shaders[stage]->base);
          }
       }
+   }
+
+   /* A complete pipeline may not have FS at all, which is allowed when rasterizer discard is statically enabled. */
+   if (pipeline->type == TU_PIPELINE_GRAPHICS && !shaders[MESA_SHADER_FRAGMENT]) {
+      assert(builder->graphics_state.rs && builder->graphics_state.rs->rasterizer_discard_enable &&
+             !BITSET_TEST(builder->graphics_state.dynamic, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE));
+      shaders[MESA_SHADER_FRAGMENT] =
+         builder->fragment_density_map ? builder->device->empty_fs_fdm : builder->device->empty_fs;
+      vk_pipeline_cache_object_ref(&shaders[MESA_SHADER_FRAGMENT]->base);
    }
 
    if (shaders[MESA_SHADER_VERTEX]) {
@@ -2142,14 +2173,14 @@ done:
       library->nir_shaders = nir_shaders;
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
            stage < ARRAY_SIZE(library->shaders);
-           stage = (mesa_shader_stage) (stage + 1)) {
+           stage = static_cast<mesa_shader_stage>(stage + 1)) {
          library->shaders[stage].nir = post_link_nir[stage];
          library->shaders[stage].key = keys[stage];
       }
    }
 
    for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-        stage < ARRAY_SIZE(shaders); stage = (mesa_shader_stage) (stage + 1)) {
+        stage < ARRAY_SIZE(shaders); stage = static_cast<mesa_shader_stage>(stage + 1)) {
       pipeline->shaders[stage] = shaders[stage];
       if (shaders[stage])
          pipeline->active_desc_sets |= shaders[stage]->active_desc_sets;
@@ -2314,7 +2345,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    struct tu_draw_state draw_states[MESA_SHADER_STAGES];
 
    for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-        stage < ARRAY_SIZE(variants); stage = (mesa_shader_stage) (stage+1)) {
+        stage < ARRAY_SIZE(variants); stage = static_cast<mesa_shader_stage>(stage + 1)) {
       variants[stage] = shaders[stage] ? shaders[stage]->variant : NULL;
    }
 
@@ -2324,7 +2355,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    unsigned dynamic_descriptor_sizes[MAX_SETS] = { };
 
    for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-        stage < ARRAY_SIZE(variants); stage = (mesa_shader_stage) (stage+1)) {
+        stage < ARRAY_SIZE(variants); stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (shaders[stage]) {
          if (safe_variants & (1u << stage)) {
             variants[stage] = shaders[stage]->safe_const_variant;
@@ -2354,6 +2385,9 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       tu_pipeline_set_linkage(&prog->link[i],
                               &shaders[i]->const_state,
                               variants[i]);
+
+      if (shaders[i]->const_state.num_bindless_base_addresses)
+         prog->uses_bindless_base_addrs = true;
 
       struct tu_push_constant_range *push_consts =
          &shaders[i]->const_state.push_consts;
@@ -2619,14 +2653,14 @@ tu6_emit_viewport(struct tu_cs *cs,
       const VkViewport *viewport = &vp->viewports[i];
       VkOffset2D min;
       VkOffset2D max;
-      min.x = (int32_t) viewport->x;
-      max.x = (int32_t) ceilf(viewport->x + viewport->width);
+      min.x = static_cast<int32_t>(viewport->x);
+      max.x = static_cast<int32_t>(ceilf(viewport->x + viewport->width));
       if (viewport->height >= 0.0f) {
-         min.y = (int32_t) viewport->y;
-         max.y = (int32_t) ceilf(viewport->y + viewport->height);
+         min.y = static_cast<int32_t>(viewport->y);
+         max.y = static_cast<int32_t>(ceilf(viewport->y + viewport->height));
       } else {
-         min.y = (int32_t)(viewport->y + viewport->height);
-         max.y = (int32_t) ceilf(viewport->y);
+         min.y = static_cast<int32_t>(viewport->y + viewport->height);
+         max.y = static_cast<int32_t>(ceilf(viewport->y));
       }
       /* the spec allows viewport->height to be 0.0f */
       if (min.y == max.y)
@@ -2733,6 +2767,7 @@ tu_fdm_per_bin_offset(VkExtent2D frag_area, VkRect2D bin,
    };
 }
 
+template <chip CHIP>
 static void
 fdm_apply_viewports(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
                     VkOffset2D common_bin_offset,
@@ -2742,9 +2777,16 @@ fdm_apply_viewports(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
                     bool binning)
 {
    const struct apply_viewport_state *state =
-      (const struct apply_viewport_state *)data;
+      static_cast<const struct apply_viewport_state *>(data);
 
    struct vk_viewport_state vp = state->vp;
+
+   /* On a8xx the HW transforms the viewport and scissor when HW bin scaling
+    * is in use. It may not be, e.g. with more than MAX_HW_SCALED_VIEWS
+    * layers, and then we have to scale in SW like on a7xx.
+    */
+   bool hw_transform = CHIP >= A8XX && tile->hw_bin_scale && !binning &&
+                       !state->custom_resolve;
 
    for (unsigned i = 0; i < state->vp.viewport_count; i++) {
       /* Note: If we're using shared scaling, the scale should already be the
@@ -2765,9 +2807,10 @@ fdm_apply_viewports(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
        */
       VkViewport viewport =
          state->fake_single_viewport ? state->vp.viewports[0] : state->vp.viewports[i];
-      if (frag_area.width == 1 && frag_area.height == 1 &&
-          common_bin_offset.x == bin.offset.x &&
-          common_bin_offset.y == bin.offset.y) {
+      if (hw_transform ||
+          (frag_area.width == 1 && frag_area.height == 1 &&
+           common_bin_offset.x == bin.offset.x &&
+           common_bin_offset.y == bin.offset.y)) {
          vp.viewports[i] = viewport;
          continue;
       }
@@ -2797,8 +2840,8 @@ fdm_apply_viewports(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
          frag_area = (VkExtent2D) {1, 1};
       }
 
-      float scale_x = (float) 1.0f / frag_area.width;
-      float scale_y = (float) 1.0f / frag_area.height;
+      float scale_x = 1.0f / frag_area.width;
+      float scale_y = 1.0f / frag_area.height;
 
       vp.viewports[i].minDepth = viewport.minDepth;
       vp.viewports[i].maxDepth = viewport.maxDepth;
@@ -2817,9 +2860,10 @@ fdm_apply_viewports(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
       vp.viewports[i].y = scale_y * viewport.y + offset.y;
    }
 
-   TU_CALLX(cs->device, tu6_emit_viewport)(cs, &vp, &state->rs);
+   tu6_emit_viewport<CHIP>(cs, &vp, &state->rs);
 }
 
+template <chip CHIP>
 static void
 tu6_emit_viewport_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
                       const struct vk_viewport_state *vp,
@@ -2838,12 +2882,12 @@ tu6_emit_viewport_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
       state.vp.viewport_count = num_views;
    else if (cmd->state.per_layer_viewport)
       state.vp.viewport_count = cmd->state.max_fdm_layers;
-   unsigned size = TU_CALLX(cmd->device, tu6_viewport_size)(cmd->device, &state.vp, &state.rs);
+   unsigned size = tu6_viewport_size<CHIP>(cmd->device, &state.vp, &state.rs);
    tu_cs_begin_sub_stream(&cmd->sub_cs, size, cs);
    tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE,
-                                fdm_apply_viewports, state);
+                                fdm_apply_viewports<CHIP>, state);
    cmd->state.rp.shared_viewport |= !cmd->state.per_view_viewport &&
-      !cmd->state.program.per_layer_viewport;
+      !cmd->state.program->per_layer_viewport;
 }
 
 static const enum mesa_vk_dynamic_graphics_state tu_scissor_state[] = {
@@ -2855,6 +2899,8 @@ template <chip CHIP>
 static unsigned
 tu6_scissor_size(struct tu_device *dev, const struct vk_viewport_state *vp)
 {
+   if (vp->scissor_count == 0)
+      return 0;
    return 1 + vp->scissor_count * 2;
 }
 
@@ -2862,6 +2908,9 @@ template <chip CHIP>
 void
 tu6_emit_scissor(struct tu_cs *cs, const struct vk_viewport_state *vp)
 {
+   if (vp->scissor_count == 0)
+      return;
+
    tu_cs_emit_pkt4(cs, GRAS_SC_SCREEN_SCISSOR_TL(CHIP, 0).reg, vp->scissor_count * 2);
 
    for (uint32_t i = 0; i < vp->scissor_count; i++) {
@@ -2889,6 +2938,7 @@ tu6_emit_scissor(struct tu_cs *cs, const struct vk_viewport_state *vp)
    }
 }
 
+template <chip CHIP>
 static void
 fdm_apply_scissors(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
                    VkOffset2D common_bin_offset,
@@ -2898,9 +2948,16 @@ fdm_apply_scissors(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
                    bool binning)
 {
    const struct apply_viewport_state *state =
-      (const struct apply_viewport_state *)data;
+      static_cast<const struct apply_viewport_state *>(data);
 
    struct vk_viewport_state vp = state->vp;
+
+   /* On a8xx the HW transforms the viewport and scissor when HW bin scaling
+    * is in use. It may not be, e.g. with more than MAX_HW_SCALED_VIEWS
+    * layers, and then we have to scale in SW like on a7xx.
+    */
+   bool hw_transform = CHIP >= A8XX && tile->hw_bin_scale && !binning &&
+                       !state->custom_resolve;
 
    for (unsigned i = 0; i < vp.scissor_count; i++) {
       unsigned view = (state->share_scale || views == 1) ? 0 : i;
@@ -2909,6 +2966,23 @@ fdm_apply_scissors(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
       VkRect2D scissor =
          state->fake_single_viewport ? state->vp.scissors[0] : state->vp.scissors[i];
       VkOffset2D hw_viewport_offset = hw_viewport_offsets[view];
+
+      if (hw_transform) {
+         int32_t min_x = MAX2(scissor.offset.x, bin.offset.x);
+         int32_t min_y = MAX2(scissor.offset.y, bin.offset.y);
+         int32_t max_x =
+            MIN2(scissor.offset.x + (int32_t)scissor.extent.width,
+                 bin.offset.x + (int32_t)bin.extent.width);
+         int32_t max_y =
+            MIN2(scissor.offset.y + (int32_t)scissor.extent.height,
+                 bin.offset.y + (int32_t)bin.extent.height);
+         vp.scissors[i].offset = (VkOffset2D) { min_x, min_y };
+         vp.scissors[i].extent = (VkExtent2D) {
+            (uint32_t)MAX2(max_x - min_x, 0),
+            (uint32_t)MAX2(max_y - min_y, 0),
+         };
+         continue;
+      }
 
       VkOffset2D tile_start = common_bin_offset;
       if (state->custom_resolve && !binning) {
@@ -2963,9 +3037,10 @@ fdm_apply_scissors(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
          MIN2(max.y, tile_start.y + scaled_height) - vp.scissors[i].offset.y;
    }
 
-   TU_CALLX(cs->device, tu6_emit_scissor)(cs, &vp);
+   tu6_emit_scissor<CHIP>(cs, &vp);
 }
 
+template <chip CHIP>
 static void
 tu6_emit_scissor_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
                      const struct vk_viewport_state *vp)
@@ -2982,9 +3057,11 @@ tu6_emit_scissor_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
       state.vp.scissor_count = num_views;
    else if (cmd->state.per_layer_viewport)
       state.vp.scissor_count = cmd->state.max_fdm_layers;
-   unsigned size = TU_CALLX(cmd->device, tu6_scissor_size)(cmd->device, &state.vp);
+   unsigned size = tu6_scissor_size<CHIP>(cmd->device, &state.vp);
    tu_cs_begin_sub_stream(&cmd->sub_cs, size, cs);
-   tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE, fdm_apply_scissors,
+   if (size == 0)
+      return;
+   tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE, fdm_apply_scissors<CHIP>,
                                 state);
 }
 
@@ -3040,8 +3117,8 @@ tu6_emit_sample_locations(struct tu_cs *cs, bool enable,
                       SAMPLE_LOCATION_MAX);
 
       sample_locations |=
-         ((uint64_t)(A6XX_RB_PROGRAMMABLE_MSAA_POS_0_SAMPLE_0_X(x) |
-                     A6XX_RB_PROGRAMMABLE_MSAA_POS_0_SAMPLE_0_Y(y))) << i*8;
+         static_cast<uint64_t>(A6XX_RB_PROGRAMMABLE_MSAA_POS_0_SAMPLE_0_X(x) |
+                               A6XX_RB_PROGRAMMABLE_MSAA_POS_0_SAMPLE_0_Y(y)) << i*8;
    }
 
    tu_cs_emit_regs(cs,
@@ -3097,7 +3174,7 @@ tu_calc_bandwidth(struct tu_bandwidth *bandwidth,
                   const struct vk_color_blend_state *cb,
                   const struct vk_render_pass_state *rp)
 {
-   bool rop_reads_dst = cb->logic_op_enable && tu_logic_op_reads_dst((VkLogicOp)cb->logic_op);
+   bool rop_reads_dst = cb->logic_op_enable && tu_logic_op_reads_dst(static_cast<VkLogicOp>(cb->logic_op));
 
    uint32_t total_bpp = 0;
    for (unsigned i = 0; i < cb->attachment_count; i++) {
@@ -3208,7 +3285,7 @@ static tu_lrz_blend_status
 tu6_calc_blend_lrz(const struct vk_color_blend_state *cb,
                    const struct vk_render_pass_state *rp)
 {
-   if (cb->logic_op_enable && tu_logic_op_reads_dst((VkLogicOp)cb->logic_op))
+   if (cb->logic_op_enable && tu_logic_op_reads_dst(static_cast<VkLogicOp>(cb->logic_op)))
       return TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE;
 
    uint32_t written_color_attachments = 0;
@@ -3308,8 +3385,8 @@ tu6_emit_blend(struct tu_cs *cs,
                bool alpha_to_one_enable,
                uint32_t sample_mask)
 {
-   bool rop_reads_dst = cb->logic_op_enable && tu_logic_op_reads_dst((VkLogicOp)cb->logic_op);
-   enum a3xx_rop_code rop = tu6_rop((VkLogicOp)cb->logic_op);
+   bool rop_reads_dst = cb->logic_op_enable && tu_logic_op_reads_dst(static_cast<VkLogicOp>(cb->logic_op));
+   enum a3xx_rop_code rop = tu6_rop(static_cast<VkLogicOp>(cb->logic_op));
    if (cs->device->physical_device->instance->drirc.misc.emulate_alpha_to_coverage)
       alpha_to_coverage_enable = false;
 
@@ -3373,15 +3450,15 @@ tu6_emit_blend(struct tu_cs *cs,
       if ((cb->color_write_enables & (1u << i)) && i < cb->attachment_count) {
          const enum a3xx_rb_blend_opcode color_op = tu6_blend_op(att->color_blend_op);
          const enum adreno_rb_blend_factor src_color_factor =
-            tu6_blend_factor((VkBlendFactor)att->src_color_blend_factor);
+            tu6_blend_factor(static_cast<VkBlendFactor>(att->src_color_blend_factor));
          const enum adreno_rb_blend_factor dst_color_factor =
-            tu6_blend_factor((VkBlendFactor)att->dst_color_blend_factor);
+            tu6_blend_factor(static_cast<VkBlendFactor>(att->dst_color_blend_factor));
          const enum a3xx_rb_blend_opcode alpha_op =
             tu6_blend_op(att->alpha_blend_op);
          const enum adreno_rb_blend_factor src_alpha_factor =
-            tu6_blend_factor((VkBlendFactor)att->src_alpha_blend_factor);
+            tu6_blend_factor(static_cast<VkBlendFactor>(att->src_alpha_blend_factor));
          const enum adreno_rb_blend_factor dst_alpha_factor =
-            tu6_blend_factor((VkBlendFactor)att->dst_alpha_blend_factor);
+            tu6_blend_factor(static_cast<VkBlendFactor>(att->dst_alpha_blend_factor));
          VkFormat att_format = rp->color_attachment_formats[i];
          bool is_float_or_srgb = vk_format_is_float(att_format) || vk_format_is_srgb(att_format);
 
@@ -3442,7 +3519,7 @@ static void
 tu6_emit_blend_constants(struct tu_cs *cs, const struct vk_color_blend_state *cb)
 {
    tu_cs_emit_pkt4(cs, REG_A6XX_RB_BLEND_CONSTANT_RED_FP32, 4);
-   tu_cs_emit_array(cs, (const uint32_t *) cb->blend_constants, 4);
+   tu_cs_emit_array(cs, reinterpret_cast<const uint32_t *>(cb->blend_constants), 4);
 }
 
 static const enum mesa_vk_dynamic_graphics_state tu_rast_state[] = {
@@ -3534,8 +3611,14 @@ tu6_emit_rast(struct tu_cs *cs,
 
    tu_cs_emit_regs(cs, VPC_RAST_CNTL(CHIP, polygon_mode));
 
+   enum a6xx_polygon_mode pc_polygon_mode = polygon_mode;
+   if (CHIP == A8XX && pc_polygon_mode == POLYMODE6_TRIANGLES &&
+       FD_QUIRK(cs->device->physical_device->info,
+                QCTDD11454083_indexed_draw_degenerate_prims))
+      pc_polygon_mode = POLYMODE6_LINES;
+
    tu_cs_emit_regs(cs,
-                   PC_DGEN_RAST_CNTL(CHIP, polygon_mode));
+                   PC_DGEN_RAST_CNTL(CHIP, pc_polygon_mode));
 
    if (CHIP >= A8XX)
       tu_cs_emit_regs(cs, GRAS_RAST_CNTL(CHIP, polygon_mode));
@@ -3680,14 +3763,14 @@ tu6_emit_ds(struct tu_cs *cs,
       .stencil_enable = stencil_test_enable,
       .stencil_enable_bf = stencil_test_enable,
       .stencil_read = stencil_test_enable,
-      .func = tu6_compare_func((VkCompareOp)ds->stencil.front.op.compare),
-      .fail = tu6_stencil_op((VkStencilOp)ds->stencil.front.op.fail),
-      .zpass = tu6_stencil_op((VkStencilOp)ds->stencil.front.op.pass),
-      .zfail = tu6_stencil_op((VkStencilOp)ds->stencil.front.op.depth_fail),
-      .func_bf = tu6_compare_func((VkCompareOp)ds->stencil.back.op.compare),
-      .fail_bf = tu6_stencil_op((VkStencilOp)ds->stencil.back.op.fail),
-      .zpass_bf = tu6_stencil_op((VkStencilOp)ds->stencil.back.op.pass),
-      .zfail_bf = tu6_stencil_op((VkStencilOp)ds->stencil.back.op.depth_fail)));
+      .func = tu6_compare_func(static_cast<VkCompareOp>(ds->stencil.front.op.compare)),
+      .fail = tu6_stencil_op(static_cast<VkStencilOp>(ds->stencil.front.op.fail)),
+      .zpass = tu6_stencil_op(static_cast<VkStencilOp>(ds->stencil.front.op.pass)),
+      .zfail = tu6_stencil_op(static_cast<VkStencilOp>(ds->stencil.front.op.depth_fail)),
+      .func_bf = tu6_compare_func(static_cast<VkCompareOp>(ds->stencil.back.op.compare)),
+      .fail_bf = tu6_stencil_op(static_cast<VkStencilOp>(ds->stencil.back.op.fail)),
+      .zpass_bf = tu6_stencil_op(static_cast<VkStencilOp>(ds->stencil.back.op.pass)),
+      .zfail_bf = tu6_stencil_op(static_cast<VkStencilOp>(ds->stencil.back.op.depth_fail))));
    tu_cs_emit_regs(cs, GRAS_SU_STENCIL_CNTL(CHIP, stencil_test_enable));
 
    tu_cs_emit_regs(cs, A6XX_RB_STENCIL_MASK(
@@ -3895,8 +3978,8 @@ tu6_emit_fragment_shading_rate(struct tu_cs *cs,
                 .pipeline_fsr_enable = enable_draw_fsr,
                 .frag_size_x = util_logbase2(frag_width),
                 .frag_size_y = util_logbase2(frag_height),
-                .combiner_op_1 = (a6xx_fsr_combiner) fsr->combiner_ops[0],
-                .combiner_op_2 = (a6xx_fsr_combiner) fsr->combiner_ops[1],
+                .combiner_op_1 = static_cast<a6xx_fsr_combiner>(fsr->combiner_ops[0]),
+                .combiner_op_2 = static_cast<a6xx_fsr_combiner>(fsr->combiner_ops[1]),
                 .combiner_clamp_mode = (CHIP >= A8XX) ? FSR_COMBINER_CLAMP_16_SAMP : FSR_COMBINER_CLAMP_4x4,
                 .attachment_fsr_enable = enable_att_fsr,
                 .primitive_fsr_enable = enable_prim_fsr));
@@ -4232,7 +4315,7 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
        !(cmd->state.pipeline_draw_states & (1u << id))) {                     \
       if (cmd->state.has_fdm || cmd->state.per_layer_viewport) {              \
          tu_cs_set_writeable(&cmd->sub_cs, true);                             \
-         tu6_emit_##name##_fdm(&cs, cmd, __VA_ARGS__);                        \
+         tu6_emit_##name##_fdm<CHIP>(&cs, cmd, __VA_ARGS__);                  \
          cmd->state.dynamic_state[id] =                                       \
             tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
          tu_cs_set_writeable(&cmd->sub_cs, false);                            \
@@ -4328,8 +4411,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
                cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS | TU_CMD_DIRTY_SHADING_RATE),
                &cmd->vk.dynamic_graphics_state.fsr,
                cmd->state.subpass->fsr_attachment != VK_ATTACHMENT_UNUSED,
-               cmd->state.program.writes_shading_rate,
-               cmd->state.program.reads_shading_rate);
+               cmd->state.program->writes_shading_rate,
+               cmd->state.program->reads_shading_rate);
    }
    /* For SW multiview (no HW multiview), don't enable HW multiview
     * registers -- the driver handles multiview via draw duplication.
@@ -4362,7 +4445,7 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
                    cmd->state.shaders[MESA_SHADER_VERTEX],
                    cmd->state.shaders[MESA_SHADER_TESS_CTRL],
                    cmd->state.shaders[MESA_SHADER_TESS_EVAL],
-                   &cmd->state.program,
+                   cmd->state.program,
                    cmd->vk.dynamic_graphics_state.ts.patch_control_points);
    if (!cmd->device->physical_device->info->props.has_coherent_ubwc_flag_caches) {
       DRAW_STATE_COND(prim_mode_sysmem,
@@ -4544,18 +4627,18 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
    VkResult result;
 
    if (builder->create_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) {
-      *pipeline = (struct tu_pipeline *) vk_object_zalloc(
+      *pipeline = static_cast<struct tu_pipeline *>(vk_object_zalloc(
          &builder->device->vk, builder->alloc,
          sizeof(struct tu_graphics_lib_pipeline),
-         VK_OBJECT_TYPE_PIPELINE);
+         VK_OBJECT_TYPE_PIPELINE));
       if (!*pipeline)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       (*pipeline)->type = TU_PIPELINE_GRAPHICS_LIB;
    } else {
-      *pipeline = (struct tu_pipeline *) vk_object_zalloc(
+      *pipeline = static_cast<struct tu_pipeline *>(vk_object_zalloc(
          &builder->device->vk, builder->alloc,
          sizeof(struct tu_graphics_pipeline),
-         VK_OBJECT_TYPE_PIPELINE);
+         VK_OBJECT_TYPE_PIPELINE));
       if (!*pipeline)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       (*pipeline)->type = TU_PIPELINE_GRAPHICS;
@@ -4977,8 +5060,8 @@ tu_compute_pipeline_create(VkDevice device,
 
    int64_t pipeline_start = os_time_get_nano();
 
-   pipeline = (struct tu_compute_pipeline *) vk_object_zalloc(
-      &dev->vk, pAllocator, sizeof(*pipeline), VK_OBJECT_TYPE_PIPELINE);
+   pipeline = static_cast<struct tu_compute_pipeline *>(vk_object_zalloc(
+      &dev->vk, pAllocator, sizeof(*pipeline), VK_OBJECT_TYPE_PIPELINE));
    if (!pipeline)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    pipeline->base.type = TU_PIPELINE_COMPUTE;
@@ -5265,7 +5348,7 @@ write_ir_text(VkPipelineExecutableInternalRepresentationKHR* ir,
       return true;
    }
 
-   strncpy((char *) ir->pData, data, ir->dataSize);
+   strncpy(static_cast<char *>(ir->pData), data, ir->dataSize);
    if (ir->dataSize < data_len)
       return false;
 

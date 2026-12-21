@@ -234,6 +234,10 @@ ir3_nir_should_vectorize_mem(unsigned align_mul, unsigned align_offset,
    return true;
 }
 
+/* 8-bit values in ir3 are treated as half-regs containing (undef, low 8 bits).
+ * So, we lower any operations whose results would be affected by the high 8
+ * bits (or ops with a bit count arg, which should be masked to & 7 not & 15).
+ */
 static unsigned
 ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
 {
@@ -271,6 +275,7 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
       case nir_op_ushr:
          return alu->def.bit_size == 8 ? 16 : 0;
       case nir_op_bitfield_reverse:
+         /* BFREV.B always operates in 32 bits, even with half-reg src and dst */
          return alu->def.bit_size < 32 ? 32 : 0;
       case nir_op_ieq:
       case nir_op_ige:
@@ -278,6 +283,7 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
       case nir_op_ine:
       case nir_op_uge:
       case nir_op_ult:
+      case nir_op_icsel_eqz:
       case nir_op_bit_count:
       case nir_op_bitz:
       case nir_op_bitnz:
@@ -357,14 +363,10 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
       }
       progress |= OPT(s, nir_opt_fp_math_ctrl);
       progress |= OPT(s, nir_opt_algebraic);
-      progress |= OPT(s, nir_lower_alu);
       progress |= OPT(s, nir_lower_pack);
       progress |= OPT(s, nir_lower_bit_size, ir3_lower_bit_size, NULL);
       progress |= OPT(s, nir_opt_constant_folding);
       progress |= OPT(s, nir_opt_uub, &options->opt_uub_options);
-
-      /* Remove unused components from IO loads. */
-      progress |= OPT(s, nir_opt_shrink_vectors, true);
 
       const nir_opt_offsets_options offset_options = {
          /* How large an offset we can encode in the instr's immediate field.
@@ -477,7 +479,6 @@ ir3_nir_lower_io_vars_to_temporaries(nir_shader *s)
       /* nir_lower_io_vars_to_temporaries() creates global variables and copy
        * instructions which need to be cleaned up.
        */
-      NIR_PASS(_, s, nir_split_var_copies);
       NIR_PASS(_, s, nir_lower_var_copies);
       NIR_PASS(_, s, nir_lower_global_vars_to_local);
    }
@@ -598,6 +599,36 @@ static bool
 ir3_nir_lower_image_processing(nir_shader *shader)
 {
    return nir_shader_instructions_pass(shader, ir3_nir_lower_image_processing_instr,
+                                       nir_metadata_control_flow, NULL);
+}
+
+static bool
+lower_fb_read_offset(struct nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_txf_ms_fb)
+      return false;
+
+   int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   b->cursor = nir_before_instr(instr);
+
+   nir_def *coord = tex->src[coord_idx].src.ssa;
+   nir_def *offset = nir_load_frag_offset_ir3(b, nir_imm_int(b, 0), .range = 1);
+   nir_def *xy = nir_isub(b, nir_trim_vector(b, coord, 2), offset);
+   nir_def *comps[3] = { nir_channel(b, xy, 0), nir_channel(b, xy, 1),
+                         nir_channel(b, coord, 2) };
+   nir_src_rewrite(&tex->src[coord_idx].src,
+                   nir_vec(b, comps, coord->num_components));
+   return true;
+}
+
+bool
+ir3_nir_lower_fb_read_offset(nir_shader *shader)
+{
+   return nir_shader_instructions_pass(shader, lower_fb_read_offset,
                                        nir_metadata_control_flow, NULL);
 }
 
@@ -815,9 +846,16 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
     */
    nir_lower_idiv_options idiv_options = {
       .allow_fp16 = true,
+      /* a8xx umul_high is 5 instructions (mull.u + 3x mad32.u16 +
+       * shb).  rcp was +1 ulp on a690, x2-90 and a830.
+       */
+      .fp32_udiv_correction = true,
    };
-   bool idiv_progress = OPT(s, nir_opt_idiv_const, 8);
-   idiv_progress |= OPT(s, nir_lower_idiv, &idiv_options);
+   bool progress = OPT(s, nir_opt_idiv_const, 8);
+   progress |= OPT(s, nir_lower_idiv, &idiv_options);
+
+   /* Remove unused components from IO loads. */
+   progress |= OPT(s, nir_opt_shrink_vectors, true);
 
    /* Do load/store vectorization after the first opt loop to give us a chance
     * to optimize lowered SSBO pointers. Without the first opt loop every
@@ -831,9 +869,9 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
       .robust_modes = options->robust_modes,
       .cb_data = compiler,
    };
-   bool vectorize_progress = OPT(s, nir_opt_load_store_vectorize, &vectorize_opts);
+   progress |= OPT(s, nir_opt_load_store_vectorize, &vectorize_opts);
 
-   if (idiv_progress || vectorize_progress)
+   if (progress)
       ir3_optimize_loop(compiler, &optimize_options, s);
 
    OPT(s, nir_remove_dead_variables, nir_var_function_temp, NULL);
@@ -1012,6 +1050,8 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
       NIR_PASS(_, s, ir3_nir_lower_load_sample_pos);
       NIR_PASS(_, s, ir3_nir_lower_load_barycentric_at_offset);
       NIR_PASS(_, s, nir_lower_fb_read);
+      if (compiler->gen == 5)
+         NIR_PASS(_, s, ir3_nir_lower_fb_read_offset);
       NIR_PASS(_, s, ir3_nir_lower_layer_id);
       if (!compiler->info->props.shading_rate_matches_vk)
          NIR_PASS(_, s, ir3_nir_lower_frag_shading_rate);
@@ -1114,6 +1154,7 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
    OPT(s, ir3_nir_apply_trig_workarounds);
 
    const nir_lower_image_options lower_image_opts = {
+      /* resinfo returns a cube (array)'s layer count, not its cube count. */
       .lower_cube_size = true,
       .lower_image_samples_to_one = true
    };
@@ -1121,12 +1162,16 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
 
    const nir_lower_idiv_options lower_idiv_options = {
       .allow_fp16 = true,
+      .fp32_udiv_correction = true,
    };
    NIR_PASS(_, s, nir_lower_idiv,
             &lower_idiv_options); /* idiv generated by cube lowering */
 
-   /* The resinfo opcode returns the size in dwords on a4xx */
-   if (compiler->gen == 4)
+   /* The resinfo opcode returns the size in dwords on a4xx and a5xx, which is
+    * what the SSBO descriptor's size is (and what loads and stores are
+    * bounds-checked against).
+    */
+   if (compiler->gen < 6)
       OPT(s, ir3_nir_lower_ssbo_size, 2);
 
    /* The resinfo opcode we have for getting the SSBO size on a6xx returns a
@@ -1211,7 +1256,8 @@ ir3_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
    else if (bit_size >= 32)
       bit_size = 32;
 
-   if (intrin == nir_intrinsic_load_ubo)
+   if (intrin == nir_intrinsic_load_ubo ||
+       intrin == nir_intrinsic_load_push_constant)
       bit_size = 32;
 
    return (nir_mem_access_size_align){
@@ -1459,11 +1505,39 @@ ir3_nir_set_threadsize(struct ir3_shader_variant *v, const nir_shader *s)
        * worry about the workgroup fitting.
        */
       if (compiler->gen < 6 &&
-          (info->workgroup_size_variable ||
-           threads_per_wg > compiler->info->threadsize_base * compiler->info->max_waves)) {
+          threads_per_wg > compiler->info->threadsize_base * compiler->info->max_wg_waves) {
          v->shader_options.real_wavesize = IR3_DOUBLE_ONLY;
-      };
+      } else if (compiler->gen < 6 && info->workgroup_size_variable) {
+         /* A variable workgroup size cannot force the doubled threadsize: a
+          * register-hungry kernel does not fit in the file once it is doubled,
+          * and the hardware faults.  Let the register heuristic choose, and
+          * let the workgroup size follow -- get_compute_state_info() already
+          * reports a max_threads clamped by the register footprint, so a
+          * workgroup that needs the doubled threadsize cannot be launched
+          * against a variant that did not get it.
+          */
+         v->shader_options.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+      }
    }
+}
+
+static bool
+lower_draw_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_draw_id)
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def_rewrite_uses_after(&intr->def,
+                        nir_iadd(b, &intr->def, nir_load_draw_id_offset_ir3(b)));
+   return true;
+}
+
+static bool
+ir3_nir_lower_draw_id(nir_shader *shader)
+{
+   return nir_shader_intrinsics_pass(shader, lower_draw_id,
+                                     nir_metadata_control_flow, NULL);
 }
 
 void
@@ -1563,12 +1637,10 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
     * nir_opt_large_constants, because loading from a UBO is much, much less
     * expensive.
     */
-   if (so->compiler->has_pvtmem) {
-      struct ir3_pressure limit_pressure = ir3_ra_get_reg_file_limits(so);
-      progress |=
-         OPT(s, nir_lower_vars_to_scratch_global,
-             glsl_get_natural_size_align_bytes, ir3_vars_to_scratch_cb, &limit_pressure);
-   }
+   struct ir3_pressure limit_pressure = ir3_ra_get_reg_file_limits(so);
+   progress |= OPT(s, nir_lower_vars_to_scratch_global,
+                   glsl_get_natural_size_align_bytes, ir3_vars_to_scratch_cb,
+                   &limit_pressure);
 
    /* Lower scratch writemasks */
    progress |= OPT(s, nir_lower_atomics, atomic_supported);
@@ -1591,9 +1663,13 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
    progress |= OPT(s, ir3_nir_lower_64b_undef);
    progress |= OPT(s, ir3_nir_lower_64b_image);
    progress |= OPT(s, nir_lower_int64);
+   progress |= OPT(s, nir_lower_alu);
    progress |= OPT(s, nir_lower_64bit_phis);
 
    progress |= OPT(s, ir3_nir_opt_subgroups, so);
+
+   if (so->compiler->options.lower_draw_id)
+      progress |= OPT(s, ir3_nir_lower_draw_id);
 
    if (so->compiler->info->props.load_shader_consts_via_preamble)
       progress |= OPT(s, ir3_nir_lower_driver_params_to_ubo, so);
@@ -1667,7 +1743,7 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
    /* UBO offset lowering has to come after we've decided what will
     * be left as load_ubo
     */
-   if (so->compiler->gen >= 6)
+   if (so->compiler->has_ldc_ubos)
       progress |= OPT(s, nir_lower_ubo_vec4);
 
    progress |= OPT(s, ir3_nir_lower_io_offsets, so->compiler);
@@ -1787,6 +1863,9 @@ ir3_get_driver_param_info(const nir_shader *shader,
    case nir_intrinsic_load_draw_id:
       param_info->offset = IR3_DP_VS(draw_id);
       break;
+   case nir_intrinsic_load_draw_id_offset_ir3:
+      param_info->offset = IR3_DP_VS(draw_id_offset);
+      break;
    case nir_intrinsic_load_base_instance:
       param_info->offset = IR3_DP_VS(instid_base);
       break;
@@ -1846,8 +1925,7 @@ ir3_get_driver_param_info(const nir_shader *shader,
 
 uint32_t
 ir3_nir_scan_driver_consts(struct ir3_compiler *compiler, nir_shader *shader,
-                           const struct ir3_shader_key *key,
-                           struct ir3_const_image_dims *image_dims)
+                           const struct ir3_shader_key *key)
 {
    uint32_t num_driver_params = 0;
    nir_foreach_function (function, shader) {
@@ -1860,31 +1938,6 @@ ir3_nir_scan_driver_consts(struct ir3_compiler *compiler, nir_shader *shader,
                continue;
 
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            unsigned idx;
-
-            if (image_dims) {
-               switch (intr->intrinsic) {
-               case nir_intrinsic_image_atomic:
-               case nir_intrinsic_image_atomic_swap:
-               case nir_intrinsic_image_load:
-               case nir_intrinsic_image_store:
-               case nir_intrinsic_image_size:
-                  /* a4xx gets these supplied by the hw directly (maybe CP?) */
-                  if (compiler->gen == 5 &&
-                     !(intr->intrinsic == nir_intrinsic_image_load &&
-                        !(nir_intrinsic_access(intr) & ACCESS_COHERENT))) {
-                     idx = nir_src_as_uint(intr->src[0]);
-                     if (image_dims->mask & (1 << idx))
-                        break;
-                     image_dims->mask |= (1 << idx);
-                     image_dims->off[idx] = image_dims->count;
-                     image_dims->count += 3; /* three const per */
-                  }
-                  break;
-               default:
-                  break;
-               }
-            }
 
             struct driver_param_info param_info;
             if (ir3_get_driver_param_info(shader, key, intr, &param_info)) {
@@ -2015,8 +2068,7 @@ ir3_setup_const_state(nir_shader *nir, struct ir3_shader_variant *v,
    unsigned ptrsz = ir3_pointer_size(compiler);
 
    const_state->num_driver_params =
-      ir3_nir_scan_driver_consts(compiler, nir, &v->key,
-                                 &const_state->image_dims);
+      ir3_nir_scan_driver_consts(compiler, nir, &v->key);
 
    if ((compiler->gen < 5) && (v->stream_output.num_outputs > 0)) {
       const_state->num_driver_params =
@@ -2032,11 +2084,6 @@ ir3_setup_const_state(nir_shader *nir, struct ir3_shader_variant *v,
       ir3_alloc_driver_params(&const_state->allocs,
                               &const_state->num_driver_params, compiler,
                               v->type);
-   }
-
-   if (const_state->image_dims.count > 0) {
-      ir3_const_reserve_space(&const_state->allocs, IR3_CONST_ALLOC_IMAGE_DIMS,
-                              align(const_state->image_dims.count, 4) / 4, 1);
    }
 
    if ((v->type == MESA_SHADER_VERTEX) && (compiler->gen < 5) &&

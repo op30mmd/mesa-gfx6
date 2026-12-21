@@ -316,7 +316,6 @@ ac_gfx6_emit_barrier(struct ac_cmdbuf *cs, enum amd_gfx_level gfx_level,
       ac_get_reduced_barrier_flags(gfx_level, ip_type, state->flags);
    const uint32_t eop_flush_flags = flags & (AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB |
                                              AC_BARRIER_SYNC_BOTTOM_OF_PIPE);
-   const bool is_mec = ip_type == AMD_IP_COMPUTE && gfx_level >= GFX7;
    uint32_t cp_coher_cntl = 0;
 
    if (!flags)

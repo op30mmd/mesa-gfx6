@@ -171,7 +171,8 @@ propagate_forwards(jay_function *f)
              !def->predication &&
              jay_num_values(def->dst) == 1 &&
              jay_num_values(def->src[0]) == 1 &&
-             I->src[s].file == def->src[0].file) {
+             I->src[s].file == def->src[0].file &&
+             I->src[s].size == def->src[0].size) {
 
             jay_insert_channel(&b, &I->src[s], c, def->src[0]);
          } else if (def->op == JAY_OPCODE_UNDEF && c > 0) {
@@ -210,6 +211,7 @@ propagate_forwards(jay_function *f)
              */
             if ((I->src[s].file == def->src[0].file) ||
                 (s <= I->num_srcs - I->predication &&
+                 !(s == 0 && jay_opcode_infos[I->op].shuffle) &&
                  !(I->src[s].file == UFLAG && !jay_is_imm(def->src[0])) &&
                  !(I->src[s].file == FLAG) &&
                  !(I->predication &&
@@ -225,8 +227,7 @@ propagate_forwards(jay_function *f)
                   def->src[0].file != UGPR ||
                   (jay_type_size_bits(jay_src_type(I, s)) ==
                       jay_type_size_bits(def->type) &&
-                   def->type == I->type &&
-                   !jay_is_shuffle_like(I))) &&
+                   def->type == I->type)) &&
                  !(jay_is_imm(def->src[0]) &&
                    jay_type_size_bits(jay_src_type(I, s)) == 8))) {
 
@@ -366,7 +367,7 @@ propagate_backwards(jay_function *f)
              (flag ? JAY_TYPE_U1 : canonicalize_for_bit_compare(I->type)) &&
           I->op != JAY_OPCODE_PHI_DST &&
           jay_is_null(I->cond_flag) &&
-          !I->predication &&
+          !I->predication && !use->predication &&
           use->op == JAY_OPCODE_MOV &&
           use->dst.file != J_ADDRESS &&
           jay_num_values(use->dst) == jay_num_values(use->src[0]) &&

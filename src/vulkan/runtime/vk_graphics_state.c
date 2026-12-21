@@ -1309,14 +1309,6 @@ vk_render_pass_state_init(struct vk_render_pass_state *rp,
    if (r_info == NULL)
       return;
 
-   VkPipelineRenderingCreateInfo local_rendering_info;
-   VkFormat local_color_format;
-   if (vk_android_is_efr_pipeline_rendering_info(info, r_info)) {
-      r_info = vk_android_get_efr_pipeline_rendering_info(
-         info, r_info, &local_rendering_info,
-         &local_color_format);
-   }
-
    const VkCustomResolveCreateInfoEXT *crc_info =
       vk_find_struct_const(info->pNext, CUSTOM_RESOLVE_CREATE_INFO_EXT);
    rp->custom_resolve = crc_info != NULL && crc_info->customResolve;
@@ -1340,6 +1332,19 @@ vk_render_pass_state_init(struct vk_render_pass_state *rp,
    if (info->renderPass == VK_NULL_HANDLE &&
        !(lib & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)) {
       return;
+   }
+
+   /* Perform the EFR check after verifying the fragment output interface
+    * is present, since it reads pColorAttachmentFormats which is ignored
+    * (and may be NULL or invalid) when fragment output interface state is
+    * absent.
+    */
+   VkPipelineRenderingCreateInfo local_rendering_info;
+   VkFormat local_color_format;
+   if (vk_android_is_efr_pipeline_rendering_info(info, r_info)) {
+      r_info = vk_android_get_efr_pipeline_rendering_info(
+         info, r_info, &local_rendering_info,
+         &local_color_format);
    }
 
    assert(r_info->colorAttachmentCount <= MESA_VK_MAX_COLOR_ATTACHMENTS);
@@ -1633,7 +1638,7 @@ vk_graphics_pipeline_state_fill(const struct vk_device *device,
        */
       if (state->rp != NULL &&
           !vk_render_pass_state_has_attachment_info(state->rp) &&
-          !vk_render_pass_state_has_attachment_info(&rp))
+          vk_render_pass_state_has_attachment_info(&rp))
          state->rp = NULL;
    }
 
@@ -1828,10 +1833,12 @@ vk_graphics_pipeline_state_fill(const struct vk_device *device,
    const VkPipelineFragmentShadingRateStateCreateInfoKHR *fsr_info =
       vk_find_struct_const(info->pNext, PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR);
 
-   const VkRenderingInputAttachmentIndexInfoKHR *ial_info =
-      !driver_rp ? vk_get_pipeline_rendering_ial_info(info)
-                 : vk_find_struct_const(
-                      info->pNext, RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR);
+   const VkRenderingInputAttachmentIndexInfoKHR *ial_info = NULL;
+   if (needs & MESA_VK_GRAPHICS_STATE_INPUT_ATTACHMENT_MAP_BIT) {
+      ial_info = !driver_rp ? vk_get_pipeline_rendering_ial_info(info)
+                            : vk_find_struct_const(
+                                info->pNext, RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR);
+   }
 
    const VkRenderingAttachmentLocationInfoKHR *cal_info =
       vk_find_struct_const(info->pNext, RENDERING_ATTACHMENT_LOCATION_INFO_KHR);
@@ -2406,7 +2413,7 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
    /* rasterization_order_access is not dynamic state, so propagate it
     * unconditionally when copying (e.g., secondary command buffer execution).
     */
-   dst->rasterization_order_access |= src->rasterization_order_access;
+   dst->rasterization_order_access = src->rasterization_order_access;
 
 #undef IS_SET_IN_SRC
 #undef MARK_DIRTY

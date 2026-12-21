@@ -29,13 +29,60 @@ struct pdsc_precomp_info {
    enum pdsc_feature feature_variants;
 };
 
+#include "programs/pdsc_compute.h"
+#include "programs/pdsc_descriptor.h"
+#include "programs/pdsc_draw_indirect.h"
+#include "programs/pdsc_fence.h"
+#include "programs/pdsc_kick_usc.h"
+#include "programs/pdsc_pixel_event.h"
+#include "programs/pdsc_pt.h"
+#include "programs/pdsc_set_view_index.h"
+#include "programs/pdsc_texture_uniform.h"
+#include "programs/pdsc_vertex.h"
+
+#include "programs/pdsc_xfb_end.h"
+#include "programs/pdsc_xfb_init.h"
+#include "programs/pdsc_xfb_query_begin.h"
+#include "programs/pdsc_xfb_query_end.h"
+#include "programs/pdsc_xfb_vertex_count.h"
+
 #define PRECOMP(_name, _feature_variants)    \
    {                                         \
       .name = #_name,                        \
       .fn = pdsc_##_name##_gen,              \
       .feature_variants = _feature_variants, \
    }
-static const struct pdsc_precomp_info pdsc_precomp_infos[] = {};
+
+#define PRECOMP_ALIGNS(_name, _feature_variants) \
+   PRECOMP(_name##_0, _feature_variants),        \
+   PRECOMP(_name##_1, _feature_variants),        \
+   PRECOMP(_name##_2, _feature_variants),        \
+   PRECOMP(_name##_3, _feature_variants)
+
+static const struct pdsc_precomp_info pdsc_precomp_infos[] = {
+   PRECOMP(compute_shader, 0),
+   PRECOMP(descriptor, 0),
+   PRECOMP_ALIGNS(draw_indirect, 0),
+   PRECOMP_ALIGNS(draw_indexed_indirect, 0),
+   PRECOMP(fence, 0),
+   PRECOMP(fence_terminate, 0),
+   PRECOMP(kick_usc, 0),
+   PRECOMP(pixel_event, 0),
+   PRECOMP(pixel_event_eor, 0),
+   PRECOMP(pt_load, 0),
+   PRECOMP(pt_store, 0),
+   PRECOMP(set_view_index, 0),
+   PRECOMP(shared_storing, 0),
+   PRECOMP(texture_uniform, 0),
+   PRECOMP(vertex_shader, 0),
+   PRECOMP(vertex_shader_sa, 0),
+
+   PRECOMP(xfb_end, 0),
+   PRECOMP(xfb_init, 0),
+   PRECOMP(xfb_query_begin, 0),
+   PRECOMP(xfb_query_end, 0),
+   PRECOMP(xfb_vertex_count, 0),
+};
 #undef PRECOMP
 
 static void pdsc_precomp_print_header(FILE *fp, const char *filename, bool hdr)

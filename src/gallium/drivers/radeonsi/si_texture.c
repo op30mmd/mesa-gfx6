@@ -253,6 +253,10 @@ static int si_init_surface(struct si_screen *sscreen, struct radeon_surf *surfac
             flags |= RADEON_SURF_NO_HTILE;
          } else if (tc_compatible_htile &&
                     (sscreen->info.gfx_level >= GFX9 || array_mode == RADEON_SURF_MODE_2D) &&
+                     /* TC-compat HTILE for MSAA depth/stencil images is broken
+                     * on GFX8 because the tiling doesn't match.
+                     */
+                    (sscreen->info.gfx_level >= GFX9 || ptex->nr_samples <= 1 || !is_stencil) &&
                     !(sscreen->info.has_htile_stencil_mipmap_bug &&
                       sscreen->info.has_htile_tc_z_clear_bug_without_stencil &&
                       ptex->last_level > 0)) {
@@ -299,6 +303,10 @@ static int si_init_surface(struct si_screen *sscreen, struct radeon_surf *surfac
             flags |= RADEON_SURF_DISABLE_DCC;
 
          if (ptex->bind & PIPE_BIND_USE_FRONT_RENDERING)
+            flags |= RADEON_SURF_DISABLE_DCC;
+
+         /* DCC MSAA can't work on GFX10.3 and earlier without FMASK. */
+         if (ptex->nr_samples >= 2 && sscreen->info.gfx_level < GFX10_3 && sscreen->debug_flags & DBG(NO_FMASK))
             flags |= RADEON_SURF_DISABLE_DCC;
 
          switch (sscreen->info.gfx_level) {
@@ -791,7 +799,7 @@ static bool si_texture_get_handle(struct pipe_screen *screen, struct pipe_contex
    uint64_t modifier = DRM_FORMAT_MOD_INVALID;
    bool flush = false;
 
-   ctx = threaded_context_unwrap_sync(ctx);
+   ctx = pipe_get_driver_context(threaded_context_unwrap_sync(ctx));
    sctx = ctx ? (struct si_context *)ctx : si_get_aux_context(sscreen, &sscreen->aux_context.general);
 
    if (resource->target != PIPE_BUFFER) {
@@ -1154,8 +1162,9 @@ static struct si_texture *si_texture_create_object(struct pipe_screen *screen,
    if (sscreen->info.gfx_level >= GFX12) {
       print_debug_tex(sscreen, tex);
       if (tex->is_depth) {
-         /* Z24 is no longer supported. We should use Z32_FLOAT instead. */
-         if (base->format == PIPE_FORMAT_Z16_UNORM) {
+         /* Z24 is not supported in GFX12 only.
+            We should use Z32_FLOAT when Z24 is not supported. */
+         if (sscreen->info.gfx_level >= GFX13 || base->format == PIPE_FORMAT_Z16_UNORM) {
             tex->db_render_format = base->format;
          } else {
             tex->db_render_format = PIPE_FORMAT_Z32_FLOAT;
@@ -1174,7 +1183,8 @@ static struct si_texture *si_texture_create_object(struct pipe_screen *screen,
        *
        * Sparse textures don't have any backing storage at this point.
        */
-      if (!(base->flags & PIPE_RESOURCE_FLAG_SPARSE))
+      if (!(base->flags & PIPE_RESOURCE_FLAG_SPARSE) &&
+          !(surface->flags & RADEON_SURF_IMPORTED))
          si_set_tex_bo_metadata(sscreen, tex);
       return tex;
    }
@@ -1189,6 +1199,13 @@ static struct si_texture *si_texture_create_object(struct pipe_screen *screen,
 
    if (tex->surface.flags & RADEON_SURF_TC_COMPATIBLE_HTILE) {
       assert(sscreen->info.gfx_level < GFX12);
+
+      if (sscreen->info.gfx_level >= GFX10) {
+         tex->htile_pipe_misaligned =
+            ac_surface_is_meta_pipe_misaligned(&sscreen->info, tex->surface.bpe,
+                                               base->nr_storage_samples, util_num_layers(base, 0),
+                                               true);
+      }
 
       /* On GFX8, HTILE uses different tiling depending on the TC_COMPATIBLE_HTILE
        * setting, so we have to enable it if we enabled it at allocation.
@@ -1827,7 +1844,7 @@ static struct pipe_resource *si_texture_from_winsys_buffer(struct si_screen *ssc
           md_flags & (1u << AC_SURF_METADATA_FLAG_FAMILY_OVERRIDEN_BIT)) {
          mesa_loge("si_texture_from_winsys_buffer: fail texture import due to "
                    "AC_SURF_METADATA_FLAG_FAMILY_OVERRIDEN_BIT being set.");
-         return NULL;
+         goto fail;
       }
    } else {
       /**
@@ -1858,7 +1875,7 @@ static struct pipe_resource *si_texture_from_winsys_buffer(struct si_screen *ssc
    r = si_init_surface(sscreen, &surface, templ, metadata.mode, modifier, true,
                        surface.flags & RADEON_SURF_SCANOUT, false, false);
    if (r)
-      return NULL;
+      goto fail;
 
    /* This is a hack to skip alignment checking for 3D textures */
    if (templ->target == PIPE_TEXTURE_3D)
@@ -1867,7 +1884,7 @@ static struct pipe_resource *si_texture_from_winsys_buffer(struct si_screen *ssc
    tex = si_texture_create_object(&sscreen->b, templ, &surface, NULL, buf,
                                   offset, stride, 0, 0);
    if (!tex)
-      return NULL;
+      goto fail;
 
    if (!take_ownership) {
       struct pb_buffer_lean *tmp = NULL;
@@ -1937,6 +1954,11 @@ static struct pipe_resource *si_texture_from_winsys_buffer(struct si_screen *ssc
 
    assert(tex->surface.tile_swizzle == 0);
    return &tex->buffer.b.b;
+
+fail:
+   if (take_ownership)
+      radeon_bo_drop_reference(sscreen->ws, buf);
+   return NULL;
 }
 
 static struct pipe_resource *si_texture_from_handle(struct pipe_screen *screen,
@@ -2139,7 +2161,8 @@ static void *si_texture_transfer_map(struct pipe_context *ctx, struct pipe_resou
    if (tex->buffer.b.b.flags & SI_RESOURCE_AUX_PLANE)
       return NULL;
 
-   if ((tex->buffer.flags & RADEON_FLAG_ENCRYPTED) && usage & PIPE_MAP_READ)
+   if ((tex->buffer.flags & RADEON_FLAG_ENCRYPTED) &&
+       (usage & PIPE_MAP_READ || !sctx->is_gfx_queue))
       return NULL;
 
    if (tex->is_depth || tex->buffer.flags & RADEON_FLAG_SPARSE) {
@@ -2548,16 +2571,10 @@ void si_init_screen_texture_functions(struct si_screen *sscreen)
    sscreen->b.get_sparse_texture_virtual_page_size =
       si_get_sparse_texture_virtual_page_size;
 
-   /* By not setting it the frontend will fall back to non-modifier create,
-    * which works around some applications using modifiers that are not
-    * allowed in combination with lack of error reporting in
-    * gbm_dri_surface_create */
-   if (sscreen->info.kernel_has_modifiers) {
-      sscreen->b.resource_create_with_modifiers = si_texture_create_with_modifiers;
-      sscreen->b.query_dmabuf_modifiers = si_query_dmabuf_modifiers;
-      sscreen->b.is_dmabuf_modifier_supported = si_is_dmabuf_modifier_supported;
-      sscreen->b.get_dmabuf_modifier_planes = si_get_dmabuf_modifier_planes;
-   }
+   sscreen->b.resource_create_with_modifiers = si_texture_create_with_modifiers;
+   sscreen->b.query_dmabuf_modifiers = si_query_dmabuf_modifiers;
+   sscreen->b.is_dmabuf_modifier_supported = si_is_dmabuf_modifier_supported;
+   sscreen->b.get_dmabuf_modifier_planes = si_get_dmabuf_modifier_planes;
 }
 
 void si_init_context_texture_functions(struct si_context *sctx)

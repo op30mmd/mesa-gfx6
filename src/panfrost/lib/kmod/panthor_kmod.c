@@ -19,6 +19,7 @@
 #include "util/timespec.h"
 #include "util/u_debug.h"
 #include "util/vma.h"
+#include "util/u_sync_provider.h"
 
 #include "drm-uapi/dma-buf.h"
 #include "drm-uapi/panthor_drm.h"
@@ -148,13 +149,17 @@ panthor_dev_query_thread_props(struct panthor_kmod_dev *panthor_dev)
    props->max_tasks_per_core = panthor_dev->props.gpu.thread_features >> 24;
    props->num_registers_per_core =
       panthor_dev->props.gpu.thread_features & 0x3fffff;
+   props->num_threads_active_granularity =
+      panthor_dev->props.gpu.thread_num_active_granularity;
 
-   /* We assume that all thread properties are populated. If we ever have a GPU
-    * that have one of the THREAD_xxx register that's zero, we can always add a
-    * quirk here.
+   /* We assume that all required thread properties are populated. If we ever
+    * have a GPU that have one of the required THREAD_xxx register that's zero,
+    * we can always add a quirk here.
     */
-   assert(props->max_threads_per_wg && props->max_threads_per_core &&
-          props->max_tasks_per_core && props->num_registers_per_core);
+   assert(
+      (props->max_threads_per_wg || props->num_threads_active_granularity) &&
+      props->max_threads_per_core && props->max_tasks_per_core &&
+      props->num_registers_per_core);
 
    /* There is no THREAD_TLS_ALLOC register on v10+, and the maximum number
     * of TLS instance per core is assumed to be the maximum number of threads
@@ -168,15 +173,25 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
 {
    struct pan_kmod_dev_props *props = &panthor_dev->base.props;
 
+   bool has_wide_id = panthor_dev->props.gpu.gpu_id_wide != 0;
+   assert(!has_wide_id || panthor_dev->props.gpu.gpu_id == 0);
+
+   bool has_wide_l2_features = panthor_dev->props.gpu.l2_features_wide != 0;
+   assert(!has_wide_l2_features || panthor_dev->props.gpu.l2_features == 0);
+
    *props = (struct pan_kmod_dev_props){
-      .gpu_id = panthor_dev->props.gpu.gpu_id,
+      .gpu_id = has_wide_id ? panthor_dev->props.gpu.gpu_id_wide
+                            : panthor_dev->props.gpu.gpu_id,
       .gpu_variant = panthor_dev->props.gpu.core_features & 0xff,
+      .gpu_features = panthor_dev->props.gpu.gpu_features,
       .shader_present = panthor_dev->props.gpu.shader_present,
       .tiler_features = panthor_dev->props.gpu.tiler_features,
       .mem_features = panthor_dev->props.gpu.mem_features,
       .mmu_features = panthor_dev->props.gpu.mmu_features,
       .pgsize_bitmap = panthor_dev->props.mmu.page_size_bitmap,
-      .l2_features = panthor_dev->props.gpu.l2_features,
+      .l2_features = has_wide_l2_features
+                        ? panthor_dev->props.gpu.l2_features_wide
+                        : panthor_dev->props.gpu.l2_features,
 
       /* This register does not exist because AFBC is no longer optional. */
       .afbc_features = 0,
@@ -219,13 +234,18 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
           sizeof(props->texture_features));
 
    panthor_dev_query_thread_props(panthor_dev);
+   props->supports_madvise = false;
 }
 
 static struct pan_kmod_dev *
 panthor_kmod_dev_create(int fd, uint32_t flags,
-                        const struct pan_kmod_driver *drv_info,
                         const struct pan_kmod_allocator *allocator)
 {
+   struct pan_kmod_driver drv_info;
+
+   if (!pan_kmod_drm_drv_match(fd, "panthor", &drv_info))
+      return NULL;
+
    struct panthor_kmod_dev *panthor_dev =
       pan_kmod_alloc(allocator, sizeof(*panthor_dev));
    if (!panthor_dev) {
@@ -258,7 +278,7 @@ panthor_kmod_dev_create(int fd, uint32_t flags,
       goto err_free_dev;
    }
 
-   if (pan_kmod_driver_version_at_least(drv_info, 1, 9)) {
+   if (pan_kmod_driver_version_at_least(&drv_info, 1, 9)) {
       query = (struct drm_panthor_dev_query){
          .type = DRM_PANTHOR_DEV_QUERY_MMU_INFO,
          .size = sizeof(panthor_dev->props.mmu),
@@ -274,7 +294,7 @@ panthor_kmod_dev_create(int fd, uint32_t flags,
       panthor_dev->props.mmu.page_size_bitmap = PAN_PGSIZE_4K | PAN_PGSIZE_2M;
    }
 
-   if (pan_kmod_driver_version_at_least(drv_info, 1, 1)) {
+   if (pan_kmod_driver_version_at_least(&drv_info, 1, 1)) {
       query = (struct drm_panthor_dev_query){
          .type = DRM_PANTHOR_DEV_QUERY_TIMESTAMP_INFO,
          .size = sizeof(panthor_dev->props.timestamp),
@@ -289,7 +309,7 @@ panthor_kmod_dev_create(int fd, uint32_t flags,
    }
 
    /* Map the LATEST_FLUSH_ID register at device creation time. */
-   if (pan_kmod_driver_version_at_least(drv_info, 1, 5)) {
+   if (pan_kmod_driver_version_at_least(&drv_info, 1, 5)) {
       struct drm_panthor_set_user_mmio_offset user_mmio_offset = {
          .offset = DRM_PANTHOR_USER_MMIO_OFFSET,
       };
@@ -308,7 +328,7 @@ panthor_kmod_dev_create(int fd, uint32_t flags,
       goto err_free_dev;
    }
 
-   if (pan_kmod_driver_version_at_least(drv_info, 1, 2)) {
+   if (pan_kmod_driver_version_at_least(&drv_info, 1, 2)) {
       query = (struct drm_panthor_dev_query){
          .type = DRM_PANTHOR_DEV_QUERY_GROUP_PRIORITIES_INFO,
          .size = sizeof(panthor_dev->props.group_priorities),
@@ -331,8 +351,11 @@ panthor_kmod_dev_create(int fd, uint32_t flags,
 
    assert(!ret);
 
-   pan_kmod_dev_init(&panthor_dev->base, fd, flags, drv_info, &panthor_kmod_ops,
-                     allocator);
+   ret = pan_kmod_dev_init(&panthor_dev->base, fd, flags, &drv_info, allocator,
+                           &panthor_kmod_ops, util_sync_provider_drm(fd));
+   if (ret)
+      goto err_free_dev;
+
    panthor_dev_query_props(panthor_dev);
 
    return &panthor_dev->base;
@@ -443,7 +466,7 @@ panthor_kmod_bo_alloc(struct pan_kmod_dev *dev,
    return &bo->base;
 
 err_destroy_bo:
-   drmCloseBufferHandle(dev->fd, bo->base.handle);
+   drmCloseBufferHandle(dev->fd, req.handle);
 err_free_bo:
    pan_kmod_dev_free(dev, bo);
    return NULL;
@@ -465,7 +488,8 @@ panthor_kmod_bo_free(struct pan_kmod_bo *bo)
 }
 
 static struct pan_kmod_bo *
-panthor_kmod_bo_import(struct pan_kmod_dev *dev, uint32_t handle, uint64_t size)
+panthor_kmod_bo_import_handle(struct pan_kmod_dev *dev, uint32_t handle,
+                              uint64_t size)
 {
    int ret;
    struct panthor_kmod_bo *panthor_bo =
@@ -516,8 +540,47 @@ err_free_bo:
    return NULL;
 }
 
-static int
-panthor_kmod_bo_export(struct pan_kmod_bo *bo, int dmabuf_fd)
+static struct pan_kmod_bo *
+panthor_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
+{
+   struct pan_kmod_bo *bo = NULL;
+   struct pan_kmod_bo **slot;
+   uint32_t handle;
+
+   if (drmPrimeFDToHandle(dev->fd, fd, &handle))
+      return NULL;
+
+   slot = util_sparse_array_get(&dev->handle_to_bo.array, handle);
+   if (!slot)
+      goto err_close_handle;
+
+   if (*slot) {
+      bo = *slot;
+
+      p_atomic_inc(&bo->refcnt);
+   } else {
+      size_t bo_size = lseek(fd, 0, SEEK_END);
+      if (bo_size == 0 || bo_size == (size_t)-1) {
+         mesa_loge("invalid dmabuf size");
+         goto err_close_handle;
+      }
+
+      bo = panthor_kmod_bo_import_handle(dev, handle, bo_size);
+      if (!bo)
+         goto err_close_handle;
+
+      *slot = bo;
+   }
+
+   return bo;
+
+err_close_handle:
+   drmCloseBufferHandle(dev->fd, handle);
+   return NULL;
+}
+
+static inline int
+panthor_kmod_bo_post_export(struct pan_kmod_bo *bo, int dmabuf_fd)
 {
    struct panthor_kmod_bo *panthor_bo =
       container_of(bo, struct panthor_kmod_bo, base);
@@ -566,6 +629,25 @@ panthor_kmod_bo_export(struct pan_kmod_bo *bo, int dmabuf_fd)
    return 0;
 }
 
+static inline int
+panthor_kmod_bo_export(struct pan_kmod_bo *bo)
+{
+   int fd;
+
+   if (drmPrimeHandleToFD(bo->dev->fd, bo->handle, DRM_CLOEXEC | DRM_RDWR,
+                          &fd)) {
+      mesa_loge("drmPrimeHandleToFD() failed (err=%d)", errno);
+      return -1;
+   }
+
+   if (panthor_kmod_bo_post_export(bo, fd)) {
+      close(fd);
+      return -1;
+   }
+
+   return fd;
+}
+
 static off_t
 panthor_kmod_bo_get_mmap_offset(struct pan_kmod_bo *bo)
 {
@@ -579,6 +661,19 @@ panthor_kmod_bo_get_mmap_offset(struct pan_kmod_bo *bo)
    }
 
    return req.offset;
+}
+
+static inline void *
+panthor_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags,
+                     void *host_addr)
+{
+   off_t mmap_offset;
+
+   mmap_offset = panthor_kmod_bo_get_mmap_offset(bo);
+   if (mmap_offset < 0)
+      return MAP_FAILED;
+
+   return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, mmap_offset);
 }
 
 static bool
@@ -1407,7 +1502,7 @@ const struct pan_kmod_ops panthor_kmod_ops = {
    .bo_free = panthor_kmod_bo_free,
    .bo_import = panthor_kmod_bo_import,
    .bo_export = panthor_kmod_bo_export,
-   .bo_get_mmap_offset = panthor_kmod_bo_get_mmap_offset,
+   .bo_mmap = panthor_kmod_bo_mmap,
    .bo_wait = panthor_kmod_bo_wait,
    .flush_bo_map_syncs = panthor_kmod_flush_bo_map_syncs,
    .vm_create = panthor_kmod_vm_create,

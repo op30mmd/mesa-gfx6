@@ -27,6 +27,7 @@
 #include <wayland-client.h>
 #include "presentation-time-client-protocol.h"
 #include "util/list.h"
+#include "util/simple_mtx.h"
 #include "util/perf/cpu_trace.h"
 
 struct loader_wayland_presentation_feedback_data;
@@ -55,9 +56,11 @@ struct loader_wayland_presentation {
    struct wp_presentation *presentation;
    clockid_t clock_id;
    struct loader_wayland_surface *wayland_surface;
-   void (*presented_callback)(void *data, uint64_t pres_time, uint32_t refresh);
+   void (*presented_callback)(void *data, uint64_t pres_time, uint32_t refresh, uint32_t flags);
    void (*discarded_callback)(void *data);
    void (*teardown_callback)(void *data);
+   /* Present and feedback dispatch can run on different threads. */
+   simple_mtx_t outstanding_lock;
    struct list_head outstanding_list;
 };
 
@@ -104,7 +107,7 @@ loader_wayland_wrap_presentation(struct loader_wayland_presentation *lwp,
                                  struct wl_event_queue *queue,
                                  clockid_t presentation_clock_id,
                                  struct loader_wayland_surface *lws,
-                                 void (*presented_callback)(void *data, uint64_t pres_time, uint32_t refresh),
+                                 void (*presented_callback)(void *data, uint64_t pres_time, uint32_t refresh, uint32_t flags),
                                  void (*discarded_callback)(void *data),
                                  void (*teardown_callback)(void *data));
 

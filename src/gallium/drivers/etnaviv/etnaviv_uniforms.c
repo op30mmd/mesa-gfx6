@@ -182,6 +182,13 @@ etna_uniforms_write(const struct etna_context *ctx,
             get_sampler_lod(ctx, frag, uinfo->contents[i], val));
          break;
 
+      case ETNA_UNIFORM_SAMPLER_BORDER_DEPTH: {
+         unsigned unit = get_const_idx(ctx, frag, val);
+
+         etna_cmd_stream_emit(stream, fui(ctx->sampler[unit]->border_color.f[0]));
+         break;
+      }
+
       case ETNA_UNIFORM_UBO_ADDR:
          etna_cmd_stream_reloc(stream, &(struct etna_reloc) {
             .bo = etna_buffer_resource(cb[val].buffer)->bo,
@@ -229,10 +236,15 @@ void
 etna_set_shader_uniforms_dirty_flags(struct etna_shader_variant *sobj)
 {
    uint32_t dirty = 0;
+   uint32_t ubo_mask = 0;
 
    for (uint32_t i = 0; i < sobj->uniforms.count; i++) {
       switch (sobj->uniforms.contents[i]) {
       default:
+         break;
+
+      case ETNA_UNIFORM_UBO_ADDR:
+         ubo_mask |= BITFIELD_BIT(sobj->uniforms.data[i]);
          break;
 
       case ETNA_UNIFORM_TEXRECT_SCALE_X:
@@ -249,6 +261,10 @@ etna_set_shader_uniforms_dirty_flags(struct etna_shader_variant *sobj)
          dirty |= ETNA_DIRTY_SAMPLERS | ETNA_DIRTY_SAMPLER_VIEWS;
          break;
 
+      case ETNA_UNIFORM_SAMPLER_BORDER_DEPTH:
+         dirty |= ETNA_DIRTY_SAMPLERS;
+         break;
+
       case ETNA_UNIFORM_XFB_ADDR:
       case ETNA_UNIFORM_XFB_NUM_VERTICES:
       case ETNA_UNIFORM_XFB_FIRST_VERTEX:
@@ -258,4 +274,5 @@ etna_set_shader_uniforms_dirty_flags(struct etna_shader_variant *sobj)
    }
 
    sobj->uniforms_dirty_bits = dirty;
+   sobj->ubo_mask = ubo_mask;
 }

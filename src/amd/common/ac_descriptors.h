@@ -23,48 +23,43 @@ extern "C" {
 #define CMASK_NOAA_CODE                DUPL_4BITS_IN_DWORD
 #define CMASK_MSAA_CODE(fmask, color)  DUPL_4BITS_IN_DWORD((fmask) | ((color) << 2))
 
-enum
-{
-   /* DCC clear codes for all generations. */
-   DCC_CLEAR_0000    = DCC_CODE(0x00), /* all bits are 0 */
-   DCC_UNCOMPRESSED  = DCC_CODE(0xFF),
+/* DCC clear codes for all generations. */
+#define DCC_CLEAR_0000    DCC_CODE(0x00) /* all bits are 0 */
+#define DCC_UNCOMPRESSED  DCC_CODE(0xFF)
 
-   /* DCC clear codes for GFX8-10. */
-   GFX8_DCC_CLEAR_0000     = DCC_CLEAR_0000,
-   GFX8_DCC_CLEAR_0001     = DCC_CODE(0x40),
-   GFX8_DCC_CLEAR_1110     = DCC_CODE(0x80),
-   GFX8_DCC_CLEAR_1111     = DCC_CODE(0xC0),
-   GFX8_DCC_CLEAR_REG      = DCC_CODE(0x20),
-   GFX9_DCC_CLEAR_SINGLE   = DCC_CODE(0x10),
+/* DCC clear codes for GFX8-10. */
+#define GFX8_DCC_CLEAR_0000     DCC_CLEAR_0000
+#define GFX8_DCC_CLEAR_0001     DCC_CODE(0x40)
+#define GFX8_DCC_CLEAR_1110     DCC_CODE(0x80)
+#define GFX8_DCC_CLEAR_1111     DCC_CODE(0xC0)
+#define GFX8_DCC_CLEAR_REG      DCC_CODE(0x20)
+#define GFX9_DCC_CLEAR_SINGLE   DCC_CODE(0x10)
 
-   /* DCC clear codes for GFX11. */
-   GFX11_DCC_CLEAR_SINGLE     = DCC_CODE(0x01),
-   GFX11_DCC_CLEAR_0000       = DCC_CLEAR_0000, /* all bits are 0 */
-   GFX11_DCC_CLEAR_1111_UNORM = DCC_CODE(0x02), /* all bits are 1 */
-   GFX11_DCC_CLEAR_1111_FP16  = DCC_CODE(0x04), /* all 16-bit words are 0x3c00, max 64bpp */
-   GFX11_DCC_CLEAR_1111_FP32  = DCC_CODE(0x06), /* all 32-bit words are 0x3f800000 */
-   /* Color bits are 0, alpha bits are 1; only 88, 8888, 16161616 */
-   GFX11_DCC_CLEAR_0001_UNORM = DCC_CODE(0x08),
-   /* Color bits are 1, alpha bits are 0, only 88, 8888, 16161616 */
-   GFX11_DCC_CLEAR_1110_UNORM = DCC_CODE(0x0A),
-};
+/* DCC clear codes for GFX11. */
+#define GFX11_DCC_CLEAR_SINGLE     DCC_CODE(0x01)
+#define GFX11_DCC_CLEAR_0000       DCC_CLEAR_0000 /* all bits are 0 */
+#define GFX11_DCC_CLEAR_1111_UNORM DCC_CODE(0x02) /* all bits are 1 */
+#define GFX11_DCC_CLEAR_1111_FP16  DCC_CODE(0x04) /* all 16-bit words are 0x3c00, max 64bpp */
+#define GFX11_DCC_CLEAR_1111_FP32  DCC_CODE(0x06) /* all 32-bit words are 0x3f800000 */
+/* Color bits are 0, alpha bits are 1; only 88, 8888, 16161616 */
+#define GFX11_DCC_CLEAR_0001_UNORM DCC_CODE(0x08)
+/* Color bits are 1, alpha bits are 0, only 88, 8888, 16161616 */
+#define GFX11_DCC_CLEAR_1110_UNORM DCC_CODE(0x0A)
 
-enum {
-   /* Legacy color clear and FMASK clear/compression.
-    * CMASK determines whether color is cleared to a clear color in a register.
-    * CMASK with MSAA also handles FMASK clears and compression.
-    */
-   CMASK_NOAA_COLOR_CLEAR_REG = CMASK_NOAA_CODE(0x0), /* only valid on gfx6-9, illegal with DCC */
-   CMASK_NOAA_COLOR_EXPANDED  = CMASK_NOAA_CODE(0xF), /* only valid on gfx6-9 */
+/* Legacy color clear and FMASK clear/compression.
+ * CMASK determines whether color is cleared to a clear color in a register.
+ * CMASK with MSAA also handles FMASK clears and compression.
+ */
+#define CMASK_NOAA_COLOR_CLEAR_REG CMASK_NOAA_CODE(0x0) /* only valid on gfx6-9, illegal with DCC */
+#define CMASK_NOAA_COLOR_EXPANDED  CMASK_NOAA_CODE(0xF) /* only valid on gfx6-9 */
 
-   /* The first value is FMASK compression code, the second value is fast clear. */
-   CMASK_MSAA_FMASK_CLEAR_0_COLOR_CLEAR_REG        = CMASK_MSAA_CODE(0, 0), /* illegal with DCC */
-   CMASK_MSAA_FMASK_CLEAR_0_COLOR_EXPANDED         = CMASK_MSAA_CODE(0, 3),
-   /* Different MSAA modes require different CMASK codes for "FMASK uncompressed". */
-   CMASK_2xMSAA_FMASK_UNCOMPRESSED_COLOR_EXPANDED  = CMASK_MSAA_CODE(1, 3),
-   CMASK_4xMSAA_FMASK_UNCOMPRESSED_COLOR_EXPANDED  = CMASK_MSAA_CODE(2, 3),
-   CMASK_8xMSAA_FMASK_UNCOMPRESSED_COLOR_EXPANDED  = CMASK_MSAA_CODE(3, 3),
-};
+/* The first value is FMASK compression code, the second value is fast clear. */
+#define CMASK_MSAA_FMASK_CLEAR_0_COLOR_CLEAR_REG        CMASK_MSAA_CODE(0, 0) /* illegal with DCC */
+#define CMASK_MSAA_FMASK_CLEAR_0_COLOR_EXPANDED         CMASK_MSAA_CODE(0, 3)
+/* Different MSAA modes require different CMASK codes for "FMASK uncompressed". */
+#define CMASK_2xMSAA_FMASK_UNCOMPRESSED_COLOR_EXPANDED  CMASK_MSAA_CODE(1, 3)
+#define CMASK_4xMSAA_FMASK_UNCOMPRESSED_COLOR_EXPANDED  CMASK_MSAA_CODE(2, 3)
+#define CMASK_8xMSAA_FMASK_UNCOMPRESSED_COLOR_EXPANDED  CMASK_MSAA_CODE(3, 3)
 
 /* FMASK is bandwidth compression of MSAA color images taking advantage of the fact that some
  * samples in MSAA images have equal values. FMASK is essentially a mapping of logical samples to
@@ -107,7 +102,25 @@ enum {
  * - compressed: CMASK compresses the FMASK image in a proprietary manner similar to DCC.
  * - decompressed: FMASK is a regular UINT8, UINT16, or UINT32 image.
  *
- * TC-compatible CMASK removes the middle "compressed" state.
+ * TC-compatible CMASK removes the middle "compressed" state, which means that it can only be set
+ * to one of these 2 values:
+ * 1. CMASK_MSAA_FMASK_CLEAR_0_COLOR_EXPANDED, which means FMASK loads return 0 and FMASK content
+ *    is ignored.
+ * 2. CMASK_*xMSAA_FMASK_UNCOMPRESSED_COLOR_EXPANDED, which means FMASK loads return FMASK pixels.
+ *
+ * Unlike DCC and HTILE-based compression, image stores into FMASK that's compressed by
+ * TC-compatible CMASK never corrupt FMASK. TC-compatible FMASK compression via CMASK doesn't
+ * store any compressed data in FMASK. TC-compatible CMASK only determines whether FMASK is read
+ * or whether FMASK reads are skipped and 0 is returned to shaders instead. Therefore, image
+ * stores can write FMASK at any time, and if CMASK doesn't indicate "cleared to 0", those FMASK
+ * pixels are returned via later image loads to shaders. If CMASK indicates "cleared to 0",
+ * nothing is read from FMASK, and therefore image stores into FMASK have no visible effect
+ * on FMASK loads with CMASK enabled. When writing an FMASK copy shader, one optimization is to
+ * write only the corresponding CMASK clear value to CMASK if an FMASK tile contains only zeros,
+ * and skip all FMASK image stores. This only applies to TC-compatible CMASK and not
+ * TC-incompatible CMASK. TC-incompatible CMASK does store compressed FMASK data into the FMASK
+ * image if CMASK is in the compressed state (not cleared and not decompressed). BTW, DCC and
+ * HTILE also have clear states where raw image stores that bypass compression have no effect.
  *
  * CMASK can also contain fast clear state for the MSAA color image predating DCC fast clear, but
  * that's unrelated to FMASK. If that's used, CMASK provides fast clear for both FMASK and the color
@@ -155,45 +168,84 @@ enum {
  * mostly popular during the DX11 era and is being phased out today. GFX10.3 is the last generation
  * that supports it.
  */
-enum {
-   /* Don't ever use this. Clear CMASK instead. */
-   FMASK_CLEAR_0 = 0,
+/* Don't ever use this. Clear CMASK instead. */
+#define FMASK_CLEAR_0 0
 
-   /* These can be used only if FMASK is uncompressed in CMASK.
-    *
-    * Uncompressed doesn't mean expanded.
-    * - FMASK compression only affects bandwidth, not stored values. The compression is done by CMASK.
-    * - Expanded FMASK means that specific values are stored in it such that FMASK has no effect.
-    *   FMASK expansion is a layout transition only required before MSAA image stores.
-    * - CB_FMASK_DECOMPRESS is a layout transition required before any shader access, and does:
-    *     1. FMASK decompression: Eliminating CMASK compression.
-    *     2. CMASK fast color clear elimination: Writing the clear value in CB_COLORi_CLEAR_WORDj
-    *        registers to cleared areas of the color image.
-    *     ! It doesn't do FMASK expansion, which must be done by a compute shader.
-    * - GFX8-10.3: To avoid CB_FMASK_DECOMPRESS before shader access (except MSAA image stores):
-    *    - Use FMASK with TC-compatible CMASK. (enabled by FMASK_COMPRESS_1FRAG_ONLY)
-    *    - Use DCC for fast MSAA color clears instead of CMASK.
-    */
-   FMASK_2xMSAA_EXPANDED = DUPL_8BITS_IN_DWORD(0x02),
-   FMASK_4xMSAA_EXPANDED = DUPL_8BITS_IN_DWORD(0xE4),
-   FMASK_8xMSAA_EXPANDED = 0x76543210,
+/* These can be used only if FMASK is uncompressed in CMASK.
+ *
+ * Uncompressed doesn't mean expanded.
+ * - FMASK compression only affects bandwidth, not stored values. The compression is done by CMASK.
+ * - Expanded FMASK means that specific values are stored in it such that FMASK has no effect.
+ *   FMASK expansion is a layout transition only required before MSAA image stores.
+ * - CB_FMASK_DECOMPRESS is a layout transition required before any shader access, and does:
+ *     1. FMASK decompression: Eliminating CMASK compression.
+ *     2. CMASK fast color clear elimination: Writing the clear value in CB_COLORi_CLEAR_WORDj
+ *        registers to cleared areas of the color image.
+ *     ! It doesn't do FMASK expansion, which must be done by a compute shader.
+ * - GFX8-10.3: To avoid CB_FMASK_DECOMPRESS before shader access (except MSAA image stores):
+ *    - Use FMASK with TC-compatible CMASK. (enabled by FMASK_COMPRESS_1FRAG_ONLY)
+ *    - Use DCC for fast MSAA color clears instead of CMASK.
+ */
+#define FMASK_2xMSAA_EXPANDED DUPL_8BITS_IN_DWORD(0x02)
+#define FMASK_4xMSAA_EXPANDED DUPL_8BITS_IN_DWORD(0xE4)
+#define FMASK_8xMSAA_EXPANDED 0x76543210
 
-   FMASK_EQAA_2S_1F_EXPANDED = FMASK_2xMSAA_EXPANDED,
-   FMASK_EQAA_4S_1F_EXPANDED = DUPL_8BITS_IN_DWORD(0x0E),
-   FMASK_EQAA_8S_1F_EXPANDED = DUPL_8BITS_IN_DWORD(0xFE),
-   FMASK_EQAA_16S_1F_EXPANDED = DUPL_16BITS_IN_DWORD(0xFFFE),
+#define FMASK_EQAA_2S_1F_EXPANDED FMASK_2xMSAA_EXPANDED
+#define FMASK_EQAA_4S_1F_EXPANDED DUPL_8BITS_IN_DWORD(0x0E)
+#define FMASK_EQAA_8S_1F_EXPANDED DUPL_8BITS_IN_DWORD(0xFE)
+#define FMASK_EQAA_16S_1F_EXPANDED DUPL_16BITS_IN_DWORD(0xFFFE)
 
-   FMASK_EQAA_4S_2F_EXPANDED = DUPL_8BITS_IN_DWORD(0xA4),
-   FMASK_EQAA_8S_2F_EXPANDED = DUPL_16BITS_IN_DWORD(0xAAA4),
-   FMASK_EQAA_16S_2F_EXPANDED = 0xAAAAAAA4,
+#define FMASK_EQAA_4S_2F_EXPANDED DUPL_8BITS_IN_DWORD(0xA4)
+#define FMASK_EQAA_8S_2F_EXPANDED DUPL_16BITS_IN_DWORD(0xAAA4)
+#define FMASK_EQAA_16S_2F_EXPANDED 0xAAAAAAA4
 
-   FMASK_EQAA_8S_4F_EXPANDED = 0x44443210,
-   FMASK_EQAA_16S_4F_EXPANDED = 0x4444444444443210ull, /* 8-byte clear value */
+#define FMASK_EQAA_8S_4F_EXPANDED 0x44443210
+#define FMASK_EQAA_16S_4F_EXPANDED 0x4444444444443210ull /* 8-byte clear value */
+#define FMASK_EQAA_16S_8F_EXPANDED 0x8888888876543210ull /* 8-byte clear value */
 
-   /* Enums don't allow such large numbers. */
-   #define FMASK_EQAA_16S_8F_EXPANDED 0x8888888876543210ull /* 8-byte clear value */
-};
-
+/* Each tile represented by one HTILE dword is always 8x8 pixels regardless of bpp and the number of
+ * samples. Tiles can be in 3 states: cleared, compressed, and uncompressed. "TC-compatible HTILE"
+ * allows shaders to read (and sometimes write) cleared/compressed Z/S, while TC-incompatible HTILE
+ * requires executing a decompression pass before shader access. When image stores (and atomics)
+ * with HTILE are supported, they invoke decompression of any tiles they touch and store only
+ * uncompressed Z/S.
+ *
+ * HTILE transitions:
+ * - Z/S decompression: Read compressed tiles and write them uncompressed. zmask (for Z) and smem
+ *   (for stencil) are cleared to ~0 in HTILE, meaning "uncompressed". This is what Z/S decompression
+ *   via DB seems to do. It doesn't seem to change any other HTILE fields.
+ * - Z expansion (for HiZ): Set the Z bounds to [0, 1], which represent the minimum and maximum Z
+ *   present in each tile of the Z image and are encoded in minz/maxz or zbase/zdelta HTILE fields.
+ *   No change to image data. It only affects subsequent Z tests. Setting FORCE_FULL_Z_RANGE during
+ *   Z tests makes the HW ignore the Z bounds in HTILE.
+ * - Stencil expansion (for HiS): Set sr0 and sr1 to neutral values in HTILE. No change to image
+ *   data. It only affects subsequent stencil tests. (note that we don't use this in Mesa)
+ *
+ * Note that the Z range of TC-compatible cleared tiles (zmask == 0) should never be expanded
+ * to [0, 1]. That's because the last bit of the HTILE dword determines whether the clear value is
+ * 0 or 1 for cleared tiles of TC-compatible HTILE, which happens to be the last bit of zbase and
+ * maxz fields (so the clear value is consistent with [0, 0] and [1, 1] Z ranges). The effect of
+ * expanding the Z range of TC-compatible cleared tiles to [0, 1] changes the clear value of those
+ * tiles to:
+ * - 1 if the Z-only encoding (minz/maxz) is used, or
+ * - the value of the ZRANGE_PRECISION state if the Z/S encoding (zbase/zdelta) is used, e.g.
+ *   if ZRANGE_PRECISION == 1, the clear value is changed to 1, else it's changed to 0.
+ *
+ * If the tiles had originally been cleared to the opposite clear value, later image loads will
+ * return the wrong clear value, and decompression through image stores/atomics will write the wrong
+ * clear value to the image.
+ *
+ * When image stores ignore HTILE and such image stores touch any compressed 8x8 tile
+ * (represented by 1 HTILE dword), that whole 8x8 tile can get corrupted because even one
+ * changed byte can affect the content of all 8x8 pixels in the tile.
+ *
+ * The best thing to do is:
+ * - Partially overwritten 8x8 tiles: Decompress them before image stores.
+ * - Fully overwritten 8x8 tiles: Only set the HTILE dword of that tile to uncompressed.
+ * - For both of the above: Recompute the Z bounds of each touched tile and write them
+ *   to the HTILE dword.
+ * - Untouched tiles: Leave them alone.
+ */
 typedef union {
    /* Z only */
    struct {
@@ -333,6 +385,8 @@ struct ac_fmask_state {
    uint32_t num_samples : 5;
    uint32_t num_storage_samples : 4;
    uint32_t tc_compat_cmask : 1;
+   uint32_t fmask_as_integer : 1;
+   uint32_t gfx103_mall_non_temporal : 1;
 };
 
 void
@@ -362,6 +416,7 @@ struct ac_texture_state {
       const struct ac_surf_nbc_view *nbc_view;
       uint32_t uav3d : 1;
       uint32_t upgraded_depth : 1;
+      uint32_t gfx103_mall_non_temporal : 1;
    } gfx10;
 
    uint32_t dcc_enabled : 1;
@@ -373,11 +428,6 @@ void
 ac_build_texture_descriptor(const struct radeon_info *info,
                             const struct ac_texture_state *state,
                             uint32_t desc[8]);
-
-uint32_t
-ac_tile_mode_index(const struct radeon_surf *surf,
-                   unsigned level,
-                   bool stencil);
 
 struct ac_mutable_tex_state {
    const struct radeon_surf *surf;
@@ -407,7 +457,7 @@ ac_set_mutable_tex_desc_fields(const struct radeon_info *info,
 
 struct ac_buffer_state {
    uint64_t va;
-   uint32_t size;
+   uint64_t size;
    enum pipe_format format;
    enum pipe_swizzle swizzle[4];
    uint32_t stride;
@@ -430,6 +480,11 @@ ac_set_buf_desc_word3(const enum amd_gfx_level gfx_level,
                       uint32_t *rsrc_word3);
 
 void
+ac_set_buf_desc_word4(const enum amd_gfx_level gfx_level,
+                      const struct ac_buffer_state *state,
+                      uint32_t *rsrc_word4);
+
+void
 ac_build_buffer_descriptor(const enum amd_gfx_level gfx_level,
                            const struct ac_buffer_state *state,
                            uint32_t desc[4]);
@@ -438,16 +493,19 @@ void
 ac_build_raw_buffer_descriptor(const enum amd_gfx_level gfx_level,
                                bool has_desc_resource_level,
                                uint64_t va,
-                               uint32_t size,
+                               uint64_t size,
                                uint32_t desc[4]);
 
 void
 ac_build_attr_ring_descriptor(const enum amd_gfx_level gfx_level,
                               bool has_desc_resource_level,
                               uint64_t va,
-                              uint32_t size,
+                              uint64_t size,
                               uint32_t stride,
                               uint32_t desc[4]);
+
+uint64_t
+ac_get_buffer_num_records(const enum amd_gfx_level gfx_level, const uint32_t desc[4]);
 
 struct ac_ds_state {
    const struct radeon_surf *surf;
@@ -480,6 +538,11 @@ struct ac_ds_surface {
    uint32_t db_stencil_info;
 
    union {
+      struct {
+         uint64_t db_htile_data_base;
+         uint32_t db_htile_surface;
+      } gfx13;
+
       struct {
          uint64_t hiz_base;
          uint32_t hiz_info;

@@ -17,6 +17,8 @@
 #include "util/u_math.h"
 #include "jay_opcodes.h"
 
+struct jay_shader;
+
 enum PACKED jay_file {
    /** Bit 0 of each file indicates whether it is uniform or not */
    JAY_UNIFORM = 0x1,
@@ -33,28 +35,31 @@ enum PACKED jay_file {
    FLAG = 4,
    UFLAG = FLAG | JAY_UNIFORM,
 
+   /** Accumulators: 32-bits values (per SIMT lane or uniform) */
+   ACCUM = 6,
+
    /** Address registers */
-   J_ADDRESS = 6 | JAY_UNIFORM,
+   J_ADDRESS = 8 | JAY_UNIFORM,
 
    /* Non-SSA files below: */
 
-   /** Accumulators: 32-bits values (per SIMT lane or uniform) */
-   ACCUM = 8,
+   /** "Scalar" ARF register for send gather */
+   GATHER = 10 | JAY_UNIFORM,
 
    /** Inputs within Jay unit tests */
-   TEST_FILE = 10,
+   TEST_FILE = 12,
 
    /** Architecture registers: direct access scalar */
-   J_ARF = 10 | JAY_UNIFORM,
+   J_ARF = 12 | JAY_UNIFORM,
 
    /* Immediate value */
-   J_IMM = 12 | JAY_UNIFORM,
+   J_IMM = 14 | JAY_UNIFORM,
 
    JAY_FILE_LAST = J_IMM,
    JAY_NUM_SSA_FILES = J_ADDRESS + 1,
 
    /* Set of files that the main RA (and not eg flag RA) allocates. */
-   JAY_NUM_RA_FILES = UFLAG + 1,
+   JAY_NUM_RA_FILES = ACCUM + 1,
    JAY_NUM_GRF_FILES = UGPR + 1,
 };
 static_assert(JAY_FILE_LAST <= 0b1111, "must fit in 4 bits (see jay_def)");
@@ -84,8 +89,18 @@ jay_normalize_uflag(enum jay_file x)
 #define JAY_MAX_SAMPLER_MESSAGE_SIZE (11)
 #define JAY_MAX_PHYS_GRF             (256)
 #define JAY_MAX_ACCUMS               (4)
+#define JAY_NR_POSTRA_LIVE           (JAY_MAX_ACCUMS + (JAY_MAX_PHYS_GRF * 2))
+#define JAY_MAX_GATHERS              (16)
 #define JAY_NUM_UGPR                 (1024)
-#define JAY_REG_BITS                 (17)
+#define JAY_REG_BITS                 (16)
+
+/*
+ * Represents the size of a single Jay index.
+ */
+enum jay_size {
+   JAY_SIZE_16 = 0,
+   JAY_SIZE_32 = 1,
+};
 
 /*
  * An jay_def represents a contiguous array of registers or a 32-bit immediate.
@@ -116,9 +131,6 @@ typedef struct jay_def {
     */
    unsigned reg:JAY_REG_BITS;
 
-   /* (Post-RA) only, access only the top half of the indexed 32-bit register */
-   bool hi:1;
-
    /** The associated file (must be < JAY_NUM_SSA_FILES for SSA) */
    enum jay_file file:4;
 
@@ -131,7 +143,7 @@ typedef struct jay_def {
    bool abs:1;
 
    /* Number of values minus 1 */
-   unsigned num_values_m1:7;
+   unsigned num_values_m1:8;
 
    /* If true, collects many discontiguous SSA indices into a single def.
     * Requires file = GPR or file = UGPR. Cannot be used post-RA.
@@ -142,30 +154,11 @@ typedef struct jay_def {
     * maintaining the canonical form.
     */
    bool collect:1;
+
+   /* The size of the individual SSA values. Unit for num_values_m1 */
+   enum jay_size size:1;
 } jay_def;
 static_assert(sizeof(jay_def) == 8, "packed");
-
-/*
- * Construct an jay_def representing contiguous bare registers with no
- * associated SSA index, for use post-RA only.
- */
-static inline jay_def
-jay_bare_regs(enum jay_file file, uint16_t reg, unsigned count)
-{
-   assert(count > 0);
-   return (jay_def) {
-      ._payload = JAY_SENTINEL,
-      .reg = reg,
-      .file = file,
-      .num_values_m1 = count - 1,
-   };
-}
-
-static inline jay_def
-jay_bare_reg(enum jay_file file, uint16_t reg)
-{
-   return jay_bare_regs(file, reg, 1);
-}
 
 /*
  * Set the register for a def (called by RA only). This drops the collect
@@ -214,12 +207,48 @@ jay_is_flag(jay_def d)
 }
 
 /**
- * Return the number of SSA indices referenced by an jay_def.
+ * Return the number of SSA indices referenced by a jay_def.
  */
 static inline unsigned
 jay_num_values(jay_def d)
 {
    return jay_is_imm(d) || jay_is_null(d) ? 0 : (d.num_values_m1 + 1);
+}
+
+/**
+ * Convert a size enum to a size in ISA registers. This is just powers of two
+ * by construction.
+ */
+static inline unsigned
+jay_size_regs(enum jay_size size)
+{
+   return 1u << size;
+}
+
+/**
+ * Convert bit size <--> jay_size
+ */
+static inline enum jay_size
+jay_size_from_bits(unsigned bits)
+{
+   assert(bits == 16 || bits == 32);
+   return bits == 32 ? JAY_SIZE_32 : JAY_SIZE_16;
+}
+
+static inline unsigned
+jay_size_to_bits(enum jay_size size)
+{
+   return jay_size_regs(size) * 16;
+}
+
+/**
+ * Return the number of ISA registers referenced by a jay_def. ISA registers are
+ * 16-bit in the new data model.
+ */
+static inline unsigned
+jay_num_regs(jay_def d)
+{
+   return jay_size_regs(d.size) * jay_num_values(d);
 }
 
 /**
@@ -233,6 +262,9 @@ jay_is_ssa(jay_def d)
 
 #define jay_foreach_comp(def, c)                                               \
    for (unsigned c = 0; c < jay_num_values(def); ++c)
+
+#define jay_foreach_reg(def, c)                                                \
+   for (unsigned c = def.reg; c < def.reg + jay_num_regs(def); ++c)
 
 #define jay_foreach_comp_rev(def, c)                                           \
    for (signed c = jay_num_values(def) - 1; c >= 0; --c)
@@ -282,15 +314,42 @@ jay_channel(jay_def d, unsigned c)
  * Build a contiguous jay_def.
  */
 static inline jay_def
-jay_contiguous_def(enum jay_file file, uint32_t index, unsigned count)
+jay_contiguous_def(enum jay_file file,
+                   unsigned size,
+                   uint32_t index,
+                   unsigned count)
 {
-   assert(count > 0 && count <= (1 << 7) && "max def width");
+   assert(count > 0 && count <= JAY_MAX_DEF_LENGTH && "max def width");
 
    return (jay_def) {
       ._payload = index,
       .file = file,
       .num_values_m1 = count - 1,
+      .size = jay_size_from_bits(size),
    };
+}
+
+/*
+ * Construct an jay_def representing contiguous bare registers with no
+ * associated SSA index, for use post-RA only.
+ */
+static inline jay_def
+jay_bare_regs(enum jay_file file, unsigned size, uint16_t reg, unsigned count)
+{
+   assert(count > 0);
+   return (jay_def) {
+      ._payload = JAY_SENTINEL,
+      .reg = reg,
+      .file = file,
+      .num_values_m1 = count - 1,
+      .size = jay_size_from_bits(size),
+   };
+}
+
+static inline jay_def
+jay_bare_reg(enum jay_file file, unsigned size, uint16_t reg)
+{
+   return jay_bare_regs(file, size, reg, 1);
 }
 
 /*
@@ -305,15 +364,15 @@ jay_replace_src(jay_def *old, jay_def replacement)
 }
 
 static inline jay_def
-jay_scalar(enum jay_file file, uint32_t index)
+jay_scalar(enum jay_file file, unsigned size, uint32_t index)
 {
-   return jay_contiguous_def(file, index, 1);
+   return jay_contiguous_def(file, size, index, 1);
 }
 
 static inline jay_def
 jay_null()
 {
-   return jay_scalar(J_ARF, 0);
+   return jay_scalar(J_ARF, 32, 0);
 }
 
 /**
@@ -327,7 +386,9 @@ jay_extract_range(jay_def def, unsigned chan, unsigned count)
    assert(chan + count <= jay_num_values(def));
 
    uint32_t base = jay_channel(def, chan);
-   jay_replace_src(&def, jay_contiguous_def(def.file, base, count));
+   jay_replace_src(&def,
+                   jay_contiguous_def(def.file, jay_size_to_bits(def.size),
+                                      base, count));
    return def;
 }
 
@@ -357,7 +418,8 @@ jay_defs_equivalent(jay_def a, jay_def b)
 {
    if (a.file != b.file ||
        a.num_values_m1 != b.num_values_m1 ||
-       a.collect != b.collect)
+       a.collect != b.collect ||
+       a.size != b.size)
       return false;
 
    if (likely(!a.collect)) {
@@ -378,6 +440,7 @@ jay_regs_equal(jay_def a, jay_def b)
 {
    return a.file == b.file &&
           a.num_values_m1 == b.num_values_m1 &&
+          a.size == b.size &&
           a.reg == b.reg;
 }
 
@@ -488,6 +551,12 @@ static inline unsigned
 jay_type_size_bits(enum jay_type t)
 {
    return t & ~JAY_TYPE_BASE_MASK;
+}
+
+static inline unsigned
+jay_type_size_B(enum jay_type t)
+{
+   return jay_type_size_bits(t) / 8;
 }
 
 static inline enum jay_type
@@ -648,13 +717,24 @@ jay_src_type(const jay_inst *I, unsigned s)
 {
    /* Predicates */
    if (s == (unsigned) (I->num_srcs - I->predication) ||
-       (I->op == JAY_OPCODE_SEL && s == 2) ||
-       (I->op == JAY_OPCODE_PHI_SRC && jay_is_flag(I->src[s])))
+       (I->op == JAY_OPCODE_SEL && s == 2))
       return JAY_TYPE_U1;
 
    /* Conversions have an explicit source type, use that. */
    if (I->op == JAY_OPCODE_CVT)
       return jay_cvt_src_type(I);
+
+   /* The byte index is 16-bit for all shuffles, the data depends on the type */
+   if (I->op == JAY_OPCODE_SHUFFLE && s == 1) {
+      return JAY_TYPE_U16;
+   }
+
+   if (I->op == JAY_OPCODE_UNPACK ||
+       I->op == JAY_OPCODE_EXTRACT_BYTE_PER_8LANES) {
+      return JAY_TYPE_U32;
+   } else if (I->op == JAY_OPCODE_PACK) {
+      return JAY_TYPE_U16;
+   }
 
    /* 16-bit operand */
    if (!jay_type_is_any_float(I->type)) {
@@ -665,10 +745,10 @@ jay_src_type(const jay_inst *I, unsigned s)
    }
 
    if (I->op == JAY_OPCODE_SEND) {
-      if (s < 2)
+      if (s < 3)
          return JAY_TYPE_U32;
-      else if (s < 4)
-         return s == 3 ? jay_send_type_1(I) : jay_send_type_0(I);
+      else
+         return s < jay_send_split(I) ? jay_send_type_0(I) : jay_send_type_1(I);
    }
 
    /* Shifts are always small even with 64-bit destinations */
@@ -681,8 +761,8 @@ jay_src_type(const jay_inst *I, unsigned s)
    /* TODO: Do we want to allow zero-extension generally? */
    if (I->op == JAY_OPCODE_AND_U32_U16)
       return JAY_TYPE_U16;
-   else if (I->op == JAY_OPCODE_AND_SN_S32 && s == 0)
-      return jay_type(JAY_TYPE_S, jay_and_sN_s32_n(I));
+   else if (I->op == JAY_OPCODE_AND_SN && s == 0)
+      return jay_type(JAY_TYPE_S, jay_and_sN_n(I));
 
    /* Mixed-signedness integer dot product opcode */
    if (I->op == JAY_OPCODE_DP4A_SU && s == 2)
@@ -730,8 +810,10 @@ jay_stride_to_bits(enum jay_stride s)
    return 16 << s;
 }
 
-enum jay_stride jay_dst_stride_minmax(jay_inst *I, bool do_max);
-enum jay_stride jay_src_stride_minmax(jay_inst *I, unsigned s, bool do_max);
+enum jay_stride jay_dst_stride_minmax(struct jay_shader *shander, jay_inst *I,
+                                      bool do_max);
+enum jay_stride jay_src_stride_minmax(struct jay_shader *shader, jay_inst *I,
+                                      unsigned s, bool do_max);
 
 #define jay_foreach_ra_file(file)                                              \
    for (enum jay_file file = 0; file < JAY_NUM_RA_FILES; ++file)
@@ -746,9 +828,6 @@ enum jay_block_type {
 
    /** A block reserved for post-RA spill lowering */
    JAY_BLOCK_SPILL,
-
-   /** A block containing accumulators mapped as GPRs */
-   JAY_BLOCK_ACCUM,
 
    JAY_BLOCK_TYPES,
 };
@@ -768,6 +847,9 @@ struct jay_register_block {
 
    /** Special feature of the block */
    enum jay_block_type type:3;
+
+   /** Logarithmic split index. 0 full SIMD, 1 half-SIMD, 2 quarter */
+   unsigned split:3;
 };
 static_assert(sizeof(struct jay_register_block) == 8, "packed");
 
@@ -803,12 +885,12 @@ jay_lookup_block(const struct jay_partition *p,
  */
 typedef struct jay_shader {
    mesa_shader_stage stage;
+   struct intel_shader_info info;
    struct list_head functions;
    const struct intel_device_info *devinfo;
-   union brw_any_prog_data *prog_data;
+   const struct jay_compile_params *params;
    debug_archiver *archiver;
    unsigned spills, fills;
-   unsigned scratch_size;
    unsigned payload_gprs, payload_ugprs, push_grfs;
 
    /**
@@ -857,12 +939,15 @@ jay_new_shader(void *memctx, mesa_shader_stage stage)
 }
 
 static inline unsigned
+jay_grf_size_B(jay_shader *s)
+{
+   return reg_unit(s->devinfo) * 32;
+}
+
+static inline unsigned
 jay_ugpr_per_grf(jay_shader *s)
 {
-   unsigned B_per_unit = 32 /* see reg_unit */;
-   unsigned B_per_ugpr = 4;
-
-   return reg_unit(s->devinfo) * (B_per_unit / B_per_ugpr);
+   return jay_grf_size_B(s) / 4;
 }
 
 static inline unsigned
@@ -914,64 +999,16 @@ jay_inst_is_unordered(const struct intel_device_info *devinfo,
            (I->type == JAY_TYPE_F64 || jay_src_type(I, 0) == JAY_TYPE_F64));
 }
 
-/*
- * Returns whether an instruction contains cross-lane access.
- */
-static inline bool
-jay_is_shuffle_like(const jay_inst *I)
-{
-   return I->op == JAY_OPCODE_SHUFFLE ||
-          I->op == JAY_OPCODE_QUAD_SWIZZLE ||
-          I->op == JAY_OPCODE_BROADCAST_IMM;
-}
-
 static inline bool
 jay_clobbers_address_reg(const jay_inst *I)
 {
    return I->op == JAY_OPCODE_SHUFFLE && I->src[1].file == GPR;
 }
 
-/*
- * Return the required alignment for the register assigned to a given source.
- */
-static inline unsigned
-jay_src_alignment(jay_shader *shader, const jay_inst *I, unsigned s)
+static inline bool
+jay_type_is_float_or_64(enum jay_type type)
 {
-   /* SENDs operate on entire GRFs at a time, so align UGPRs to GRFs. */
-   if (I->op == JAY_OPCODE_SEND && I->src[s].file == UGPR) {
-      return jay_ugpr_per_grf(shader);
-   }
-
-   /* Float and 64-bit source regions must preserve the LSB channel bit location
-    * unless using scalar broadcast.
-    */
-   if ((jay_type_is_any_float(I->type) ||
-        jay_type_size_bits(jay_src_type(I, s)) == 64) &&
-       I->src[s].file == UGPR &&
-       jay_num_values(I->src[s]) > jay_type_vector_length(jay_src_type(I, s))) {
-      return jay_ugpr_per_grf(shader);
-   }
-
-   /* Undocumented HW restriction: All operands to an operation involving
-    * bfloats must be GRF-aligned.
-    */
-   if (jay_src_type(I, s) == JAY_TYPE_BF16 || I->type == JAY_TYPE_BF16) {
-      return jay_ugpr_per_grf(shader);
-   }
-
-   /* If the destination is 64-bit, we need the sources to be aligned. Along
-    * with a suitable partitioning, this ensures only the aligned low half of
-    * a strided register is used, preventing invalid assembly like:
-    *
-    *    mov.s64 g40, g42.1<2>:s32
-    *
-    * ..which would violate the rule:
-    *
-    *    Register Regioning patterns where register data bit location of the LSB
-    *    of the channels are changed between source and destination are not
-    *    supported except for broadcast of a scalar.
-    */
-   return jay_type_vector_length(I->type);
+   return jay_type_is_any_float(type) || jay_type_size_bits(type) == 64;
 }
 
 /*
@@ -980,6 +1017,17 @@ jay_src_alignment(jay_shader *shader, const jay_inst *I, unsigned s)
 static inline unsigned
 jay_dst_alignment(jay_shader *shader, const jay_inst *I)
 {
+   if (jay_is_flag(I->dst)) {
+      return 1;
+   }
+
+   unsigned a = 1;
+
+   /* "Destination must be 128-bit aligned for vector immediate types" */
+   if (I->op == JAY_OPCODE_LANE_ID_8) {
+      a = MAX2(a, 128 / 16);
+   }
+
    /* SENDs write entire GRFs, so align UGPRs to GRFs. Similarly for any
     * instructions involving accumulators:
     *
@@ -992,7 +1040,12 @@ jay_dst_alignment(jay_shader *shader, const jay_inst *I)
                                I->op == JAY_OPCODE_MUL_32 ||
                                I->op == JAY_OPCODE_COARSE_PIXEL_CORNERS)) {
 
-      return jay_ugpr_per_grf(shader);
+      a = MAX2(a, jay_grf_size_B(shader) / 2);
+   }
+
+   /* Dword align fills to match the d16u32 requirements */
+   if (I->op == JAY_OPCODE_MOV && I->src[0].file == MEM) {
+      a = MAX2(a, 2);
    }
 
    /* Float and 64-bit source regions must preserve the LSB channel bit location
@@ -1000,15 +1053,51 @@ jay_dst_alignment(jay_shader *shader, const jay_inst *I)
     */
    if ((jay_type_is_any_float(I->type) || jay_type_size_bits(I->type) == 64) &&
        I->uniform &&
-       jay_num_values(I->dst) > jay_type_vector_length(I->type)) {
-      return jay_ugpr_per_grf(shader);
+       jay_num_regs(I->dst) > (jay_type_size_bits(I->type) / 16)) {
+      a = MAX2(a, jay_grf_size_B(shader) / 2);
+   }
+
+   /* As above but for GPRs */
+   /* Src2 restrictions: When Src2 is not a scalar, Src2 offset and Dst offset
+    * must be aligned to the same word.
+    */
+   if ((jay_type_is_float_or_64(I->type) || I->num_srcs >= 3) &&
+       I->dst.file == GPR &&
+       (shader->dispatch_width < 32 || !jay_type_is_any_float(I->type))) {
+      a = MAX2(a, 2);
+   }
+
+   /* Dword align half-float math. The hardware restriction seems a bit more
+    * complicated than this but this should be ok.
+    */
+   if (I->op == JAY_OPCODE_MATH && I->dst.file == UGPR) {
+      a = MAX2(a, 2);
+   }
+
+   /* "Conversion between HF and Integer must be DWord-aligned" */
+   if ((I->type == JAY_TYPE_F16 &&
+        !jay_type_is_any_float(jay_src_type(I, 0))) ||
+
+       (jay_src_type(I, 0) == JAY_TYPE_F16 &&
+        !jay_type_is_any_float(I->type))) {
+      a = MAX2(a, 2);
    }
 
    /* Undocumented HW restriction: All operands to an operation involving
     * bfloats must be GRF-aligned.
     */
    if (I->type == JAY_TYPE_BF16) {
-      return jay_ugpr_per_grf(shader);
+      a = MAX2(a, I->dst.file == UGPR ? jay_grf_size_B(shader) / 2 : 2);
+   }
+
+   /* On Xe3P, align vectorized UGPR binary operations to a whole GRF.
+    * This keeps reduction operations using the same alignment for dst/src1.
+    */
+   if (shader->devinfo->ver >= 35 &&
+       I->uniform &&
+       jay_num_isa_srcs(I) == 2 &&
+       jay_num_values(I->src[1]) > 1) {
+      a = MAX2(a, jay_grf_size_B(shader) / 2);
    }
 
    bool is_any_operand_bf16 = false;
@@ -1019,15 +1108,103 @@ jay_dst_alignment(jay_shader *shader, const jay_inst *I)
       }
    }
 
-   if (is_any_operand_bf16) {
-      return jay_ugpr_per_grf(shader);
+   if (is_any_operand_bf16 && I->dst.file == UGPR) {
+      a = MAX2(a, jay_grf_size_B(shader) / 2);
    }
 
    /* If any source is 64-bit, align the destination to 64-bit too. As above. */
-   return jay_type_vector_length(jay_src_type(I, 0));
+   return MAX2(a, jay_type_size_bits(jay_src_type(I, 0)) / 16);
+}
+
+/*
+ * Return the required alignment for the register assigned to a given source.
+ */
+static inline unsigned
+jay_src_alignment(jay_shader *shader, const jay_inst *I, unsigned s)
+{
+   if (jay_is_flag(I->src[s])) {
+      return 1;
+   }
+
+   unsigned a = 1;
+
+   /* SENDs operate on entire GRFs at a time, so align UGPRs to GRFs. */
+   if (I->op == JAY_OPCODE_SEND && I->src[s].file == UGPR) {
+      a = MAX2(a, jay_grf_size_B(shader) / 2);
+   }
+
+   /* Float and 64-bit source regions must preserve the LSB channel bit location
+    * unless using scalar broadcast.
+    */
+
+   if ((jay_type_is_float_or_64(I->type) || s == 2) &&
+       I->src[s].file == UGPR &&
+       jay_num_regs(I->src[s]) >
+          (jay_type_size_bits(jay_src_type(I, s)) / 16)) {
+      a = MAX2(a, jay_grf_size_B(shader) / 2);
+   }
+
+   /* As above but for GPRs */
+   if ((jay_type_is_float_or_64(I->type) || s == 2) &&
+       I->src[s].file == GPR &&
+       (shader->dispatch_width < 32 || !jay_type_is_any_float(I->type))) {
+      a = MAX2(a, 2);
+   }
+
+   /* As above more generally for conversions */
+   if (jay_type_is_float_or_64(I->type)) {
+      a = MAX2(a, jay_type_size_bits(I->type) / 16);
+   }
+
+   /* Forbid "mov.u16 r114, r16.2<4>:u8". Special src0 restrictions. */
+   if (jay_type_size_bits(jay_src_type(I, s)) == 8 &&
+       jay_type_size_bits(I->type) > 8 &&
+       s == 0) {
+      a = MAX2(a, 2);
+   }
+
+   /* "Conversion between HF and Integer must be DWord-aligned" */
+   if ((I->type == JAY_TYPE_F16 &&
+        !jay_type_is_any_float(jay_src_type(I, s))) ||
+
+       (jay_src_type(I, s) == JAY_TYPE_F16 &&
+        !jay_type_is_any_float(I->type))) {
+      a = MAX2(a, 2);
+   }
+
+   /* Dword align half-float math. The hardware restriction seems a bit more
+    * complicated than this but this should be ok.
+    */
+   if (I->op == JAY_OPCODE_MATH && I->src[s].file == UGPR) {
+      a = MAX2(a, 2);
+   }
+
+   /* Dword align spills to match the d16u32 requirements */
+   if (I->op == JAY_OPCODE_MOV && I->dst.file == MEM) {
+      a = MAX2(a, 2);
+   }
+
+   /* Undocumented HW restriction: All operands to an operation involving
+    * bfloats must be GRF-aligned.
+    */
+   if (jay_src_type(I, s) == JAY_TYPE_BF16 || I->type == JAY_TYPE_BF16) {
+      a = MAX2(a, I->src[s].file == UGPR ? jay_grf_size_B(shader) / 2 : 2);
+   }
+
+   return a;
 }
 
 unsigned jay_simd_split(const jay_shader *s, const jay_inst *I);
+
+static inline enum jay_type
+jay_flag_type_shader(const jay_shader *shader)
+{
+   /* Flags can only be addressed as UW or UD as ARF sources, so we use 16-bit
+    * values for flags even in SIMD8 - going smaller is pointless and opens us
+    * up to GEN's many wonderful byte regioning restrictions.
+    */
+   return jay_type(JAY_TYPE_U, MAX2(shader->dispatch_width, 16));
+}
 
 static inline unsigned
 jay_simd_width_logical(const jay_shader *s, const jay_inst *I)
@@ -1038,26 +1215,39 @@ jay_simd_width_logical(const jay_shader *s, const jay_inst *I)
    }
 
    bool simd1 = I->uniform && !I->broadcast_flag;
+
+   /* Execute HALT at the full dispatch to do .all predication */
+   simd1 &= !(I->op == JAY_OPCODE_HALT && jay_halt_predicate_all(I));
+
    unsigned base = simd1 ? 1 : s->dispatch_width;
 
    /* Handle vectors-of-UGPR operations with special care for bitsizes */
-   unsigned vec_per_channel = jay_type_vector_length(I->type);
-   unsigned dst_size = I->op == JAY_OPCODE_MUL_32_PART ?
-                          jay_num_values(I->src[0]) :
-                          jay_num_values(I->dst);
-   assert(util_is_aligned(dst_size, vec_per_channel));
+   enum jay_type type = I->type;
+   if (type == JAY_TYPE_U1) {
+      type = jay_flag_type_shader(s);
+   }
 
-   if (base == 1 && dst_size > vec_per_channel && I->op != JAY_OPCODE_SEND) {
-      assert(util_is_power_of_two_nonzero(dst_size));
-      base = dst_size;
+   bool dst_size_from_src =
+      I->op == JAY_OPCODE_MUL_32_PART || I->op == JAY_OPCODE_MULLH;
+   unsigned type_size_B = jay_type_size_B(type);
+   unsigned dst_size_B = dst_size_from_src ? jay_num_regs(I->src[0]) * 2 :
+                                             jay_num_regs(I->dst) * 2;
+   if (!type_size_B) {
+      return base;
+   }
 
-      if (jay_type_size_bits(I->type) == 8) {
-         base *= 4;
-      } else if (jay_type_size_bits(I->type) == 16) {
-         base *= 2;
-      } else if (jay_type_size_bits(I->type) == 64) {
-         base /= 2;
-      }
+   assert(util_is_aligned(dst_size_B, type_size_B));
+
+   /* Special case for dst_size_B = 2, type_size_B = 1, which is scalar since
+    * 8-bit gets padded to 16-bit register. This does mean we can't represent
+    * i8vec2 in the IR but that should be fine.
+    */
+   if (base == 1 &&
+       dst_size_B > type_size_B &&
+       dst_size_B > 2 &&
+       I->op != JAY_OPCODE_SEND) {
+      assert(util_is_power_of_two_nonzero(dst_size_B));
+      base = dst_size_B / type_size_B;
    }
 
    return base;
@@ -1067,6 +1257,17 @@ static inline unsigned
 jay_simd_width_physical(jay_shader *s, const jay_inst *I)
 {
    return jay_simd_width_logical(s, I) >> I->simd_split;
+}
+
+/*
+ * Returns whether a given Jay instruction will map to a compressed GEN
+ * instruction <==> an execution width exceeding the native SIMD width for
+ * the platform. These require special handling.
+ */
+static inline bool
+jay_is_compressed(jay_shader *shader, jay_inst *I)
+{
+   return jay_simd_width_logical(shader, I) > 8 * reg_unit(shader->devinfo);
 }
 
 /**
@@ -1130,8 +1331,7 @@ jay_num_flags(jay_shader *shader)
 static inline unsigned
 jay_num_accums(jay_shader *shader)
 {
-   /* TODO: Adjust for older platforms */
-   unsigned total_grf = 4;
+   unsigned total_grf = shader->devinfo->verx10 < 125 ? 2 : 4;
    return total_grf / jay_grf_per_gpr(shader);
 }
 
@@ -1142,23 +1342,41 @@ jay_def_stride(const jay_shader *shader, jay_def x)
    return jay_lookup_block(&shader->partition, x.reg, GPR).stride;
 }
 
-static inline enum jay_type
-jay_flag_type(jay_function *func)
+static inline unsigned
+jay_flag_bits(jay_function *func)
 {
    /* Flags can only be addressed as UW or UD as ARF sources, so we use 16-bit
     * values for flags even in SIMD8 - going smaller is pointless and opens us
     * up to GEN's many wonderful byte regioning restrictions.
     */
-   return jay_type(JAY_TYPE_U, MAX2(func->shader->dispatch_width, 16));
+   return MAX2(func->shader->dispatch_width, 16);
+}
+
+static inline enum jay_type
+jay_flag_type(jay_function *func)
+{
+   return jay_type(JAY_TYPE_U, jay_flag_bits(func));
 }
 
 /* Represents an allocated register number with file in the top 3 bits. */
 typedef uint16_t jay_reg;
 
+/**
+ * Represents a contiguous set of registers that may be clobbered for lowering
+ * swaps. We want to vectorize copy/swaps so having more contiguous temporaries
+ * is better than a single one.
+ */
+struct jay_temp {
+   jay_reg reg;
+   uint16_t n;
+} PACKED;
+
+static_assert(sizeof(struct jay_temp) == 4);
+
 /** Represents a set of registers that may be clobbered for lowering swaps */
 struct jay_temp_regs {
-   jay_reg gpr, gpr2, ugpr;
-};
+   struct jay_temp gpr, gpr2, ugpr;
+} PACKED;
 
 /** Optimized dynamic array for storing predecessors/successors */
 struct jay_cfg_edge {
@@ -1192,8 +1410,8 @@ typedef struct jay_block {
    struct u_sparse_bitset live_in;
    struct u_sparse_bitset live_out;
 
-   BITSET_DECLARE(postra_gpr_live_in, JAY_MAX_ACCUMS + JAY_MAX_PHYS_GRF);
-   BITSET_DECLARE(postra_gpr_live_out, JAY_MAX_ACCUMS + JAY_MAX_PHYS_GRF);
+   BITSET_DECLARE(postra_gpr_live_in, JAY_NR_POSTRA_LIVE);
+   BITSET_DECLARE(postra_gpr_live_out, JAY_NR_POSTRA_LIVE);
 
    /* Last-use bit for each non-null index in each source in each instruction in
     * the block, source order, left-to-right.
@@ -1220,8 +1438,21 @@ typedef struct jay_block {
     */
    bool physical_loop_header;
 
+   /**
+    * (Post-RA) Is this the jump target to terminate the thread early?
+    * After an early exit, the lane masking of non-uniform instructions in
+    * this block is unpredictable. See jay_to_binary().
+    */
+   bool eot_halt_target;
+
    /** True if all non-exited lanes execute this block together */
    bool uniform;
+
+   /**
+    * Normalized factor for how many times this block is estimated to execute,
+    * used to weight static cycle count estimates.
+    */
+   float weight;
 
    /* Register demand metadata calculated for scheduling use */
    unsigned demand_max[JAY_NUM_SSA_FILES];
@@ -1238,7 +1469,7 @@ _jay_block_destructor(void *_block)
 }
 
 static inline jay_block *
-jay_new_block(jay_function *f)
+jay_new_block(jay_function *f, float weight)
 {
    jay_block *block = rzalloc(f, jay_block);
    ralloc_set_destructor(block, &_jay_block_destructor);
@@ -1252,6 +1483,7 @@ jay_new_block(jay_function *f)
    list_inithead(&block->instructions);
 
    block->index = f->num_blocks++;
+   block->weight = weight;
    return block;
 }
 
@@ -1259,18 +1491,6 @@ static inline bool
 jay_op_is_control_flow(enum jay_opcode op)
 {
    return op >= JAY_OPCODE_BRD && op <= JAY_OPCODE_HALT;
-}
-
-/**
- * Returns the control flow instruction at the end of a block or NULL.
- */
-static inline jay_inst *
-jay_block_ending_jump(jay_block *block)
-{
-   jay_inst *last = list_is_empty(&block->instructions) ?
-                       NULL :
-                       list_last_entry(&block->instructions, jay_inst, link);
-   return last && jay_op_is_control_flow(last->op) ? last : NULL;
 }
 
 static inline struct util_dynarray *
@@ -1483,15 +1703,6 @@ jay_last_block(jay_function *f)
       return list_last_entry(&f->blocks, jay_block, link);
 }
 
-static inline jay_block *
-jay_last_source_block(jay_function *f)
-{
-   if (list_is_empty(&f->blocks) || list_is_singular(&f->blocks))
-      return NULL;
-   else
-      return list_last_entry(&jay_last_block(f)->link, jay_block, link);
-}
-
 static inline jay_inst *
 jay_last_inst(jay_block *block)
 {
@@ -1499,6 +1710,25 @@ jay_last_inst(jay_block *block)
       return NULL;
    else
       return list_last_entry(&block->instructions, jay_inst, link);
+}
+
+/**
+ * Returns the control flow instruction at the end of a block or NULL.
+ */
+static inline jay_inst *
+jay_block_ending_jump(jay_block *block)
+{
+   jay_inst *last = NULL;
+
+   jay_foreach_inst_in_block_rev(block, I) {
+      if (!jay_op_is_control_flow(I->op)) {
+         break;
+      }
+
+      last = I;
+   }
+
+   return last;
 }
 
 static inline jay_block *
@@ -1573,29 +1803,102 @@ jay_source_last_use_bit(const jay_def *srcs, unsigned src_idx)
    }
 
 /* Used for post-RA tracking ranges of all register files */
-struct jay_range {
-   unsigned base, width;
+struct jay_footprint {
+   unsigned base, width, stride, count;
 };
 
-static inline unsigned
-jay_range_base(jay_shader *shader, enum jay_file file)
+#define jay_foreach_in_footprint(fp, key)                                      \
+   for (unsigned _group = 0; _group < fp.count; ++_group)                      \
+      for (unsigned key = fp.base + (_group * fp.stride);                      \
+           key < fp.base + (_group * fp.stride) + fp.width; ++key)
+
+/* TODO: Optimize these */
+static inline void
+jay_footprint_set(BITSET_WORD *bitset, struct jay_footprint fp)
 {
-   return (file > GPR ? shader->num_regs[GPR] : 0) +
-          (file > UGPR ? shader->num_regs[UGPR] : 0) +
-          (file > FLAG ? shader->num_regs[FLAG] : 0) +
-          (file > ACCUM ? 4 : 0);
+   jay_foreach_in_footprint(fp, key) {
+      BITSET_SET(bitset, key);
+   }
 }
 
-static inline struct jay_range
-jay_def_to_range(jay_function *func, jay_inst *I, jay_def x)
+static inline bool
+jay_footprint_test(BITSET_WORD *bitset, struct jay_footprint fp)
 {
-   struct jay_range r = { 0, 0 };
+   bool x = false;
 
-   if (x.file == GPR || x.file == UGPR || x.file == ACCUM || x.file == FLAG) {
-      r.base = jay_range_base(func->shader, x.file);
-      r.base += (x.file == ACCUM) ? (x.reg / 2) : x.reg;
-      r.width = jay_num_values(x);
+   jay_foreach_in_footprint(fp, key) {
+      x |= BITSET_TEST(bitset, key);
+   }
+
+   return x;
+}
+
+static inline unsigned
+jay_footprint_base(jay_shader *shader, enum jay_file file)
+{
+   return (file > GPR ? (shader->num_regs[GPR] * jay_grf_per_gpr(shader)) : 0) +
+          (file > UGPR ? shader->num_regs[UGPR] : 0) +
+          (file > FLAG ? shader->num_regs[FLAG] : 0) +
+          (file > ACCUM ? 2 * JAY_MAX_ACCUMS : 0) +
+          (file > GATHER ? JAY_MAX_GATHERS : 0);
+}
+
+static inline struct jay_footprint
+jay_def_to_footprint(jay_function *func,
+                     jay_inst *I,
+                     jay_def x,
+                     enum jay_type type)
+{
+   struct jay_footprint r = { 0 };
+
+   if (x.file == GPR ||
+       x.file == UGPR ||
+       x.file == ACCUM ||
+       x.file == FLAG ||
+       x.file == GATHER) {
+      r.base = jay_footprint_base(func->shader, x.file) + x.reg;
+      r.count = 1;
+      r.width = jay_num_regs(x);
+
+      if (x.file == ACCUM && !jay_type_is_any_float(type)) {
+         assert(x.reg == 0 && r.width == 2 && "only acc0 used with integers");
+         r.width = (func->shader->dispatch_width < 32) ? 4 : 2;
+      }
+
+      if (x.file == GPR) {
+         unsigned split = I->simd_split, offs = I->simd_offs;
+
+         /* Cross-lane access needs to wait on the whole subgroup */
+         if (jay_opcode_infos[I->op].shuffle) {
+            split = 0;
+            offs = 0;
+         }
+
+         /* Model the GPR block logically from the perspective of a single lane,
+          * with the entire block duplicated for each modelled SIMD. This could
+          * be optimized later but it's simple and obviously correct.
+          */
+         r.stride = func->shader->num_regs[GPR];
+         r.count = MAX2(jay_grf_per_gpr(func->shader) >> split, 1);
+         r.base += (r.stride * r.count * offs);
+         r.width = jay_num_regs(x);
+      }
    }
 
    return r;
+}
+
+/* Ideally, the compiler output should be deterministic, hashing the block index
+ * is a decent way to choose a randomized starting point.
+ */
+static inline unsigned
+hash_block_index(const jay_block *block)
+{
+   unsigned index = block->index;
+   index ^= index >> 16;
+   index *= 0x85ebca6b;
+   index ^= index >> 13;
+   index *= 0xc2b2ae35;
+   index ^= index >> 16;
+   return index;
 }

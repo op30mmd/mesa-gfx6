@@ -81,7 +81,8 @@ blorp_emit_reloc(struct blorp_batch *batch,
       .offset = address.offset,
    };
    anv_cmd_buffer_add_reloc_bo(cmd_buffer, anv_addr.bo);
-   return anv_address_physical(anv_address_add(anv_addr, delta));
+   return anv_address_physical(cmd_buffer->device->info,
+                               anv_address_add(anv_addr, delta));
 }
 
 static void
@@ -440,7 +441,7 @@ blorp_exec_on_render(struct blorp_batch *batch,
       BITSET_SET(hw_state->emit_dirty, ANV_GFX_STATE_MESH_CONTROL);
       BITSET_SET(hw_state->emit_dirty, ANV_GFX_STATE_TASK_CONTROL);
    }
-   if (params->fs_prog_data) {
+   if (params->fs_info) {
       BITSET_SET(hw_state->emit_dirty, ANV_GFX_STATE_CC_STATE);
       BITSET_SET(hw_state->emit_dirty, ANV_GFX_STATE_PS_BLEND);
    }
@@ -448,13 +449,17 @@ blorp_exec_on_render(struct blorp_batch *batch,
    /* Add the flagged instructions as emitted */
    BITSET_OR(hw_state->emitted, hw_state->emitted, hw_state->emit_dirty);
 
-   anv_cmd_dirty_mask_t dirty = ~(ANV_CMD_DIRTY_INDEX_BUFFER |
-                                  ANV_CMD_DIRTY_XFB_ENABLE |
-                                  ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE |
-                                  ANV_CMD_DIRTY_INDEX_TYPE);
+   const uint32_t vb_dirty = BITFIELD_BIT(0) | BITFIELD_BIT(1);
+   const anv_cmd_dirty_mask_t dirty = ~(ANV_CMD_DIRTY_INDEX_BUFFER |
+                                        ANV_CMD_DIRTY_XFB_ENABLE |
+                                        ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE |
+                                        ANV_CMD_DIRTY_INDEX_TYPE |
+                                        ANV_CMD_DIRTY_INDIRECT_DATA_STRIDE);
 
-   cmd_buffer->state.gfx.vb_dirty = ~0;
-   cmd_buffer->state.gfx.dirty |= dirty;
+   cmd_buffer->state.gfx.vb_dirty |= vb_dirty;
+   cmd_buffer->state.gfx.vb_emitted |= vb_dirty;
+   anv_cmd_buffer_dirty_gfx(cmd_buffer, dirty, "blorp");
+   cmd_buffer->state.gfx.emitted |= dirty;
    if (blorp_uses_bti_rt_writes(batch, params))
       cmd_buffer->state.descriptors_pointers_dirty |= VK_SHADER_STAGE_ALL_GRAPHICS;
    cmd_buffer->state.push_constants_dirty |= VK_SHADER_STAGE_ALL_GRAPHICS;
@@ -549,7 +554,8 @@ get_color_aux_op(const struct blorp_params *params)
    case BLORP_OP_LINEAR_SURFACE_CLEAR:
    case BLORP_OP_SLOW_COLOR_CLEAR:
    case BLORP_OP_BLIT:
-   case BLORP_OP_COPY:
+   case BLORP_OP_BLIT_COPY:
+   case BLORP_OP_MEM_COPY:
    case BLORP_OP_COPY_INDIRECT:
    case BLORP_OP_COPY_IMAGE_INDIRECT:
       assert(params->fast_clear_op == ISL_AUX_OP_NONE);

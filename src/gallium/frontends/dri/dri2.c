@@ -59,18 +59,6 @@
 
 #include "drm-uapi/drm_fourcc.h"
 
-struct dri2_buffer
-{
-   __DRIbuffer base;
-   struct pipe_resource *resource;
-};
-
-static inline struct dri2_buffer *
-dri2_buffer(__DRIbuffer * driBufferPriv)
-{
-   return (struct dri2_buffer *) driBufferPriv;
-}
-
 /**
  * Invalidate the drawable.
  *
@@ -102,11 +90,6 @@ dri_invalidate_drawable(struct dri_drawable *drawable)
    p_atomic_inc(&drawable->base.stamp);
 }
 
-bool
-dri_image_drawable_get_buffers(struct dri_drawable *drawable,
-                               struct __DRIimageList *images,
-                               const enum st_attachment_type *statts,
-                               unsigned statts_count);
 bool
 dri_image_drawable_get_buffers(struct dri_drawable *drawable,
                                struct __DRIimageList *images,
@@ -154,21 +137,12 @@ dri_image_drawable_get_buffers(struct dri_drawable *drawable,
     *    st_api_make_current
     *    st_manager_validate_framebuffers (part of st_validate_state)
     */
-   return drawable->screen->image.loader->getBuffers(
+   return drawable->screen->loader.image->getBuffers(
                                           drawable,
                                           color_format,
                                           (uint32_t *)&drawable->base.stamp,
                                           drawable->loaderPrivate, buffer_mask,
                                           images);
-}
-
-static void
-dri2_release_buffer(__DRIbuffer *bPriv)
-{
-   struct dri2_buffer *buffer = dri2_buffer(bPriv);
-
-   pipe_resource_reference(&buffer->resource, NULL);
-   FREE(buffer);
 }
 
 void
@@ -183,7 +157,7 @@ dri2_set_in_fence_fd(struct dri_image *img, int fd)
  * Backend functions for pipe_frontend_drawable.
  */
 
-static void
+void
 dri2_allocate_textures(struct dri_context *ctx,
                        struct dri_drawable *drawable,
                        const enum st_attachment_type *statts,
@@ -193,7 +167,7 @@ dri2_allocate_textures(struct dri_context *ctx,
    struct pipe_resource templ;
    bool alloc_depthstencil = false;
    unsigned i, j;
-   const __DRIimageLoaderExtension *image = screen->image.loader;
+   const __DRIimageLoaderExtension *image = screen->loader.image;
    /* Image specific variables */
    struct __DRIimageList images;
 
@@ -262,45 +236,7 @@ dri2_allocate_textures(struct dri_context *ctx,
    templ.depth0 = 1;
    templ.array_size = 1;
 
-   if (images.image_mask & __DRI_IMAGE_BUFFER_FRONT) {
-      struct pipe_resource **buf =
-         &drawable->textures[ST_ATTACHMENT_FRONT_LEFT];
-      struct pipe_resource *texture = images.front->texture;
-
-      drawable->w = texture->width0;
-      drawable->h = texture->height0;
-
-      pipe_resource_reference(buf, texture);
-      dri_image_fence_sync(ctx, images.front);
-   }
-
-   if (images.image_mask & __DRI_IMAGE_BUFFER_BACK) {
-      struct pipe_resource **buf =
-         &drawable->textures[ST_ATTACHMENT_BACK_LEFT];
-      struct pipe_resource *texture = images.back->texture;
-
-      drawable->w = texture->width0;
-      drawable->h = texture->height0;
-
-      pipe_resource_reference(buf, texture);
-      dri_image_fence_sync(ctx, images.back);
-   }
-
-   if (images.image_mask & __DRI_IMAGE_BUFFER_SHARED) {
-      struct pipe_resource **buf =
-         &drawable->textures[ST_ATTACHMENT_BACK_LEFT];
-      struct pipe_resource *texture = images.back->texture;
-
-      drawable->w = texture->width0;
-      drawable->h = texture->height0;
-
-      pipe_resource_reference(buf, texture);
-      dri_image_fence_sync(ctx, images.back);
-
-      ctx->is_shared_buffer_bound = true;
-   } else {
-      ctx->is_shared_buffer_bound = false;
-   }
+   ctx->is_shared_buffer_bound = dri_drawable_bind_images(ctx, drawable, &images);
 
    /* Note: if there is both a back and a front buffer,
     * then they have the same size.
@@ -355,14 +291,14 @@ dri2_allocate_textures(struct dri_context *ctx,
    }
 }
 
-static bool
+bool
 dri2_flush_frontbuffer(struct dri_context *ctx,
                        struct dri_drawable *drawable,
                        enum st_attachment_type statt)
 {
-   const __DRIimageLoaderExtension *image = drawable->screen->image.loader;
+   const __DRIimageLoaderExtension *image = drawable->screen->loader.image;
    const __DRImutableRenderBufferLoaderExtension *shared_buffer_loader =
-      drawable->screen->mutableRenderBuffer.loader;
+      drawable->screen->loader.mutable_render_buffer;
    struct pipe_context *pipe = ctx->st->pipe;
    struct pipe_fence_handle *fence = NULL;
    int fence_fd = -1;
@@ -417,23 +353,15 @@ dri2_flush_frontbuffer(struct dri_context *ctx,
 /**
  * The struct dri_drawable flush_swapbuffers callback
  */
-static void
+void
 dri2_flush_swapbuffers(struct dri_context *ctx,
                        struct dri_drawable *drawable)
 {
-   const __DRIimageLoaderExtension *image = drawable->screen->image.loader;
+   const __DRIimageLoaderExtension *image = drawable->screen->loader.image;
 
    if (image && image->flushSwapBuffers) {
       image->flushSwapBuffers(drawable, drawable->loaderPrivate);
    }
-}
-
-static void
-dri2_update_tex_buffer(struct dri_drawable *drawable,
-                       struct dri_context *ctx,
-                       struct pipe_resource *res)
-{
-   /* no-op */
 }
 
 static const struct dri2_format_mapping r8_b8_g8_mapping = {
@@ -528,6 +456,15 @@ static const struct dri2_format_mapping r10g10_r10b10_mapping = {
    PIPE_FORMAT_X6R10X6G10_X6R10X6B10_422_UNORM, 2,
    { { 0, 0, 0, __DRI_IMAGE_FORMAT_GR1616 },
      { 0, 1, 0, __DRI_IMAGE_FORMAT_ABGR16161616 } }
+};
+
+static const struct dri2_format_mapping x6r10_x6g10x6b10_mapping = {
+   DRM_FORMAT_P010,
+   __DRI_IMAGE_FORMAT_NONE,
+   PIPE_FORMAT_X6R10_X6G10X6B10_420_UNORM,
+   2,
+   { { 0, 0, 0, __DRI_IMAGE_FORMAT_R16 },
+     { 1, 1, 1, __DRI_IMAGE_FORMAT_GR1616 } }
 };
 
 static const struct dri2_format_mapping r10_g10b10_mapping = {
@@ -639,6 +576,7 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                               int width, int height, const struct dri2_format_mapping *map,
                               int num_handles, struct winsys_handle *whandle,
                               unsigned bind,
+                              unsigned *error,
                               void *loaderPrivate)
 {
    struct pipe_screen *pscreen = screen->base.screen;
@@ -665,6 +603,9 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r8_g8b8_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R8_G8B8_420_UNORM,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
 
    /* For NV21, see if we have support for sampling r8_b8g8 */
@@ -673,6 +614,9 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r8_b8g8_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R8_B8G8_420_UNORM,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
 
    /* For NV16, see if we have support for sampling r8_g8b8 */
@@ -681,6 +625,9 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r8_g8b8_mapping_422;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R8_G8B8_422_UNORM,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
 
    /* For NV15, see if we have support for sampling r10_g10b10 */
@@ -689,12 +636,26 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r10_g10b10_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R10_G10B10_420_UNORM,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
 
    if (!tex_usage && map->pipe_format == PIPE_FORMAT_NV20 &&
        format_and_modifier_supported(pscreen, PIPE_FORMAT_R10_G10B10_422_UNORM,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r10_g10b10_mapping_422;
+      tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R10_G10B10_422_UNORM,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
+   }
+
+   /* For P010, see if we have support for sampling x6r10_x6g10x6b10 */
+   if (!tex_usage && map->pipe_format == PIPE_FORMAT_P010 &&
+       format_and_modifier_supported(pscreen, PIPE_FORMAT_X6R10_X6G10X6B10_420_UNORM,
+                                     screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
+      map = &x6r10_x6g10x6b10_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
    }
 
@@ -704,12 +665,18 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r8g8b8_420_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R8G8B8_420_UNORM_PACKED,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
    if (!tex_usage && map->pipe_format == PIPE_FORMAT_Y10U10V10_420_UNORM_PACKED &&
        format_and_modifier_supported(pscreen, PIPE_FORMAT_R10G10B10_420_UNORM_PACKED,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r10g10b10_420_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R10G10B10_420_UNORM_PACKED,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
 
    /* For YV12 and I420, see if we have support for sampling r8_b8_g8 or r8_g8_b8 */
@@ -719,11 +686,17 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                                         screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
          map = &r8_g8_b8_mapping;
          tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+         if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R8_G8_B8_420_UNORM,
+                                           screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+            tex_usage |= PIPE_BIND_RENDER_TARGET;
       } else if (map->dri_fourcc == DRM_FORMAT_YVU420 &&
           format_and_modifier_supported(pscreen, PIPE_FORMAT_R8_B8_G8_420_UNORM,
                                         screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
          map = &r8_b8_g8_mapping;
          tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+         if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R8_B8_G8_420_UNORM,
+                                           screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+            tex_usage |= PIPE_BIND_RENDER_TARGET;
       }
    }
 
@@ -735,6 +708,9 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r8g8_r8b8_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R8G8_R8B8_UNORM,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
 
    if (!tex_usage && map->pipe_format == PIPE_FORMAT_YVYU &&
@@ -742,6 +718,9 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r8b8_r8g8_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R8B8_R8G8_UNORM,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
 
    if (!tex_usage && map->pipe_format == PIPE_FORMAT_UYVY &&
@@ -749,6 +728,9 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &g8r8_b8r8_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_G8R8_B8R8_UNORM,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
 
    if (!tex_usage && map->pipe_format == PIPE_FORMAT_VYUY &&
@@ -756,18 +738,27 @@ dri_create_image_from_winsys(struct dri_screen *screen,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &b8r8_g8r8_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_B8R8_G8R8_UNORM,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
    if (!tex_usage && map->pipe_format == PIPE_FORMAT_Y210 &&
        format_and_modifier_supported(pscreen, PIPE_FORMAT_X6R10X6G10_X6R10X6B10_422_UNORM,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r10g10_r10b10_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_X6R10X6G10_X6R10X6B10_422_UNORM,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
    if (!tex_usage && map->pipe_format == PIPE_FORMAT_Y216 &&
        format_and_modifier_supported(pscreen, PIPE_FORMAT_R16G16_R16B16_422_UNORM,
                                      screen->target, 0, 0, PIPE_BIND_SAMPLER_VIEW, modifier)) {
       map = &r16g16_r16b16_mapping;
       tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+      if (format_and_modifier_supported(pscreen, PIPE_FORMAT_R16G16_R16B16_422_UNORM,
+                                        screen->target, 0, 0, PIPE_BIND_RENDER_TARGET, modifier))
+         tex_usage |= PIPE_BIND_RENDER_TARGET;
    }
 
    if (!tex_usage && util_format_is_yuv(map->pipe_format)) {
@@ -782,12 +773,16 @@ dri_create_image_from_winsys(struct dri_screen *screen,
          tex_usage |= PIPE_BIND_SAMPLER_VIEW;
    }
 
-   if (!tex_usage)
+   if (!tex_usage) {
+      *error = __DRI_IMAGE_ERROR_BAD_MATCH;
       return NULL;
+   }
 
    img = CALLOC_STRUCT(dri_image);
-   if (!img)
+   if (!img) {
+      *error = __DRI_IMAGE_ERROR_BAD_ALLOC;
       return NULL;
+   }
 
    unsigned handle_usage = 0;
 
@@ -812,6 +807,7 @@ dri_create_image_from_winsys(struct dri_screen *screen,
       if (!tex) {
          pipe_resource_reference(&img->texture, NULL);
          FREE(img);
+         *error = __DRI_IMAGE_ERROR_BAD_ALLOC;
          return NULL;
       }
 
@@ -822,8 +818,8 @@ dri_create_image_from_winsys(struct dri_screen *screen,
       struct pipe_resource *tex;
 
       templ.next = img->texture;
-      templ.width0 = width >> map->planes[i].width_shift;
-      templ.height0 = height >> map->planes[i].height_shift;
+      templ.width0 = DIV_ROUND_UP(width, 1 << map->planes[i].width_shift);
+      templ.height0 = DIV_ROUND_UP(height, 1 << map->planes[i].height_shift);
       if (use_lowered)
          templ.format = map->planes[i].dri_format;
       else
@@ -836,6 +832,7 @@ dri_create_image_from_winsys(struct dri_screen *screen,
       if (!tex) {
          pipe_resource_reference(&img->texture, NULL);
          FREE(img);
+         *error = __DRI_IMAGE_ERROR_BAD_ALLOC;
          return NULL;
       }
 
@@ -848,6 +845,7 @@ dri_create_image_from_winsys(struct dri_screen *screen,
          pipe_resource_reference(&img->texture, NULL);
          pipe_resource_reference(&tex, NULL);
          FREE(img);
+         *error = __DRI_IMAGE_ERROR_BAD_ACCESS;
          return NULL;
       }
 
@@ -908,11 +906,31 @@ dri_create_image(struct dri_screen *screen,
    struct pipe_screen *pscreen = screen->base.screen;
    struct dri_image *img;
    struct pipe_resource templ;
+   enum pipe_format pipe_format;
    unsigned tex_usage = 0;
    unsigned count = _count;
 
    if (!map)
       return NULL;
+
+   if (modifiers && count > 0) {
+      bool has_valid_modifier = false;
+
+      /* It's acceptable to create an image with INVALID modifier in the list,
+       * but it cannot be on the only modifier (since it will certainly fail
+       * later). While we could easily catch this after modifier creation, doing
+       * the check here is a convenient debug check likely pointing at whatever
+       * interface the client is using to build its modifier list.
+       */
+      for (unsigned i = 0; i < count; i++) {
+         if (modifiers[i] != DRM_FORMAT_MOD_INVALID) {
+            has_valid_modifier = true;
+            break;
+         }
+      }
+      if (!has_valid_modifier)
+         return NULL;
+   }
 
    if (!pscreen->resource_create_with_modifiers && count > 0)
       return NULL;
@@ -921,14 +939,7 @@ dri_create_image(struct dri_screen *screen,
        height > pscreen->caps.max_texture_2d_size)
       return NULL;
 
-   if (pscreen->is_format_supported(pscreen, map->pipe_format, screen->target,
-                                    0, 0, PIPE_BIND_RENDER_TARGET))
-      tex_usage |= PIPE_BIND_RENDER_TARGET;
-   if (pscreen->is_format_supported(pscreen, map->pipe_format, screen->target, 0, 0,
-                                    PIPE_BIND_SAMPLER_VIEW) ||
-       pscreen->is_format_supported(pscreen, map->pipe_format, screen->target, 0, 0,
-                                    PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SAMPLER_VIEW_SUBOPTIMAL))
-      tex_usage |= PIPE_BIND_SAMPLER_VIEW;
+   pipe_format = dri2_get_create_format(screen, map->pipe_format, &tex_usage);
 
    if (!tex_usage)
       return NULL;
@@ -955,7 +966,7 @@ dri_create_image(struct dri_screen *screen,
 
    memset(&templ, 0, sizeof(templ));
    templ.bind = tex_usage;
-   templ.format = map->pipe_format;
+   templ.format = pipe_format;
    templ.target = PIPE_TEXTURE_2D;
    templ.last_level = 0;
    templ.width0 = width;
@@ -981,7 +992,7 @@ dri_create_image(struct dri_screen *screen,
    img->level = 0;
    img->layer = 0;
    img->dri_format = format;
-   img->dri_fourcc = map->dri_fourcc;
+   img->dri_fourcc = dri2_get_image_fourcc(screen, map, pipe_format);
    img->use = use;
    img->in_fence_fd = -1;
 
@@ -1010,7 +1021,8 @@ dri2_query_image_common(struct dri_image *image, int attrib, int *value)
          if (!map)
             return false;
 
-         *value = map->dri_fourcc;
+         *value = dri2_get_image_fourcc(image->screen, map,
+                                        image->texture->format);
       }
       return true;
    case __DRI_IMAGE_ATTRIB_COMPRESSION_RATE:
@@ -1293,6 +1305,27 @@ dri2_from_planar(struct dri_image *image, int plane, void *loaderPrivate)
    return img;
 }
 
+/**
+ * Whether dri_create_image() can allocate an image of \p fourcc.
+ *
+ * This is stricter than dri_query_dma_buf_modifiers(), which also reports
+ * YUV formats that can only be imported (and sampled through per-plane
+ * lowering) but not allocated as a single native resource.
+ */
+bool
+dri_query_image_create_supported(struct dri_screen *screen, int fourcc)
+{
+   const struct dri2_format_mapping *map = dri2_get_mapping_by_fourcc(fourcc);
+   unsigned tex_usage;
+
+   if (!map)
+      return false;
+
+   dri2_get_create_format(screen, map->pipe_format, &tex_usage);
+
+   return tex_usage != 0;
+}
+
 bool
 dri_query_dma_buf_modifiers(struct dri_screen *screen, int fourcc, int max,
                              uint64_t *modifiers, unsigned int *external_only,
@@ -1369,7 +1402,9 @@ dri2_from_dma_bufs(struct dri_screen *screen,
                     void *loaderPrivate)
 {
    struct dri_image *img;
-   const struct dri2_format_mapping *map = dri2_get_mapping_by_fourcc(fourcc);
+   struct dri2_format_mapping import_map;
+   const struct dri2_format_mapping *map =
+      dri2_get_import_mapping(screen, fourcc, &import_map);
 
    if (!screen->dmabuf_import) {
       if (error)
@@ -1389,8 +1424,9 @@ dri2_from_dma_bufs(struct dri_screen *screen,
    if (dri_flags & __DRI_IMAGE_PRIME_LINEAR_BUFFER)
       flags |= PIPE_BIND_PRIME_BLIT_DST;
 
-   const int expected_num_fds = dri2_get_modifier_num_planes(screen, modifier, fourcc);
-   if (!map || expected_num_fds == 0) {
+   const int expected_num_fds =
+      map ? dri2_get_modifier_num_planes(screen, modifier, map->dri_fourcc) : 0;
+   if (expected_num_fds == 0) {
       err = __DRI_IMAGE_ERROR_BAD_MATCH;
       goto exit;
    }
@@ -1420,11 +1456,10 @@ dri2_from_dma_bufs(struct dri_screen *screen,
 
    img = dri_create_image_from_winsys(screen, width, height, map,
                                        num_fds, whandles, flags,
+                                       &err,
                                        loaderPrivate);
-   if (img == NULL) {
-      err = __DRI_IMAGE_ERROR_BAD_ALLOC;
+   if (img == NULL)
       goto exit;
-   }
 
    img->dri_fourcc = fourcc;
    img->dri_format = map->dri_format;
@@ -1682,19 +1717,6 @@ dri_set_blob_cache_funcs(struct dri_screen *screen, __DRIblobCacheSet set,
       return;
 
    disk_cache_set_callbacks(cache, set, get);
-}
-
-/*
- * Backend function init_screen.
- */
-
-void
-dri2_init_drawable(struct dri_drawable *drawable, bool isPixmap, int alphaBits)
-{
-   drawable->allocate_textures = dri2_allocate_textures;
-   drawable->flush_frontbuffer = dri2_flush_frontbuffer;
-   drawable->update_tex_buffer = dri2_update_tex_buffer;
-   drawable->flush_swapbuffers = dri2_flush_swapbuffers;
 }
 
 /**

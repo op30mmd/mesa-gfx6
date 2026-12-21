@@ -12,6 +12,7 @@
 #include "radv_query.h"
 #include "radv_tracepoints.h"
 
+#include "vk_command_pool.h"
 #include "vk_common_entrypoints.h"
 
 #include "util/perf/u_trace.h"
@@ -80,20 +81,16 @@ radv_utrace_write_timestamp(struct u_trace *ut, void *cs, void *timestamps, uint
    uint64_t va = radv_buffer_get_va(bo->bo) + offset_B;
 
    if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
-      radeon_check_space(device->ws, cmd_buffer->cs->b, 3);
-      ac_emit_sdma_write_timestamp(cmd_buffer->cs->b, va);
+      radv_sdma_write_timestamp(device, cmd_buffer->cs, 1, va, 0);
 
       cmd_buffer->utrace.last_cdw = cmd_buffer->cs->b->cdw;
 
       return true;
    }
 
-   bool suspend_cond_render = !cmd_buffer->state.cond_render.suspended;
-   if (suspend_cond_render)
-      radv_suspend_conditional_rendering(cmd_buffer);
+   radv_suspend_conditional_rendering(cmd_buffer);
 
-   cmd_buffer->state.flush_bits |=
-      AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS;
+   cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS;
 
    radv_emit_cache_flush(cmd_buffer, false);
 
@@ -102,8 +99,7 @@ radv_utrace_write_timestamp(struct u_trace *ut, void *cs, void *timestamps, uint
    radv_write_timestamp(cmd_buffer, va, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
    assert(cmd_buffer->cs->b->cdw <= cdw_max);
 
-   if (suspend_cond_render)
-      radv_resume_conditional_rendering(cmd_buffer);
+   radv_resume_conditional_rendering(cmd_buffer);
 
    cmd_buffer->utrace.last_cdw = cmd_buffer->cs->b->cdw;
 
@@ -208,8 +204,15 @@ radv_utrace_copy_buffer(struct u_trace_context *utctx, void *cmdstream, void *_s
 
    radv_meta_begin(cmd_buffer);
 
-   radv_copy_memory(cmd_buffer, radv_buffer_get_va(src->bo) + src_offset, radv_buffer_get_va(dst->bo) + dst_offset,
-                    size_B, radv_get_copy_flags_from_bo(src->bo), radv_get_copy_flags_from_bo(dst->bo));
+   const uint64_t src_va = radv_buffer_get_va(src->bo) + src_offset;
+   const uint64_t dst_va = radv_buffer_get_va(dst->bo) + dst_offset;
+
+   if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+      radv_sdma_copy_memory(device, cmd_buffer->cs, src_va, dst_va, size_B);
+   } else {
+      radv_copy_memory(cmd_buffer, src_va, dst_va, size_B, radv_get_copy_flags_from_bo(src->bo),
+                       radv_get_copy_flags_from_bo(dst->bo));
+   }
 
    radv_meta_end(cmd_buffer);
 }

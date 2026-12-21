@@ -32,6 +32,7 @@ _isel_err(isel_context* ctx, const char* file, unsigned line, const nir_instr* i
 
    _aco_err(ctx->program, file, line, out);
    free(out);
+   abort();
 }
 
 void
@@ -184,29 +185,31 @@ emit_split_vector(isel_context* ctx, Temp vec_src, unsigned num_components)
  * come from the original vector. The other elements are undefined. */
 void
 expand_vector(isel_context* ctx, Temp vec_src, Temp dst, unsigned num_components, unsigned mask,
-              bool zero_padding)
+              bool zero_padding, bool unpacked_d16)
 {
    assert(vec_src.type() == RegType::vgpr);
    Builder bld(ctx->program, ctx->block);
 
    if (dst.type() == RegType::sgpr && num_components > dst.size()) {
       Temp tmp_dst = bld.tmp(RegClass::get(RegType::vgpr, 2 * num_components));
-      expand_vector(ctx, vec_src, tmp_dst, num_components, mask, zero_padding);
+      expand_vector(ctx, vec_src, tmp_dst, num_components, mask, zero_padding, unpacked_d16);
       bld.pseudo(aco_opcode::p_as_uniform, Definition(dst), tmp_dst);
       ctx->allocated_vec[dst.id()] = ctx->allocated_vec[tmp_dst.id()];
       return;
    }
 
-   emit_split_vector(ctx, vec_src, util_bitcount(mask));
+   emit_split_vector(ctx, vec_src, util_bitcount(mask) * (unpacked_d16 ? 2 : 1));
 
    if (vec_src == dst)
       return;
 
    if (num_components == 1) {
-      if (dst.type() == RegType::sgpr)
+      if (dst.type() == RegType::sgpr) {
          bld.pseudo(aco_opcode::p_as_uniform, Definition(dst), vec_src);
-      else
+      } else {
+         vec_src = emit_extract_vector(ctx, vec_src, 0, dst.regClass());
          bld.copy(Definition(dst), vec_src);
+      }
       return;
    }
 
@@ -226,7 +229,7 @@ expand_vector(isel_context* ctx, Temp vec_src, Temp dst, unsigned num_components
    unsigned k = 0;
    for (unsigned i = 0; i < num_components; i++) {
       if (mask & (1 << i)) {
-         Temp src = emit_extract_vector(ctx, vec_src, k++, src_rc);
+         Temp src = emit_extract_vector(ctx, vec_src, k++ * (unpacked_d16 ? 2 : 1), src_rc);
          if (dst.type() == RegType::sgpr)
             src = bld.as_uniform(src);
          vec->operands[i] = Operand(src);
@@ -711,14 +714,13 @@ void
 build_end_with_regs(isel_context* ctx, std::vector<Operand>& regs)
 {
    aco_ptr<Instruction> end{
-      create_instruction(aco_opcode::p_end_with_regs, Format::PSEUDO, regs.size(), 0)};
+      create_instruction(aco_opcode::p_end_with_regs, Format::PSEUDO, 1 + regs.size(), 0)};
 
+   end->operands[0] = Operand(ctx->program->lane_mask);
    for (unsigned i = 0; i < regs.size(); i++)
-      end->operands[i] = regs[i];
+      end->operands[1 + i] = regs[i];
 
    ctx->block->instructions.emplace_back(std::move(end));
-
-   ctx->block->kind |= block_kind_end_with_regs;
 }
 
 Instruction*
@@ -820,6 +822,11 @@ add_startpgm(struct isel_context* ctx, bool is_callee)
 static void
 cleanup_cfg(Program* program)
 {
+   for (const Block& block : program->blocks) {
+      assert(block.linear_succs.empty());
+      assert(block.logical_succs.empty());
+   }
+
    /* create linear_succs/logical_succs */
    for (Block& BB : program->blocks) {
       for (unsigned idx : BB.linear_preds)
@@ -849,11 +856,12 @@ finish_program(isel_context* ctx)
       /* Delay transistion to Exact to help optimizations and scheduling */
       while (it != instrs->end()) {
          aco_ptr<Instruction>& instr = *it;
-         /* End WQM before: */
+         /* End WQM before or combine: */
          if (instr->isDS() || instr->isEXP() ||
              instr->opcode == aco_opcode::p_dual_src_export_gfx11 ||
              instr->opcode == aco_opcode::p_jump_to_epilog ||
-             instr->opcode == aco_opcode::p_logical_start)
+             instr->opcode == aco_opcode::p_logical_start ||
+             instr->opcode == aco_opcode::p_end_with_regs)
             break;
 
          ++it;
@@ -861,14 +869,16 @@ finish_program(isel_context* ctx)
          /* End WQM after: */
          if (instr->opcode == aco_opcode::p_logical_end ||
              instr->opcode == aco_opcode::p_discard_if ||
-             instr->opcode == aco_opcode::p_demote_to_helper ||
-             instr->opcode == aco_opcode::p_end_with_regs)
+             instr->opcode == aco_opcode::p_demote_to_helper)
             break;
       }
 
-      Builder bld(ctx->program);
-      bld.reset(instrs, it);
-      bld.pseudo(aco_opcode::p_end_wqm);
+      if (it == instrs->end() ? instrs->back()->opcode != aco_opcode::p_end_with_regs
+                              : (*it)->opcode != aco_opcode::p_end_with_regs) {
+         Builder bld(ctx->program);
+         bld.reset(instrs, it);
+         bld.pseudo(aco_opcode::p_end_wqm);
+      }
    }
 }
 
@@ -902,7 +912,7 @@ struct param_assignment_info {
 };
 
 std::optional<PhysReg>
-find_reg(BITSET_WORD* regs, RegClass rc, const BITSET_WORD* avoid)
+find_reg(const bitset<512>& regs, RegClass rc, const bitset<512>* avoid)
 {
    uint16_t start = 0;
    uint16_t size = 128;
@@ -913,7 +923,7 @@ find_reg(BITSET_WORD* regs, RegClass rc, const BITSET_WORD* avoid)
 
    uint16_t contiguous_size = 0;
    for (uint16_t i = 0; i < size; ++i) {
-      if (!BITSET_TEST(regs, start + i) || (avoid && BITSET_TEST(avoid, start + i))) {
+      if (!regs[start + i] || (avoid && (*avoid)[start + i])) {
          contiguous_size = 0;
          continue;
       }
@@ -928,7 +938,7 @@ param_hint_avoid(param_assignment_hints& hints, const parameter_info& param_info
 {
    if (!param_info.is_reg)
       return;
-   BITSET_SET_COUNT(hints.registers_to_avoid, param_info.def.physReg(), param_info.def.size());
+   hints.registers_to_avoid.set_count(param_info.def.physReg(), param_info.def.size());
 }
 
 void
@@ -983,18 +993,17 @@ get_ahit_isec_param_hints(const struct callee_info& traversal_info, bool uses_de
 
 void
 find_param_regs(Program* program, const ABI& abi, callee_info& info,
-                std::vector<struct param_assignment_info>& params,
-                const BITSET_DECLARE(regs_to_avoid, 512), RegisterDemand reg_limit)
+                std::vector<struct param_assignment_info>& params, const bitset<512>& regs_to_avoid,
+                RegisterDemand reg_limit)
 {
    unsigned scratch_param_bytes = 0;
    RegisterDemand param_demand = RegisterDemand();
 
-   BITSET_DECLARE(preserved_regs, 512);
-   BITSET_DECLARE(clobbered_regs, 512);
+   bitset<512> preserved_regs;
    abi.preservedRegisters(preserved_regs, reg_limit);
-   BITSET_COPY(clobbered_regs, preserved_regs);
-   BITSET_NOT(clobbered_regs);
-   bool has_preserved_regs = !BITSET_IS_EMPTY(preserved_regs);
+   bitset<512> clobbered_regs = preserved_regs;
+   clobbered_regs.flip();
+   bool has_preserved_regs = !preserved_regs.is_empty();
 
    std::stable_sort(params.begin(), params.end(),
                     [](const param_assignment_info& first, const param_assignment_info& second)
@@ -1022,11 +1031,8 @@ find_param_regs(Program* program, const ABI& abi, callee_info& info,
       RegClass rc = params.back().rc;
       bool discardable = params.back().dst_info->discardable || params.back().is_return_param;
 
-      BITSET_WORD* regs;
-      if (has_preserved_regs && !discardable)
-         regs = preserved_regs;
-      else
-         regs = clobbered_regs;
+      const bool use_clobbered = discardable || !has_preserved_regs;
+      bitset<512>& regs = use_clobbered ? clobbered_regs : preserved_regs;
 
       std::optional<PhysReg> next_reg;
 
@@ -1036,7 +1042,7 @@ find_param_regs(Program* program, const ABI& abi, callee_info& info,
             const Definition& def = params.back().affinity->def;
             for (auto reg = def.physReg(); reg < def.physReg().advance(def.bytes());
                  reg = reg.advance(4)) {
-               if (!BITSET_TEST(regs, reg)) {
+               if (!regs[reg]) {
                   use_affinity = false;
                   break;
                }
@@ -1050,7 +1056,7 @@ find_param_regs(Program* program, const ABI& abi, callee_info& info,
       }
 
       if (!next_reg)
-         next_reg = find_reg(regs, rc, regs_to_avoid);
+         next_reg = find_reg(regs, rc, &regs_to_avoid);
       if (!next_reg)
          next_reg = find_reg(regs, rc, NULL);
 
@@ -1072,7 +1078,7 @@ find_param_regs(Program* program, const ABI& abi, callee_info& info,
              * TODO: we could probably try finding a new register, but then we'd need to reevaluate
              * alignment etc...
              */
-            if (!BITSET_TEST(regs, next_reg->advance(i * 4).reg())) {
+            if (!regs[next_reg->advance(i * 4).reg()]) {
                next_reg = {};
                break;
             }
@@ -1088,10 +1094,10 @@ find_param_regs(Program* program, const ABI& abi, callee_info& info,
 
             param_demand += Temp(0, it2->rc);
 
-            it2->dst_info->needs_explicit_preservation = regs == clobbered_regs;
+            it2->dst_info->needs_explicit_preservation = use_clobbered;
             it2->dst_info->def.setPrecolored(*next_reg);
             for (unsigned i = 0; i < it2->rc.size(); ++i)
-               BITSET_CLEAR(regs, next_reg->reg() + i);
+               regs[next_reg->reg() + i] = false;
             if (!it2->is_system_param) {
                ++info.reg_param_count;
                if (discardable)
@@ -1104,10 +1110,10 @@ find_param_regs(Program* program, const ABI& abi, callee_info& info,
             next_reg = next_reg->advance(required_padding * 4);
       }
       if (next_reg) {
-         params.back().dst_info->needs_explicit_preservation = regs == clobbered_regs;
+         params.back().dst_info->needs_explicit_preservation = use_clobbered;
          param_demand += Temp(0, params.back().rc);
          params.back().dst_info->def.setPrecolored(*next_reg);
-         BITSET_CLEAR_COUNT(regs, next_reg->reg(), params.back().rc.size());
+         regs.clear_count(next_reg->reg(), params.back().rc.size());
          if (!params.back().is_system_param) {
             ++info.reg_param_count;
             if (discardable)

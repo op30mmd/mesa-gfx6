@@ -119,7 +119,7 @@ impl<'a> ShaderFromNir<'a> {
     fn new(
         model: &'a dyn Model,
         nir: &'a nir_shader,
-        inputs: &pan_compile_inputs,
+        stage: ShaderStage,
     ) -> Self {
         let fc = nir.info.float_controls_execution_mode;
         let rtz_fp16 = (fc & FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16) != 0;
@@ -136,7 +136,7 @@ impl<'a> ShaderFromNir<'a> {
             ftz_fp32,
             info: ShaderInfo {
                 tls_size: nir.scratch_size,
-                is_blend: inputs.is_blend,
+                stage,
                 ..ShaderInfo::default()
             },
             constant_pool_label: None,
@@ -234,19 +234,6 @@ impl<'a> ShaderFromNir<'a> {
 
     fn get_alu_src(&self, src: &nir_alu_src, comps: u8) -> Src {
         self.get_swiz_src(src.src.as_def(), &src.swizzle[..usize::from(comps)])
-    }
-
-    fn get_src_add_imm(
-        &self,
-        src: &nir_src,
-        imm_bits: u8,
-        imm_sign: bool,
-    ) -> (Src, i64) {
-        unsafe {
-            let add_imm = pan_nir_def_as_add_imm(src.ssa, imm_bits, imm_sign);
-            let src = self.get_swiz_src(&*add_imm.def, &[add_imm.def_comp]);
-            (src, add_imm.imm)
-        }
     }
 
     fn preload(&mut self, b: &mut impl SSABuilder, reg: PreloadReg) -> SSARef {
@@ -648,23 +635,7 @@ impl<'a> ShaderFromNir<'a> {
                     _ => panic!("Invalid f2f16 op"),
                 };
                 match alu.def.num_components {
-                    1 => {
-                        if self.model.arch() > 10 {
-                            b.push_op(OpF32ToF16 {
-                                dst: dst.into(),
-                                src: srcs(0),
-                                round,
-                                clamp: FClamp::None,
-                            });
-                        } else {
-                            b.push_op(OpV2F32ToV2F16 {
-                                dst: dst.into(),
-                                srcs: [srcs(0).word(0), srcs(0).word(0)],
-                                round,
-                                clamp: FClamp::None,
-                            });
-                        }
-                    }
+                    1 => b.f32_to_f16_to(dst.into(), srcs(0), round),
                     2 => {
                         assert!(self.model.arch() <= 10);
                         b.push_op(OpV2F32ToV2F16 {
@@ -836,7 +807,7 @@ impl<'a> ShaderFromNir<'a> {
             }
             nir_op_feq_pan | nir_op_fge_pan | nir_op_flt_pan
             | nir_op_fneu_pan => {
-                b.push_op(OpFCmp {
+                b.push_op(OpCmp {
                     dst: dst.into(),
                     src_type: src_type(0, NumericType::Float),
                     res_type: CmpResultType::M1,
@@ -848,7 +819,7 @@ impl<'a> ShaderFromNir<'a> {
                         _ => panic!("Usupported float comparison"),
                     },
                     srcs: [srcs(0), srcs(1)],
-                    accum: 0_u32.into(),
+                    accum: Src::zero(alu.def.bit_size),
                     accum_op: CmpAccumOp::None,
                 });
             }
@@ -897,6 +868,16 @@ impl<'a> ShaderFromNir<'a> {
                     round: self.fround(alu.def.bit_size),
                     clamp: FClamp::None,
                     srcs: [srcs(0), srcs(1), srcs(2)],
+                });
+            }
+            nir_op_fma_rscale_pan => {
+                assert!(alu.get_src(0).bit_size() == 32);
+                b.push_op(OpFmaRScale {
+                    dst: dst.into(),
+                    round: self.fround(alu.def.bit_size),
+                    clamp: FClamp::None,
+                    srcs: [srcs(0), srcs(1), srcs(2)],
+                    scale: srcs(3),
                 });
             }
             nir_op_fmul => {
@@ -1025,22 +1006,7 @@ impl<'a> ShaderFromNir<'a> {
                 debug_assert!(alu.def.bit_size == 32);
                 debug_assert!(alu.def.num_components == 1);
 
-                let x16 = b.alloc_ssa(16);
-                if self.model.arch() > 10 {
-                    b.push_op(OpF32ToF16 {
-                        dst: x16.into(),
-                        src: srcs(0),
-                        round: FRound::NearestEven,
-                        clamp: FClamp::None,
-                    });
-                } else {
-                    b.push_op(OpV2F32ToV2F16 {
-                        dst: x16.into(),
-                        srcs: [srcs(0), srcs(0)],
-                        round: FRound::NearestEven,
-                        clamp: FClamp::None,
-                    });
-                }
+                let x16 = b.f32_to_f16(srcs(0), FRound::NearestEven);
 
                 let flush16 = b.alloc_ssa(16);
                 b.push_op(OpFlush {
@@ -1056,14 +1022,6 @@ impl<'a> ShaderFromNir<'a> {
                     dst: dst.into(),
                     src: flush16.into(),
                 });
-            }
-            nir_op_fsin => {
-                assert!(alu.get_src(0).bit_size() == 32);
-                b.fsincos_32_to(dst.into(), srcs(0), false);
-            }
-            nir_op_fcos => {
-                assert!(alu.get_src(0).bit_size() == 32);
-                b.fsincos_32_to(dst.into(), srcs(0), true);
             }
             nir_op_i2i8 | nir_op_i2i16 | nir_op_i2i32 => {
                 let dst_bits = alu.def.bit_size;
@@ -1183,7 +1141,7 @@ impl<'a> ShaderFromNir<'a> {
                     dst: dst.into(),
                     dst_type: dst_type(NumericType::Integer),
                     saturate: false,
-                    srcs: [0_u32.into(), srcs(0)],
+                    srcs: [Src::zero(alu.def.bit_size), srcs(0)],
                 });
             }
             nir_op_inot => {
@@ -1195,7 +1153,7 @@ impl<'a> ShaderFromNir<'a> {
                     not_result: true,
                     src0: srcs(0),
                     shift: Src::from(0_u8),
-                    src2: 0_u32.into(),
+                    src2: Src::zero(alu.def.bit_size),
                 });
             }
             nir_op_ieq_pan | nir_op_ige_pan | nir_op_ilt_pan
@@ -1237,13 +1195,13 @@ impl<'a> ShaderFromNir<'a> {
                     // clean this up in almost all cases.
                     b.copy_i32_to(dst[1].into(), dst[0].into());
                 } else {
-                    b.push_op(OpICmp {
+                    b.push_op(OpCmp {
                         dst: dst.into(),
                         src_type: src_type(0, num_type),
                         res_type: CmpResultType::M1,
                         cmp_op,
                         srcs: [srcs(0), srcs(1)],
-                        accum: 0_u32.into(),
+                        accum: Src::zero(alu.def.bit_size),
                         accum_op: CmpAccumOp::None,
                     });
                 }
@@ -1440,39 +1398,65 @@ impl<'a> ShaderFromNir<'a> {
     }
 
     fn parse_tex(&mut self, b: &mut impl SSABuilder, tex: &nir_tex_instr) {
-        let mut tex_h = None;
+        let mut tex_handle = None;
         let mut sr: [&[SSAValue]; 2] = [&[], &[]];
+        let mut var_handle = None;
+        let mut var_buf_offset = None;
         for src in tex.srcs_as_slice() {
             match src.src_type {
                 nir_tex_src_texture_handle => {
                     let vec = self.get_src_ssa(&src.src);
                     assert_eq!(vec.comps(), 2);
-                    tex_h = Some(vec);
+                    tex_handle = Some(vec);
                 }
                 nir_tex_src_backend1 => sr[0] = self.get_ssa(src.src.as_def()),
                 nir_tex_src_backend2 => sr[1] = self.get_ssa(src.src.as_def()),
+                nir_tex_src_var_buf_offset_pan => {
+                    let vec = self.get_src_ssa(&src.src);
+                    assert_eq!(vec.comps(), 1);
+                    var_buf_offset = Some(Src::from(vec));
+                }
+                nir_tex_src_var_handle_pan => {
+                    let vec = self.get_src_ssa(&src.src);
+                    assert_eq!(vec.comps(), 1);
+                    var_handle = Some(Src::from(vec));
+                }
                 _ => panic!("Unknown tex source"),
             }
         }
-        let tex_h = tex_h.unwrap();
-        let sr = SSARef::from_iter(
-            sr[0].iter().copied().chain(sr[1].iter().copied()),
-        );
+        let tex_handle = tex_handle.unwrap().into();
+        let sr = if !sr[0].is_empty() {
+            Some(SSARef::from_iter(
+                sr[0].iter().copied().chain(sr[1].iter().copied()),
+            ))
+        } else {
+            None
+        };
 
         let flags: pan_va_tex_flags =
             unsafe { std::mem::transmute(tex.backend_flags) };
-        let skip = flags.skip();
+        let skip = tex.skip_helpers() != 0;
         let wide_indices = flags.wide_indices();
         let array_enable = flags.array_enable();
         let texel_offset = flags.texel_offset();
         let compare_enable = flags.compare_enable();
         let projection_enable = flags.projection_enable();
+        let sample_position = sample_position_from_pan(flags.var_sample_loc());
+
+        let sample = if (var_handle.is_some() || var_buf_offset.is_some())
+            && sample_position != SamplePosition::Center
+        {
+            Src::from(self.preload(b, PreloadReg::SampleCentroidId))
+        } else {
+            Src::from(0_u32)
+        };
 
         let dim = match tex.sampler_dim.into() {
             GLSL_SAMPLER_DIM_1D | GLSL_SAMPLER_DIM_BUF => TexDim::Tex1D,
             GLSL_SAMPLER_DIM_2D
             | GLSL_SAMPLER_DIM_MS
             | GLSL_SAMPLER_DIM_EXTERNAL
+            | GLSL_SAMPLER_DIM_EXTERNAL_2D_Y2Y
             | GLSL_SAMPLER_DIM_RECT
             | GLSL_SAMPLER_DIM_SUBPASS
             | GLSL_SAMPLER_DIM_SUBPASS_MS => TexDim::Tex2D,
@@ -1488,72 +1472,280 @@ impl<'a> ShaderFromNir<'a> {
             BI_VA_LOD_MODE_GRDESC => TexLodMode::GradientDesc,
             _ => panic!("Unknown LOD mode: {}", flags.lod_mode()),
         };
-        let write_mask =
-            TexWriteMask::new(tex.def.components_read().try_into().unwrap());
+        let var_mem_type = if flags.var_buf_src_f16() {
+            DataType::F16
+        } else {
+            DataType::F32
+        };
+        let comps_read = u8::try_from(tex.def.components_read()).unwrap();
 
-        let dst_type = DataType::get(
-            write_mask.comps(),
+        let dst0_comps = if tex.op == nir_texop_dual_pan {
+            // Since the two texture ops are identical, we can simply divide by
+            // 2 to get the per-tex number of components from the NIR dest.
+            assert!(tex.def.num_components % 2 == 0);
+            tex.def.num_components / 2
+        } else {
+            tex.def.num_components
+        };
+        let dst1_comps = tex.def.num_components - dst0_comps;
+
+        let u8_mask = |bits: u8| u8::MAX >> (8 - bits);
+        let make_consecutive = |comps: u8| {
+            debug_assert!(comps <= 0xf);
+            u8_mask(comps.max(1).ilog2() as u8 + 1)
+        };
+
+        // Figure out the write masks.  The first write mask can be anything
+        // but the second write mask must be contiguous components.  If we're
+        // not TEX_DUAL, the second write mask will be empty.
+        let dst0_comps_read = comps_read & u8_mask(dst0_comps);
+        let dst1_comps_read = comps_read >> dst0_comps;
+        let wm0 = if var_handle.is_some() || var_buf_offset.is_some() {
+            if tex.op == nir_texop_dual_pan {
+                u8_mask(4)
+            } else {
+                make_consecutive(dst0_comps_read)
+            }
+        } else {
+            dst0_comps_read.max(1)
+        };
+        let wm1 = if tex.op == nir_texop_dual_pan {
+            make_consecutive(dst1_comps_read)
+        } else {
+            assert!(dst1_comps == 0);
+            0
+        };
+        let write_masks = [TexWriteMask::new(wm0), TexWriteMask::new(wm1)];
+        debug_assert!((comps_read & !(wm0 | (wm1 << dst0_comps))) == 0);
+        debug_assert!(
+            tex.op == nir_texop_dual_pan || write_masks[1].is_empty()
+        );
+
+        let dst0_type = DataType::get(
+            write_masks[0].comps(),
             NumericType::Auto,
             tex.def.bit_size,
         );
-        let tmp = b.alloc_ref(dst_type.total_bits().into());
+
+        // Now allocate the tex destination.  The second tex (if any) is aligned
+        // to a whole register.
+        let mut dst_bits = u16::from(write_masks[0].comps() * tex.def.bit_size);
+        if !write_masks[1].is_empty() {
+            dst_bits = dst_bits.next_multiple_of(32);
+            dst_bits += u16::from(write_masks[1].comps() * tex.def.bit_size);
+        }
+        let tmp = b.alloc_ref(dst_bits);
 
         match tex.op {
+            nir_texop_dual_pan => {
+                assert!(!wide_indices);
+                let dst1_type = DataType::get(
+                    write_masks[1].comps(),
+                    NumericType::Auto,
+                    tex.def.bit_size,
+                );
+
+                if let Some(var_buf_offset) = var_buf_offset {
+                    assert!(!texel_offset);
+                    b.push_op(OpVarTexBufDual {
+                        dst: tmp.clone().into(),
+                        dst_types: [dst0_type, dst1_type],
+                        skip,
+                        var_mem_type,
+                        sample_position,
+                        update: VaryingUpdateMode::Store,
+                        dim,
+                        projection_enable,
+                        write_masks,
+                        array_enable,
+                        compare_enable,
+                        lod_mode,
+                        tex_handle,
+                        var_buf_offset,
+                        sample,
+                    });
+                } else if let Some(var_handle) = var_handle {
+                    assert!(!texel_offset);
+                    b.push_op(OpVarTexDual {
+                        dst: tmp.clone().into(),
+                        dst_types: [dst0_type, dst1_type],
+                        skip,
+                        sample_position,
+                        update: VaryingUpdateMode::Store,
+                        dim,
+                        projection_enable,
+                        write_masks,
+                        array_enable,
+                        compare_enable,
+                        lod_mode,
+                        tex_handle,
+                        var_handle,
+                        sample,
+                    });
+                } else if let Some(sr) = sr {
+                    b.push_op(OpTexDual {
+                        dst: tmp.clone().into(),
+                        dst_types: [dst0_type, dst1_type],
+                        skip,
+                        dim,
+                        projection_enable,
+                        write_masks,
+                        array_enable,
+                        texel_offset,
+                        compare_enable,
+                        lod_mode,
+                        data: sr.into(),
+                        handle: tex_handle,
+                    });
+                } else {
+                    panic!("Texture op does not have a valid source");
+                }
+            }
             nir_texop_tex | nir_texop_txb | nir_texop_txl | nir_texop_txd => {
-                b.push_op(OpTexSingle {
-                    dst: tmp.clone().into(),
-                    dst_type,
-                    skip,
-                    dim,
-                    projection_enable,
-                    write_mask,
-                    wide_indices,
-                    array_enable,
-                    texel_offset,
-                    compare_enable,
-                    lod_mode,
-                    data: sr.into(),
-                    handle: tex_h.into(),
-                });
+                if let Some(var_buf_offset) = var_buf_offset {
+                    assert!(!texel_offset);
+                    b.push_op(OpVarTexBufSingle {
+                        dst: tmp.clone().into(),
+                        dst_type: dst0_type,
+                        skip,
+                        var_mem_type,
+                        sample_position,
+                        update: VaryingUpdateMode::Store,
+                        dim,
+                        projection_enable,
+                        write_mask: write_masks[0],
+                        wide_indices,
+                        array_enable,
+                        compare_enable,
+                        lod_mode,
+                        tex_handle,
+                        var_buf_offset,
+                        sample,
+                    });
+                } else if let Some(var_handle) = var_handle {
+                    assert!(!texel_offset);
+                    b.push_op(OpVarTexSingle {
+                        dst: tmp.clone().into(),
+                        dst_type: dst0_type,
+                        skip,
+                        sample_position,
+                        update: VaryingUpdateMode::Store,
+                        dim,
+                        projection_enable,
+                        write_mask: write_masks[0],
+                        wide_indices,
+                        array_enable,
+                        compare_enable,
+                        lod_mode,
+                        tex_handle,
+                        var_handle,
+                        sample,
+                    });
+                } else if let Some(sr) = sr {
+                    b.push_op(OpTexSingle {
+                        dst: tmp.clone().into(),
+                        dst_type: dst0_type,
+                        skip,
+                        dim,
+                        projection_enable,
+                        write_mask: write_masks[0],
+                        wide_indices,
+                        array_enable,
+                        texel_offset,
+                        compare_enable,
+                        lod_mode,
+                        data: sr.into(),
+                        handle: tex_handle,
+                    });
+                } else {
+                    panic!("Texture op does not have a valid source");
+                }
             }
             nir_texop_txf | nir_texop_txf_ms => {
                 assert!(!projection_enable);
                 b.push_op(OpTexFetch {
                     dst: tmp.clone().into(),
-                    dst_type,
+                    dst_type: dst0_type,
                     skip,
                     dim,
-                    write_mask,
+                    write_mask: write_masks[0],
                     wide_indices,
                     array_enable,
                     texel_offset,
-                    data: sr.into(),
-                    handle: tex_h.into(),
+                    data: sr
+                        .expect("TEX_FETCH does not have VAR_ variants")
+                        .into(),
+                    handle: tex_handle,
                 });
             }
             nir_texop_tg4 => {
-                b.push_op(OpTexGather {
-                    dst: tmp.clone().into(),
-                    dst_type,
-                    skip,
-                    dim,
-                    projection_enable,
-                    write_mask,
-                    wide_indices,
-                    array_enable,
-                    texel_offset,
-                    compare_enable,
-                    coord_mode: TexCoordMode::F32,
-                    gather_comp: match tex.component() {
-                        0 => TexGatherComp::R,
-                        1 => TexGatherComp::G,
-                        2 => TexGatherComp::B,
-                        3 => TexGatherComp::A,
-                        c => panic!("Invalid texture gather component: {c}"),
-                    },
-                    data: sr.into(),
-                    handle: tex_h.into(),
-                });
+                let gather_comp = match tex.component() {
+                    0 => TexGatherComp::R,
+                    1 => TexGatherComp::G,
+                    2 => TexGatherComp::B,
+                    3 => TexGatherComp::A,
+                    c => panic!("Invalid texture gather component: {c}"),
+                };
+
+                if let Some(var_buf_offset) = var_buf_offset {
+                    assert!(!texel_offset);
+                    b.push_op(OpVarTexBufGather {
+                        dst: tmp.clone().into(),
+                        dst_type: dst0_type,
+                        skip,
+                        var_mem_type,
+                        sample_position,
+                        update: VaryingUpdateMode::Store,
+                        dim,
+                        projection_enable,
+                        write_mask: write_masks[0],
+                        wide_indices,
+                        array_enable,
+                        compare_enable,
+                        gather_comp,
+                        tex_handle,
+                        var_buf_offset,
+                        sample,
+                    });
+                } else if let Some(var_handle) = var_handle {
+                    assert!(!texel_offset);
+                    b.push_op(OpVarTexGather {
+                        dst: tmp.clone().into(),
+                        dst_type: dst0_type,
+                        skip,
+                        sample_position,
+                        update: VaryingUpdateMode::Store,
+                        dim,
+                        projection_enable,
+                        write_mask: write_masks[0],
+                        wide_indices,
+                        array_enable,
+                        compare_enable,
+                        gather_comp,
+                        tex_handle,
+                        var_handle,
+                        sample,
+                    });
+                } else if let Some(sr) = sr {
+                    b.push_op(OpTexGather {
+                        dst: tmp.clone().into(),
+                        dst_type: dst0_type,
+                        skip,
+                        dim,
+                        projection_enable,
+                        write_mask: write_masks[0],
+                        wide_indices,
+                        array_enable,
+                        texel_offset,
+                        compare_enable,
+                        coord_mode: TexCoordMode::F32,
+                        gather_comp,
+                        data: sr.into(),
+                        handle: tex_handle,
+                    });
+                } else {
+                    panic!("Texture op does not have a valid source");
+                }
             }
             nir_texop_gradient_pan => {
                 let coord_mode = if flags.force_delta_enable() {
@@ -1564,45 +1756,98 @@ impl<'a> ShaderFromNir<'a> {
                 } else {
                     TexGradientCoordMode::Coords
                 };
-                b.push_op(OpTexGradient {
-                    dst: tmp.clone().into(),
-                    dst_type,
-                    skip,
-                    dim,
-                    projection_enable,
-                    write_mask,
-                    wide_indices,
-                    coord_mode,
-                    lod_bias_disable: flags.lod_bias_disable(),
-                    lod_clamp_disable: flags.lod_clamp_disable(),
-                    data: sr.into(),
-                    handle: tex_h.into(),
-                });
+
+                if let Some(var_buf_offset) = var_buf_offset {
+                    assert_eq!(coord_mode, TexGradientCoordMode::Coords);
+                    b.push_op(OpVarTexBufGradient {
+                        dst: tmp.clone().into(),
+                        dst_type: dst0_type,
+                        skip,
+                        var_mem_type,
+                        sample_position,
+                        update: VaryingUpdateMode::Store,
+                        dim,
+                        projection_enable,
+                        write_mask: write_masks[0],
+                        wide_indices,
+                        lod_bias_disable: flags.lod_bias_disable(),
+                        lod_clamp_disable: flags.lod_clamp_disable(),
+                        tex_handle,
+                        var_buf_offset,
+                        sample,
+                    });
+                } else if let Some(var_handle) = var_handle {
+                    assert_eq!(coord_mode, TexGradientCoordMode::Coords);
+                    b.push_op(OpVarTexGradient {
+                        dst: tmp.clone().into(),
+                        dst_type: dst0_type,
+                        skip,
+                        sample_position,
+                        update: VaryingUpdateMode::Store,
+                        dim,
+                        projection_enable,
+                        write_mask: write_masks[0],
+                        wide_indices,
+                        lod_bias_disable: flags.lod_bias_disable(),
+                        lod_clamp_disable: flags.lod_clamp_disable(),
+                        tex_handle,
+                        var_handle,
+                        sample,
+                    });
+                } else if let Some(sr) = sr {
+                    b.push_op(OpTexGradient {
+                        dst: tmp.clone().into(),
+                        dst_type: dst0_type,
+                        skip,
+                        dim,
+                        projection_enable,
+                        write_mask: write_masks[0],
+                        wide_indices,
+                        coord_mode,
+                        lod_bias_disable: flags.lod_bias_disable(),
+                        lod_clamp_disable: flags.lod_clamp_disable(),
+                        data: sr.into(),
+                        handle: tex_handle,
+                    });
+                } else {
+                    panic!("Texture op does not have a valid source");
+                }
             }
             _ => panic!("Unsupported tex instruction"),
         }
 
-        let mut comps = (0_u8..).into_iter();
+        let mut c = 0_u8;
         let mut vec_srcs = Vec::new();
         if tex.def.bit_size == 16 {
-            for i in 0..tex.def.num_components {
-                if write_mask.has_comp(i) {
-                    let c = comps.next().unwrap();
-                    let ssa = tmp[usize::from(c) / 2];
-                    vec_srcs.push(Src::from(ssa).half(c % 2));
-                } else {
-                    vec_srcs.push(Src::from(0_u16));
+            for t in 0..2 {
+                // Each texture destination starts at a whole register
+                debug_assert!((c & 1) == 0);
+                let dst_comps = [dst0_comps, dst1_comps][t];
+                for i in 0..dst_comps {
+                    if write_masks[t].has_comp(i) {
+                        let ssa = tmp[usize::from(c) / 2];
+                        vec_srcs.push(Src::from(ssa).half(c % 2));
+                        c += 1;
+                    } else {
+                        vec_srcs.push(Src::from(0_u16));
+                    }
+                }
+                if (write_masks[t].comps() & 1) != 0 {
+                    c += 1;
                 }
             }
         } else {
             assert_eq!(tex.def.bit_size, 32);
-            for i in 0..tex.def.num_components {
-                if write_mask.has_comp(i) {
-                    let c = comps.next().unwrap();
-                    let ssa = tmp[usize::from(c)];
-                    vec_srcs.push(Src::from(ssa));
-                } else {
-                    vec_srcs.push(Src::from(0_u32));
+            for t in 0..2 {
+                let dst_comps = [dst0_comps, dst1_comps][t];
+                for i in 0..dst_comps {
+                    if write_masks[t].has_comp(i) {
+                        let ssa = tmp[usize::from(c)];
+                        vec_srcs.push(Src::from(ssa));
+                        c += 1;
+                    } else {
+                        vec_srcs.push(Src::from(0_u32));
+                    }
                 }
             }
         }
@@ -1674,11 +1919,16 @@ impl<'a> ShaderFromNir<'a> {
                         });
                     }
                     DataType::V2F16 => {
+                        let submat = |idx: u8| match idx {
+                            0 => F16SubMat::F0,
+                            1 => F16SubMat::F1,
+                            _ => panic!("Invalid MMUL.v2f16 submatrix"),
+                        };
                         b.push_op(OpMMulF32 {
                             dst: dst.into(),
                             src_type: mul_type,
-                            a_submat: F16SubMat::F0,
-                            b_submat: F16SubMat::F0,
+                            a_submat: submat(intrin.submat_a()),
+                            b_submat: submat(intrin.submat_b()),
                             a: src_a,
                             b: src_b,
                             c: src_c,
@@ -1728,42 +1978,51 @@ impl<'a> ShaderFromNir<'a> {
                     idx,
                 });
             }
+            nir_intrinsic_fsin_table_pan => {
+                let dst = self.alloc_ssa(b, &intrin.def).into();
+                b.push_op(OpFSinTable {
+                    dst,
+                    src: self.get_f32_src(&srcs[0]),
+                    offset: false,
+                });
+            }
+            nir_intrinsic_fcos_table_pan => {
+                let dst = self.alloc_ssa(b, &intrin.def).into();
+                b.push_op(OpFCosTable {
+                    dst,
+                    src: self.get_f32_src(&srcs[0]),
+                    offset: false,
+                });
+            }
             nir_intrinsic_ddx
             | nir_intrinsic_ddx_fine
-            | nir_intrinsic_ddx_coarse
             | nir_intrinsic_ddy
-            | nir_intrinsic_ddy_fine
-            | nir_intrinsic_ddy_coarse => {
+            | nir_intrinsic_ddy_fine => {
                 let dst_type = DataType::get(
                     intrin.def.num_components,
                     NumericType::Float,
                     intrin.def.bit_size,
                 );
                 let axis = match intrin.intrinsic {
-                    nir_intrinsic_ddx
-                    | nir_intrinsic_ddx_fine
-                    | nir_intrinsic_ddx_coarse => DerivativeAxis::X,
-                    nir_intrinsic_ddy
-                    | nir_intrinsic_ddy_fine
-                    | nir_intrinsic_ddy_coarse => DerivativeAxis::Y,
+                    nir_intrinsic_ddx | nir_intrinsic_ddx_fine => {
+                        DerivativeAxis::X
+                    }
+                    nir_intrinsic_ddy | nir_intrinsic_ddy_fine => {
+                        DerivativeAxis::Y
+                    }
                     _ => unreachable!(),
                 };
-                let coarse = matches!(
-                    intrin.intrinsic,
-                    nir_intrinsic_ddx_coarse | nir_intrinsic_ddy_coarse
-                );
                 let sign_is_ignored =
                     unsafe { nir_def_all_uses_ignore_sign_bit(&intrin.def) };
                 let ssa = b.derivative(
                     dst_type,
                     self.get_src(&srcs[0]),
                     axis,
-                    coarse,
                     sign_is_ignored,
                 );
                 self.set_ssa(&intrin.def, vec![ssa]);
             }
-            nir_intrinsic_global_atomic => {
+            nir_intrinsic_global_atomic_pan => {
                 let atom_op = match intrin.atomic_op() {
                     nir_atomic_op_iadd => AtomOp::IAdd,
                     nir_atomic_op_imin => AtomOp::SMin,
@@ -1786,7 +2045,8 @@ impl<'a> ShaderFromNir<'a> {
                     self.alloc_ssa(b, &intrin.def).into()
                 };
 
-                let (addr, offset) = self.get_src_add_imm(&srcs[0], 8, false);
+                let addr = self.get_src(&srcs[0]);
+                let offset = intrin.base();
                 let data = self.get_src(&srcs[1]);
                 if let Some(atom1_op) =
                     srcs[1].as_int().and_then(|data| atom_op.as_atom1(data))
@@ -1809,8 +2069,9 @@ impl<'a> ShaderFromNir<'a> {
                     });
                 }
             }
-            nir_intrinsic_global_atomic_swap => {
-                let (addr, offset) = self.get_src_add_imm(&srcs[0], 8, false);
+            nir_intrinsic_global_atomic_swap_pan => {
+                let addr = self.get_src(&srcs[0]);
+                let offset = intrin.base();
                 let cmpr = self.get_src_ssa(&srcs[1]);
                 let data = self.get_src_ssa(&srcs[2]);
                 let data = SSARef::from_iter(
@@ -1896,25 +2157,6 @@ impl<'a> ShaderFromNir<'a> {
                     conversion,
                 });
             }
-            nir_intrinsic_load_global | nir_intrinsic_load_global_constant => {
-                let bits = intrin.def.bit_size * intrin.def.num_components;
-                let (addr, offset) = self.get_src_add_imm(&srcs[0], 16, true);
-                let is_const =
-                    intrin.intrinsic == nir_intrinsic_load_global_constant;
-                let dst = self.alloc_ssa(b, &intrin.def).into();
-                b.push_op(OpLoad {
-                    dst,
-                    dst_type: DataType::i(bits),
-                    is_tls: (intrin.access() & ACCESS_INCLUDE_HELPERS) != 0,
-                    access: if is_const {
-                        MemAccess::Const
-                    } else {
-                        mem_access_from_nir(intrin)
-                    },
-                    addr,
-                    offset: offset.try_into().unwrap(),
-                });
-            }
             nir_intrinsic_load_global_cvt_pan => {
                 assert_eq!(intrin.def.bit_size, intrin.dest_type().bit_size());
                 assert_eq!(intrin.def.num_components, intrin.num_components);
@@ -1925,7 +2167,8 @@ impl<'a> ShaderFromNir<'a> {
                     intrin.def.bit_size,
                 );
 
-                let (addr, offset) = self.get_src_add_imm(&srcs[0], 8, false);
+                let addr = self.get_src(&srcs[0]);
+                let offset = intrin.base();
                 let cvt = self.get_src(&srcs[1]);
                 let dst = self.alloc_ssa(b, &intrin.def).into();
                 b.push_op(OpLdCvt {
@@ -1934,6 +2177,20 @@ impl<'a> ShaderFromNir<'a> {
                     access: mem_access_from_nir(intrin),
                     addr,
                     cvt,
+                    offset: offset.try_into().unwrap(),
+                });
+            }
+            nir_intrinsic_load_global_pan => {
+                let bits = intrin.def.bit_size * intrin.def.num_components;
+                let addr = self.get_src(&srcs[0]);
+                let offset = intrin.base();
+                let dst = self.alloc_ssa(b, &intrin.def).into();
+                b.push_op(OpLoad {
+                    dst,
+                    dst_type: DataType::i(bits),
+                    is_tls: (intrin.access() & ACCESS_INCLUDE_HELPERS) != 0,
+                    access: mem_access_from_nir(intrin),
+                    addr,
                     offset: offset.try_into().unwrap(),
                 });
             }
@@ -2021,17 +2278,41 @@ impl<'a> ShaderFromNir<'a> {
                     handle,
                 });
             }
-            nir_intrinsic_read_invocation => {
-                assert_eq!(intrin.def.bit_size * intrin.def.num_components, 32);
+            nir_intrinsic_clper_pan
+            | nir_intrinsic_clper_xor_pan
+            | nir_intrinsic_clper_accum_pan
+            | nir_intrinsic_clper_shift_pan
+            | nir_intrinsic_clper_rotate_pan => {
                 let data = self.get_src(&srcs[0]);
                 let lane = self.get_src(&srcs[1]).byte(0);
                 let dst = self.alloc_ssa(b, &intrin.def).into();
-                let subgroup = self.model.subgroup_size().try_into().unwrap();
+                let cluster_size = u8::try_from(intrin.cluster_size()).unwrap();
+                let subgroup = if cluster_size > 0 {
+                    cluster_size.try_into().unwrap()
+                } else {
+                    self.model.subgroup_size().try_into().unwrap()
+                };
+                let lane_op = match intrin.intrinsic {
+                    nir_intrinsic_clper_pan => ClperLaneOp::None,
+                    nir_intrinsic_clper_xor_pan => ClperLaneOp::Xor,
+                    nir_intrinsic_clper_accum_pan => ClperLaneOp::Accumulate,
+                    nir_intrinsic_clper_shift_pan => ClperLaneOp::Shift,
+                    nir_intrinsic_clper_rotate_pan => ClperLaneOp::Rotate,
+                    _ => panic!("Invalid lane op"),
+                };
+                let inactive = if let Some(val) = srcs[2].comp_as_uint(0) {
+                    ClperInactiveResult::from_bits(val.try_into().unwrap())
+                } else {
+                    srcs[2]
+                        .as_undef()
+                        .expect("Source must be a const or an undef");
+                    ClperInactiveResult::Zero
+                };
                 b.push_op(OpClper {
                     dst,
                     subgroup,
-                    lane_op: ClperLaneOp::None,
-                    inactive: ClperInactiveResult::Zero,
+                    lane_op,
+                    inactive,
                     data,
                     lane,
                 });
@@ -2049,8 +2330,7 @@ impl<'a> ShaderFromNir<'a> {
                 });
                 self.info.has_ld_gclk = true;
             }
-            nir_intrinsic_store_global
-            | nir_intrinsic_store_global_psiz_pan => {
+            nir_intrinsic_store_global_psiz_pan => {
                 let bits = srcs[0].bit_size() * srcs[0].num_components();
                 let mut data = self.get_src(&srcs[0]);
                 if bits == 8 {
@@ -2058,17 +2338,58 @@ impl<'a> ShaderFromNir<'a> {
                 } else if bits == 16 {
                     data = data.half(0);
                 }
-                let (addr, offset) = self.get_src_add_imm(&srcs[1], 16, true);
-                let is_psiz =
-                    intrin.intrinsic == nir_intrinsic_store_global_psiz_pan;
+                let addr = self.get_src(&srcs[1]);
+                let offset = intrin.base();
                 b.push_op(OpStore {
                     src_type: DataType::i(bits),
                     is_tls: (intrin.access() & ACCESS_INCLUDE_HELPERS) != 0,
-                    is_psiz,
+                    is_psiz: true,
                     access: mem_access_from_nir(intrin),
                     data,
                     addr,
                     offset: offset.try_into().unwrap(),
+                });
+            }
+            nir_intrinsic_store_global_pan => {
+                let bits = srcs[0].bit_size() * srcs[0].num_components();
+                let mut data = self.get_src(&srcs[0]);
+                if bits == 8 {
+                    data = data.byte(0);
+                } else if bits == 16 {
+                    data = data.half(0);
+                }
+                let addr = self.get_src(&srcs[1]);
+                let offset = intrin.base();
+                b.push_op(OpStore {
+                    src_type: DataType::i(bits),
+                    is_tls: (intrin.access() & ACCESS_INCLUDE_HELPERS) != 0,
+                    is_psiz: false,
+                    access: mem_access_from_nir(intrin),
+                    data,
+                    addr,
+                    offset: offset.try_into().unwrap(),
+                });
+            }
+            nir_intrinsic_store_global_bounded => {
+                assert!(self.model.arch() >= 12);
+
+                let bits = srcs[0].bit_size() * srcs[0].num_components();
+                let mut data = self.get_src(&srcs[0]);
+                if bits == 8 {
+                    data = data.byte(0);
+                } else if bits == 16 {
+                    data = data.half(0);
+                }
+                let addr = self.get_src(&srcs[1]);
+                let offset = self.get_src(&srcs[2]);
+                let bound = self.get_src(&srcs[3]);
+                b.push_op(OpStChecked {
+                    src_type: DataType::i(bits),
+                    access: mem_access_from_nir(intrin),
+                    data,
+                    addr,
+                    offset,
+                    bound,
                 });
             }
             nir_intrinsic_store_global_cvt_pan => {
@@ -2088,7 +2409,8 @@ impl<'a> ShaderFromNir<'a> {
                 } else if bits == 16 {
                     data = data.half(0);
                 }
-                let (addr, offset) = self.get_src_add_imm(&srcs[1], 8, false);
+                let addr = self.get_src(&srcs[1]);
+                let offset = intrin.base();
                 let cvt = self.get_src(&srcs[2]);
                 b.push_op(OpStCvt {
                     src_type,
@@ -2250,7 +2572,7 @@ impl<'a> ShaderFromNir<'a> {
                 // Facing is the only field in the low byte, so select it
                 // rather than masking: (primitive_flags & 1) == 0 is front
                 let dst = self.alloc_ssa(b, &intrin.def).into();
-                b.push_op(OpICmp {
+                b.push_op(OpCmp {
                     dst,
                     src_type: DataType::U32,
                     res_type: CmpResultType::M1,
@@ -2442,6 +2764,8 @@ impl<'a> ShaderFromNir<'a> {
                 });
             }
             nir_intrinsic_zs_emit_pan => {
+                self.info.has_zs_emit = true;
+
                 let coverage = self.get_src(&srcs[0]);
                 let flags = intrin.flags();
                 let use_depth = (flags & (1 << FRAG_RESULT_DEPTH)) != 0;
@@ -2522,7 +2846,7 @@ impl<'a> ShaderFromNir<'a> {
                     );
                 }
 
-                if self.info.is_blend {
+                if self.info.stage == ShaderStage::Blend {
                     assert!(second_color.is_zero());
                     b.push_op(OpBlend {
                         color_type,
@@ -2533,6 +2857,7 @@ impl<'a> ShaderFromNir<'a> {
                         offset: 0,
                     });
                 } else {
+                    assert_eq!(self.info.stage, ShaderStage::Fragment);
                     let sample_id =
                         self.preload(b, PreloadReg::SampleCentroidId);
                     b.push_op(OpBlendCall {
@@ -2785,18 +3110,22 @@ impl<'a> ShaderFromNir<'a> {
             .collect()
     }
 
-    fn parse_shader(mut self) -> Shader<'a> {
-        let nfi = self.nir.get_entrypoint().unwrap();
-        let mut ssa_alloc = Default::default();
+    fn parse_func(
+        &mut self,
+        label_alloc: &mut LabelAllocator,
+        nf: &nir_function,
+    ) -> Function {
+        // All function calls should have been inlined, and functions
+        // eliminated in the process. This won't stand once we introduce
+        // function call support, which we intend to do.
+        assert!(nf.is_entrypoint);
 
+        let nfi = nf.get_impl().unwrap();
+        let mut ssa_alloc = Default::default();
         let mut phi_alloc = Default::default();
         let mut phi_map = PhiAllocMap::new(&mut phi_alloc);
 
-        // Pre-populate the block table so we have the same numbering as NIR
-        let mut label_alloc: LabelAllocator = Default::default();
-        if self.nir.constant_data_size > 0 {
-            self.constant_pool_label = Some(label_alloc.alloc());
-        }
+        // Pre-populate the block table to allow forward block referencing.
         let mut block_map: BlockLabelMap = Default::default();
         for nb in nfi.iter_blocks() {
             block_map.add(nb, label_alloc.alloc());
@@ -2815,9 +3144,30 @@ impl<'a> ShaderFromNir<'a> {
         let mut blocks = cfg.as_cfg(false);
 
         // If there are any preload registers, splice them before the
-        // starting block
-        if !self.preload_map.is_empty() {
+        // starting block. Only applicable to the entrypoint.
+        if nf.is_entrypoint && !self.preload_map.is_empty() {
             blocks[0].instrs.splice(..0, self.create_preload_instrs());
+        }
+
+        Function {
+            is_entrypoint: nf.is_entrypoint,
+            name: nf.name().unwrap_or_else(|| "noname").to_string(),
+            blocks,
+            ssa_alloc,
+            phi_alloc,
+        }
+    }
+
+    fn parse_shader(mut self) -> Shader<'a> {
+        let mut funcs = Vec::new();
+
+        let mut label_alloc: LabelAllocator = Default::default();
+        if self.nir.constant_data_size > 0 {
+            self.constant_pool_label = Some(label_alloc.alloc());
+        }
+
+        for nf in self.nir.iter_functions() {
+            funcs.push(self.parse_func(&mut label_alloc, nf));
         }
 
         let constant_pool = self.constant_pool_used.then(|| ConstantPool {
@@ -2837,9 +3187,7 @@ impl<'a> ShaderFromNir<'a> {
 
         Shader {
             model: self.model,
-            ssa_alloc,
-            phi_alloc,
-            blocks,
+            functions: funcs,
             info: self.info,
             constant_pool,
         }
@@ -2850,8 +3198,8 @@ impl<'a> Shader<'a> {
     pub fn from_nir(
         model: &'a dyn Model,
         nir: &'a nir_shader,
-        inputs: &pan_compile_inputs,
+        stage: ShaderStage,
     ) -> Self {
-        ShaderFromNir::new(model, nir, inputs).parse_shader()
+        ShaderFromNir::new(model, nir, stage).parse_shader()
     }
 }

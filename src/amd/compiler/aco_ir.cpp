@@ -74,8 +74,11 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
    program->lane_mask = program->wave_size == 32 ? s1 : s2;
    program->preserve_s2 = info->vs.preserve_s2;
 
-   /* GFX6: There is 64KB LDS per CU, but a single workgroup can only use 32KB. */
-   program->dev.lds_limit = program->gfx_level >= GFX7 ? 65536 : 32768;
+   program->dev.lds_limit = ac_get_max_lds_size_per_wg(
+      program->gfx_level,
+      stage.hw == AC_HW_COMPUTE_SHADER ? MESA_SHADER_COMPUTE
+                                       : MESA_SHADER_VERTEX /* anything non-compute */,
+      options->wgp_mode);
    program->dev.has_16bank_lds = options->compiler_info->has_lds_bank_count_16;
 
    program->dev.max_waves_per_simd = options->compiler_info->max_waves_per_simd;
@@ -114,6 +117,7 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
    program->dev.sram_ecc_enabled = options->compiler_info->has_sram_ecc_enabled;
    program->dev.has_point_sample_accel = options->compiler_info->has_point_sample_accel;
    program->dev.has_gfx6_mrt_export_bug = options->compiler_info->has_gfx6_mrt_export_bug;
+   program->dev.has_unpacked_d16 = options->compiler_info->has_unpacked_d16;
 
    program->dev.has_fast_fma32 = options->compiler_info->has_fast_fma32;
    program->dev.has_mac_legacy32 = program->gfx_level <= GFX7 || program->gfx_level == GFX10;
@@ -214,8 +218,12 @@ is_pos_prim_export(amd_gfx_level gfx_level, const Instruction* instr)
 static bool
 is_pops_end_export(Program* program, const Instruction* instr)
 {
-   return program->gfx_level >= GFX11 && instr->opcode == aco_opcode::exp &&
-          instr->exp().dest <= V_008DFC_SQ_EXP_NULL && program->has_pops_overlapped_waves_wait;
+   if (program->gfx_level < GFX11 || !program->has_pops_overlapped_waves_wait ||
+       program->stage.hw != AC_HW_PIXEL_SHADER)
+      return false;
+   return (instr->opcode == aco_opcode::exp && instr->exp().dest <= V_008DFC_SQ_EXP_NULL) ||
+          instr->opcode == aco_opcode::p_jump_to_epilog ||
+          instr->opcode == aco_opcode::p_end_with_regs || instr->opcode == aco_opcode::s_setpc_b64;
 }
 
 static bool
@@ -434,6 +442,8 @@ opcode_supports_dpp(amd_gfx_level gfx_level, aco_opcode opcode, bool vop3p)
    case aco_opcode::v_lshlrev_b16_e64: return false;
    case aco_opcode::v_pk_fmac_f16: return gfx_level < GFX11;
    /* there are more cases but those all take 64-bit inputs */
+   case aco_opcode::p_v_mad_u32_u32_u16:
+   case aco_opcode::p_v_mad_u32:
    case aco_opcode::v_madmk_f32:
    case aco_opcode::v_madak_f32:
    case aco_opcode::v_madmk_f16:
@@ -652,13 +662,14 @@ can_use_opsel(amd_gfx_level gfx_level, aco_opcode op, int idx)
    case aco_opcode::v_cvt_pk_bf8_f32: return idx == -1;
    case aco_opcode::v_alignbyte_b32:
    case aco_opcode::v_alignbit_b32: return idx == 2;
+   case aco_opcode::p_v_mad_u32_u32_u16: return idx == 1;
    default:
       return gfx_level >= GFX11 && (get_gfx11_true16_mask(op) & BITFIELD_BIT(idx == -1 ? 3 : idx));
    }
 }
 
 bool
-can_write_m0(const aco_ptr<Instruction>& instr)
+can_write_m0(const Instruction* instr)
 {
    if (instr->isSALU())
       return true;
@@ -979,6 +990,8 @@ get_subdword_definition_caps(Program* program, const Instruction* instr, unsigne
       return caps;
    }
 
+   bool d16_full_vgpr_writes = program->dev.sram_ecc_enabled || gfx_level < GFX9;
+
    switch (instr->opcode) {
    case aco_opcode::v_interp_p2_f16: assert(rc.bytes() == 2); return caps;
    /* D16 loads with _hi version */
@@ -996,18 +1009,16 @@ get_subdword_definition_caps(Program* program, const Instruction* instr, unsigne
    case aco_opcode::scratch_load_short_d16:
    case aco_opcode::buffer_load_ubyte_d16:
    case aco_opcode::buffer_load_sbyte_d16:
-   case aco_opcode::buffer_load_short_d16:
+   case aco_opcode::buffer_load_short_d16: assert(gfx_level >= GFX9); FALLTHROUGH;
    case aco_opcode::buffer_load_format_d16_x: {
-      assert(gfx_level >= GFX9);
-      caps.overwrite_bytes = program->dev.sram_ecc_enabled ? 4 : 2;
-      caps.placement_stride = 2;
+      caps.overwrite_bytes = d16_full_vgpr_writes ? 4 : 2;
+      caps.placement_stride = gfx_level < GFX9 ? 4 : 2;
       return caps;
    }
    /* 3-component D16 loads */
    case aco_opcode::buffer_load_format_d16_xyz:
    case aco_opcode::tbuffer_load_format_d16_xyz: {
-      assert(gfx_level >= GFX9);
-      caps.overwrite_bytes = program->dev.sram_ecc_enabled ? 8 : 6;
+      caps.overwrite_bytes = d16_full_vgpr_writes ? 8 : 6;
       caps.placement_stride = 4;
       return caps;
    }
@@ -1015,8 +1026,8 @@ get_subdword_definition_caps(Program* program, const Instruction* instr, unsigne
    }
 
    caps.placement_stride = 4;
-   if (instr->isMIMG() && instr->mimg().d16 && !program->dev.sram_ecc_enabled)
-      assert(gfx_level >= GFX9);
+   if (instr->isMIMG() && instr->mimg().d16 && !d16_full_vgpr_writes)
+      assert(rc.bytes() % 2 == 0);
    else
       caps.overwrite_bytes = rc.size() * 4;
    return caps;
@@ -1135,6 +1146,7 @@ needs_exec_mask(const Instruction* instr)
       case aco_opcode::p_end_wqm:
       case aco_opcode::p_init_scratch: return instr->reads_exec();
       case aco_opcode::p_start_linear_vgpr: return instr->operands.size();
+      case aco_opcode::p_end_with_regs: return true;
       default: break;
       }
    }
@@ -1246,13 +1258,6 @@ get_vcmpx(aco_opcode op)
 {
    CmpInfo info;
    return get_cmp_info(op, &info) ? info.vcmpx : aco_opcode::num_opcodes;
-}
-
-bool
-is_cmpx(aco_opcode op)
-{
-   CmpInfo info;
-   return !get_cmp_info(op, &info);
 }
 
 aco_opcode
@@ -1785,7 +1790,7 @@ parse_depctr_wait(const Instruction* instr)
    } else if (instr->isVALU()) {
       res.sa_exec = 0;
       for (const Definition& def : instr->definitions) {
-         if (def.regClass().type() == RegType::sgpr) {
+         if (def.regClass().type() == RegType::sgpr && def.physReg() != sgpr_null) {
             res.sa_sdst = 0;
             /* Notably, this is the only exception, even VALU that
              * reads exec doesn't implicitly wait for va_exec.
@@ -1806,9 +1811,7 @@ parse_depctr_wait(const Instruction* instr)
          res.sa_sdst = 0;
          break;
       case aco_opcode::s_cbranch_scc0:
-      case aco_opcode::s_cbranch_scc1:
-         res.sa_sdst = 0;
-         break;
+      case aco_opcode::s_cbranch_scc1: res.sa_sdst = 0; break;
       default: break;
       }
    } else if (instr->isSALU()) {
@@ -1911,10 +1914,10 @@ create_instruction(aco_opcode opcode, Format format, uint32_t num_operands,
    inst->opcode = opcode;
    inst->format = format;
 
-   uint16_t operands_offset = size - offsetof(Instruction, operands);
-   inst->operands = aco::span<Operand>(operands_offset, num_operands);
-   uint16_t definitions_offset = (char*)inst->operands.end() - (char*)&inst->definitions;
-   inst->definitions = aco::span<Definition>(definitions_offset, num_definitions);
+   Operand* operands = (Operand*)((uint8_t*)data + size);
+   new (&inst->operands) decltype(inst->operands)(operands, num_operands);
+   Definition* definitions = (Definition*)inst->operands.end();
+   new (&inst->definitions) decltype(inst->definitions)(definitions, num_definitions);
 
    return inst;
 }
