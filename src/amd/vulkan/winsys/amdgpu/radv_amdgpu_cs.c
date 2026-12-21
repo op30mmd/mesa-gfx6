@@ -221,14 +221,25 @@ radv_amdgpu_cs_domain(const struct radeon_winsys *_ws)
    if (ws->cs_domain_mode == RADV_AMDGPU_CS_DOMAIN_GTT)
       return RADEON_DOMAIN_GTT;
 
-   /* On small-BAR GPUs (<= 256 MiB CPU-visible VRAM without ReBAR), keep
-    * transient command buffers in WC GTT so they do not compete for BAR space
-    * unless explicitly forced via RADV_PERFTEST=sam.
+   /* With ReBAR the BAR covers VRAM, but that doesn't mean VRAM is free.
+    * On GFX6 parts with small VRAM (Oland/Hainan are 1-2 GB), keep transient
+    * command buffers in cached GTT once VRAM is more than half used, so a
+    * submission doesn't force TTM to migrate active buffers. Without ReBAR,
+    * IBs are only put in VRAM while CPU-visible VRAM has headroom so they
+    * don't compete for BAR space (RADV_PERFTEST=sam forces VRAM).
     */
-   bool enough_vram = ws->info.all_vram_visible ||
-                      (ws->info.vram_vis_size_kb > (256 << 10) &&
-                       p_atomic_read_relaxed(&ws->alloc_tracker->allocated_vram_vis) * 2 <=
-                          (uint64_t)ws->info.vram_vis_size_kb * 1024);
+   bool enough_vram;
+   if (ws->info.all_vram_visible) {
+      const uint64_t allocated_vram = p_atomic_read_relaxed(&ws->alloc_tracker->allocated_vram) +
+                                      p_atomic_read_relaxed(&ws->alloc_tracker->allocated_vram_vis);
+
+      enough_vram = ws->info.gfx_level != GFX6 ||
+                    allocated_vram * 2 <= (uint64_t)ws->info.vram_size_kb * 1024;
+   } else {
+      enough_vram = ws->info.vram_vis_size_kb > (256 << 10) &&
+                    p_atomic_read_relaxed(&ws->alloc_tracker->allocated_vram_vis) * 2 <=
+                       (uint64_t)ws->info.vram_vis_size_kb * 1024;
+   }
 
    /* Bandwidth should be equivalent to at least PCIe 3.0 x8.
     * If there is no PCIe info, assume there is enough bandwidth.
