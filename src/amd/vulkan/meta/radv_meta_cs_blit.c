@@ -1514,6 +1514,25 @@ is_compute_faster(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_cs_
              !(dst_bpe_mask & (4 | 8 | 16) && mem_footprint < 2 * 1024 * 1024))
             return false;
       }
+   } else if (pdev->info.gfx_level == GFX6) {
+      /* Verified on Tahiti (mirrors the GFX6 rules in ac_should_use_compute_blit). Linear and
+       * 3D-tiled destinations are handled above, so this only applies to 2D-tiled ones.
+       */
+      if (is_clear) {
+         /* Compute clears are only faster up to 32 bpp with single sample. */
+         if (dst_bpe_mask > 4 || dst_image->vk.samples > 1)
+            return false;
+      } else if (is_resolve) {
+         /* Resolves are always faster as draws on GFX6. */
+         return false;
+      } else {
+         /* Copies: compute only for 4/8 bpp. 1-2 bpp were faster as draws, and the 16 bpp results
+          * depended on source tiling and image dimensionality that this heuristic doesn't know.
+          * MSAA copies were only measured without FMASK and only up to 2 bpp.
+          */
+         if (dst_image->vk.samples > 1 ? dst_bpe_mask >= 4 : (dst_bpe_mask != 4 && dst_bpe_mask != 8))
+            return false;
+      }
    } else {
       /* TODO: add heuristics for GFX6-9 */
       return false;
