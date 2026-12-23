@@ -197,8 +197,13 @@ radv_cp_dma_copy_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uin
    uint64_t main_src_va, main_dest_va;
    uint64_t skipped_size = 0, realign_size = 0;
 
-   if (!pdev->info.cp_dma_use_L2) {
-      /* Invalidate L2 in case "src_va" or "dest_va" were previously written through L2. */
+   if (!pdev->info.cp_dma_use_L2 && !cmd_buffer->state.dma_is_busy) {
+      /* Invalidate L2 in case "src_va" or "dest_va" were previously written through L2.
+       * CP DMA bypasses L2 when it can't use it, so it never dirties L2 itself and one
+       * invalidate per batch of copies is enough. Anything that dirtied L2 in between
+       * (render, shader or CP writes) is expected to have gone through its own barrier
+       * flush before the next CP DMA.
+       */
       cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
    }
 

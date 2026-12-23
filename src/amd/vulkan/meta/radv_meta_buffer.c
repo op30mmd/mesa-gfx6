@@ -99,11 +99,14 @@ radv_clear_copy_buffer_options(const struct radv_cmd_buffer *const cmd_buffer)
       .nir_options = &device->compiler_info.nir_options[MESA_SHADER_COMPUTE],
       .addr_user_data = true,
       .is_compute_queue = cmd_buffer->qf == RADV_QUEUE_COMPUTE,
-      /* Don't fail if CP DMA can't use L2. We prefer to use the compute path in that case.
+      /* Don't fail if CP DMA can't use L2, except on 6-CU GFX6 where the
+       * calibrated thresholds in ac_nir_meta_cs_clear_copy_buffer.c should
+       * decide between CP DMA and compute.
        * CP DMA (the fallback) doesn't support conditional rendering.
        */
       .fail_if_slow =
-         (pdev->drirc.performance.buffer_meta_path == RADV_BUFFER_META_PATH_AUTO && pdev->info.cp_dma_use_L2) &&
+         (pdev->drirc.performance.buffer_meta_path == RADV_BUFFER_META_PATH_AUTO &&
+          (pdev->info.cp_dma_use_L2 || (pdev->info.gfx_level == GFX6 && pdev->info.num_cu <= 6))) &&
          (!cmd_buffer->state.cond_render.enabled || cmd_buffer->state.cond_render.suspend_count),
    };
 
