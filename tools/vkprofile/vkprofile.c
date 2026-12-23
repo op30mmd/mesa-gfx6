@@ -487,6 +487,29 @@ fini(void)
    pthread_mutex_unlock(&drain_mtx);
 }
 
+/* Don't sample launcher processes (python, proton, wineboot, services, ...):
+ * they don't contain the driver we care about and signals there are pure risk.
+ */
+static bool
+vulkan_is_mapped(void)
+{
+   FILE *f = fopen("/proc/self/maps", "r");
+   bool found = false;
+   char line[4352];
+
+   if (!f)
+      return true;
+
+   while (fgets(line, sizeof(line), f)) {
+      if (strstr(line, "libvulkan")) {
+         found = true;
+         break;
+      }
+   }
+   fclose(f);
+   return found;
+}
+
 static void *
 sampler_main(void *arg)
 {
@@ -495,6 +518,8 @@ sampler_main(void *arg)
       .tv_sec = interval_us / 1000000,
       .tv_nsec = (interval_us % 1000000) * 1000,
    };
+   const bool wait_vulkan = !getenv("VKPROFILE_WAIT_VULKAN") || atoi(getenv("VKPROFILE_WAIT_VULKAN")) != 0;
+   bool vulkan_seen = !wait_vulkan;
 
    unsigned ticks = 0;
 
@@ -508,6 +533,13 @@ sampler_main(void *arg)
 
       if (atomic_load_explicit(&stopping, memory_order_acquire))
          break;
+
+      if (!vulkan_seen) {
+         if (!vulkan_is_mapped())
+            continue;
+         vulkan_seen = true;
+         fprintf(stderr, "vkprofile: libvulkan mapped, sampling pid %d\n", (int)getpid());
+      }
 
       /* Wine may install its own handler over ours; never deliver the
        * signal to it.

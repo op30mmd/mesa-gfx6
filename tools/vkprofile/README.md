@@ -63,6 +63,7 @@ For a 32-bit process (older Proton without WoW64), build with
 | `VKPROFILE_INTERVAL_US` | `1000` | sampling interval in microseconds |
 | `VKPROFILE_STACKS` | `0` | capture frame-pointer stacks (see below) |
 | `VKPROFILE_THREADS` | unset | comma-separated substrings; only matching thread names are sampled |
+| `VKPROFILE_WAIT_VULKAN` | `1` | only start sampling once libvulkan is mapped in the process |
 | `VKPROFILE_SIGNAL` | first unused RT signal | real-time signal used by the sampler |
 | `VKPROFILE_DISABLE` | unset | set to disable the profiler |
 
@@ -91,6 +92,9 @@ flame graph tool.
   care about, for example to keep Wine infrastructure threads untouched.
 - The sampler picks a signal that is unused at startup and stops sampling if
   another library (Wine does this) installs its own handler over it.
+- By default sampling only starts once libvulkan is mapped, so launcher and
+  service processes in a Proton chain are never touched. Set
+  `VKPROFILE_WAIT_VULKAN=0` to profile any process.
 - A forked child stops profiling; only the original process writes a capture.
 - Sampling the whole process counts time in DXVK and the game as well. Use
   `--module libvulkan_radeon` to focus on the driver; the module breakdown
