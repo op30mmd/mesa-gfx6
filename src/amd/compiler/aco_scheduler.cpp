@@ -1473,9 +1473,11 @@ schedule_program(Program* program)
 
    /* If we already have less waves than the minimum, don't reduce them further.
     * Otherwise, sacrifice some waves and use more VGPRs, in order to improve scheduling.
-    * On 6-CU, 64-bit-bus GFX6 (Oland/Hainan), preserve >= 5 waves/SIMD with 8-VGPR
-    * scheduling headroom so schedule_VMEM() can overlap texture/depth loads instead of
-    * hitting move_fail_pressure in lighting, particle, and foliage shaders.
+    * On 6-CU, 64-bit-bus GFX6 (Oland/Hainan), favour occupancy over VGPR headroom:
+    * require >= 5 waves/SIMD and cap the extra VGPR allowance at 8 instead of 12,
+    * so latency hiding relies on more resident waves rather than wider scheduling.
+    * This is an ACO latency-model tradeoff, not a measurement; validate it with a
+    * fossil database on real hardware.
     */
    int vgpr_demand = std::max<int>(24, usage.vgpr) + (is_small_gfx6 ? 8 : 12) * reg_file_multiple;
    int target_waves = std::max(wave_minimum, program->dev.physical_vgprs / vgpr_demand);
