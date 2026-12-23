@@ -148,10 +148,17 @@ radv_transfer_queue_enabled(const struct radv_physical_device *pdev)
         !pdev->drirc.performance.enable_transfer_queue))
       return false;
 
-   if (!radv_compute_queue_enabled(pdev))
+   if (pdev->info.gfx_level == GFX6) {
+      /* GFX6 has no separate MEC queue: the gang follower is submitted to the
+       * unified graphics/compute ring, so only the graphics ring is required.
+       */
+      if (!pdev->info.has_graphics)
+         return false;
+   } else if (!radv_compute_queue_enabled(pdev)) {
       return false;
+   }
 
-   return pdev->info.gfx_level >= GFX7 && !(instance->queue_disable_flags & RADV_QUEUE_DISABLE_TRANSFER);
+   return !(instance->queue_disable_flags & RADV_QUEUE_DISABLE_TRANSFER);
 }
 
 static bool

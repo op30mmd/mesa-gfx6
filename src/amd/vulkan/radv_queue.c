@@ -1428,6 +1428,7 @@ radv_create_gang_wait_preambles_postambles(struct radv_queue *queue)
    struct radv_device *device = radv_queue_device(queue);
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const enum amd_ip_type ip = radv_queue_family_to_ring(pdev, queue->state.qf);
+   const enum amd_ip_type follower_ip = radv_queue_family_to_ring(pdev, RADV_QUEUE_COMPUTE);
 
    if (queue->gang_sem_bo)
       return VK_SUCCESS;
@@ -1483,11 +1484,11 @@ radv_create_gang_wait_preambles_postambles(struct radv_queue *queue)
    if (r != VK_SUCCESS)
       goto fail;
 
-   r = radv_create_cmd_stream(device, AMD_IP_COMPUTE, false, &ace_pre_cs);
+   r = radv_create_cmd_stream(device, follower_ip, false, &ace_pre_cs);
    if (r != VK_SUCCESS)
       goto fail;
 
-   r = radv_create_cmd_stream(device, AMD_IP_COMPUTE, false, &ace_post_cs);
+   r = radv_create_cmd_stream(device, follower_ip, false, &ace_post_cs);
    if (r != VK_SUCCESS)
       goto fail;
 

@@ -1921,7 +1921,10 @@ static bool
 radv_gang_is_coherent(const struct radeon_info *const info, const enum amd_ip_type leader_ip,
                       ASSERTED enum amd_ip_type follower_ip)
 {
-   assert(follower_ip == AMD_IP_COMPUTE);
+   /* GFX6 has no separate MEC queue, so the follower runs on the unified graphics
+    * ring there; everywhere else it is the ACE ring.
+    */
+   assert(follower_ip == AMD_IP_COMPUTE || follower_ip == AMD_IP_GFX);
 
    /* GFX and ACE CP are always coherent. */
    if (leader_ip == AMD_IP_GFX)
@@ -2150,13 +2153,17 @@ bool
 radv_gang_init(struct radv_cmd_buffer *cmd_buffer)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
    VkResult result;
 
    if (cmd_buffer->gang.cs)
       return true;
 
-   result = radv_create_cmd_stream(device, AMD_IP_COMPUTE, cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY,
-                                   &cmd_buffer->gang.cs);
+   /* Use the ring that compute is mapped to: on GFX6 that is the unified graphics
+    * ring, because the fork doesn't expose a separate MEC queue there.
+    */
+   result = radv_create_cmd_stream(device, radv_queue_family_to_ring(pdev, RADV_QUEUE_COMPUTE),
+                                   cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY, &cmd_buffer->gang.cs);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       return false;
