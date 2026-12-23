@@ -163,6 +163,96 @@ push_sample(struct ring *r, uint32_t tid, unsigned depth, uintptr_t pc)
    atomic_store_explicit(&r->head, head + 1, memory_order_release);
 }
 
+/* Wine uses real-time signals internally (and installs its own handlers at
+ * startup), so pick a signal that is currently unused and stop sampling if the
+ * disposition changes under us.
+ */
+static int
+pick_sample_signal(void)
+{
+   const char *env = getenv("VKPROFILE_SIGNAL");
+   if (env)
+      return atoi(env);
+
+   sigset_t mask;
+   pthread_sigmask(SIG_SETMASK, NULL, &mask);
+
+   for (int sig = SIGRTMAX - 1; sig >= SIGRTMIN; sig--) {
+      struct sigaction old;
+      if (sigaction(sig, NULL, &old) != 0)
+         continue;
+      if (old.sa_handler != SIG_DFL || (old.sa_flags & SA_SIGINFO))
+         continue;
+      if (sigismember(&mask, sig))
+         continue;
+      return sig;
+   }
+
+   return SIGRTMAX - 1;
+}
+
+#define TID_CACHE_SIZE 1024
+
+struct tid_cache_entry {
+   pid_t tid;
+   uint64_t expires_ns;
+   bool blocked;
+};
+
+static struct tid_cache_entry tid_cache[TID_CACHE_SIZE];
+
+static uint64_t
+now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+/* A thread that blocks our signal would just accumulate pending signals, and
+ * Wine blocks many real-time signals on purpose. Check /proc once per second
+ * and skip such threads.
+ */
+static bool
+thread_blocks_sample_signal(pid_t tid)
+{
+   const uint64_t now = now_ns();
+   struct tid_cache_entry *entry = NULL, *oldest = &tid_cache[0];
+
+   for (unsigned i = 0; i < TID_CACHE_SIZE; i++) {
+      if (tid_cache[i].tid == tid) {
+         entry = &tid_cache[i];
+         break;
+      }
+      if (!tid_cache[i].tid && !entry)
+         entry = &tid_cache[i];
+      if (tid_cache[i].expires_ns < oldest->expires_ns)
+         oldest = &tid_cache[i];
+   }
+   if (!entry)
+      entry = oldest;
+
+   if (entry->tid == tid && entry->expires_ns > now)
+      return entry->blocked;
+
+   char path[64], line[256];
+   unsigned long long sigblk = 0;
+   snprintf(path, sizeof(path), "/proc/self/task/%d/status", tid);
+   FILE *f = fopen(path, "r");
+   if (!f)
+      return true;
+   while (fgets(line, sizeof(line), f)) {
+      if (sscanf(line, "SigBlk: %llx", &sigblk) == 1)
+         break;
+   }
+   fclose(f);
+
+   entry->tid = tid;
+   entry->blocked = sigblk & (1ull << (sample_signal - 1));
+   entry->expires_ns = now + 1000000000ull;
+   return entry->blocked;
+}
+
 static void
 sample_handler(int sig, siginfo_t *si, void *uc_)
 {
@@ -392,6 +482,17 @@ sampler_main(void *arg)
       if (atomic_load_explicit(&stopping, memory_order_acquire))
          break;
 
+      /* Wine may install its own handler over ours; never deliver the
+       * signal to it.
+       */
+      struct sigaction cur;
+      if (sigaction(sample_signal, NULL, &cur) != 0 || !(cur.sa_flags & SA_SIGINFO) ||
+          cur.sa_sigaction != sample_handler) {
+         fprintf(stderr, "vkprofile: signal %d was taken over, stopping sampling\n", sample_signal);
+         atomic_store(&stopping, true);
+         break;
+      }
+
       DIR *dir = opendir("/proc/self/task");
       if (dir) {
          const pid_t pid = getpid();
@@ -402,6 +503,8 @@ sampler_main(void *arg)
             char *end;
             long tid = strtol(de->d_name, &end, 10);
             if (*end || tid <= 0 || tid == self)
+               continue;
+            if (thread_blocks_sample_signal((pid_t)tid))
                continue;
             tgkill(pid, (pid_t)tid, sample_signal);
          }
@@ -454,7 +557,7 @@ init(void)
    if (getenv("VKPROFILE_STACKS"))
       capture_stacks = atoi(getenv("VKPROFILE_STACKS")) != 0;
 
-   sample_signal = getenv("VKPROFILE_SIGNAL") ? atoi(getenv("VKPROFILE_SIGNAL")) : SIGRTMAX - 1;
+   sample_signal = pick_sample_signal();
 
    rings = mmap(NULL, sizeof(struct ring) * MAX_RINGS, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
