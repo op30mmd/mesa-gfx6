@@ -5,9 +5,9 @@
  * SPDX-License-Identifier: MIT
  *
  * LD_PRELOAD this library into a process that uses a Vulkan driver. Once
- * libvulkan is mapped, a perf event (CPU clock, inherited by all threads) is
- * opened for the process and a reader thread drains its ring buffer into a
- * binary file that vkprofile-symbolize.py turns into a report.
+ * libvulkan is mapped, a perf event (CPU clock) is opened for every thread of
+ * the process and a reader thread drains the ring buffers into a binary file
+ * that vkprofile-symbolize.py turns into a report.
  *
  * No signal handler is installed in the target process. That matters under
  * Wine/WoW64, where 32-bit PE code runs in 32-bit compatibility mode and a
@@ -25,6 +25,7 @@
  */
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/perf_event.h>
@@ -48,8 +49,9 @@
 
 #define MAX_MODULES 512
 #define MAX_COMMS 1024
+#define MAX_EVENTS 128
 #define MAX_DEPTH 16
-#define PERF_DATA_PAGES 64 /* 256 KiB ring */
+#define PERF_DATA_PAGES 16 /* 64 KiB ring per thread */
 
 struct capture_record {
    uint32_t tid;
@@ -68,6 +70,16 @@ struct comm_entry {
    char name[17];
 };
 
+struct thread_event {
+   int fd;
+   struct perf_event_mmap_page *meta;
+   size_t mmap_size;
+   uint32_t tid;
+};
+
+static struct thread_event thread_events[MAX_EVENTS];
+static unsigned num_thread_events;
+
 static struct module_entry module_table[MAX_MODULES];
 static unsigned num_modules;
 
@@ -82,9 +94,6 @@ static unsigned long samples_lost;
 static pthread_mutex_t drain_mtx = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool stopping;
 static bool profiling_enabled;
-static int perf_fd = -1;
-static struct perf_event_mmap_page *perf_meta;
-static size_t perf_mmap_size;
 static long interval_us = 1000;
 static bool capture_stacks;
 
@@ -189,43 +198,37 @@ write_record(uint32_t tid, unsigned depth, uint64_t pc)
    fwrite(&rec, sizeof(rec), 1, out_file);
 }
 
-static inline const char *
-ring_data(void)
-{
-   return (const char *)perf_meta + perf_meta->data_offset;
-}
-
-static inline uint64_t
-ring_mask(void)
-{
-   return perf_meta->data_size - 1;
-}
-
-/* Consume all records currently in the perf ring. */
+/* Copy "bytes" from the ring at absolute position "pos" into dst, handling the
+ * wrap at the end of the ring.
+ */
 static void
-drain_perf_locked(void)
+ring_read(const struct perf_event_mmap_page *meta, const char *data, uint64_t pos, void *dst, uint64_t bytes)
 {
-   uint64_t head = __atomic_load_n(&perf_meta->data_head, __ATOMIC_ACQUIRE);
-   uint64_t tail = perf_meta->data_tail;
-   const uint64_t mask = ring_mask();
-   const char *data = ring_data();
+   const uint64_t mask = meta->data_size - 1;
+   const uint64_t o = pos & mask;
+
+   if (o + bytes <= meta->data_size) {
+      memcpy(dst, data + o, bytes);
+   } else {
+      const uint64_t first = meta->data_size - o;
+      memcpy(dst, data + o, first);
+      memcpy((char *)dst + first, data, bytes - first);
+   }
+}
+
+/* Consume all records currently in one perf ring. */
+static void
+drain_event_locked(struct thread_event *ev)
+{
+   struct perf_event_mmap_page *meta = ev->meta;
+   uint64_t head = __atomic_load_n(&meta->data_head, __ATOMIC_ACQUIRE);
+   uint64_t tail = meta->data_tail;
+   const char *data = (const char *)meta + meta->data_offset;
 
    while (tail < head) {
       struct perf_event_header hdr;
-      char tmp[sizeof(hdr)];
-      const uint64_t off = tail & mask;
 
-      /* Headers don't wrap in practice because they are small and the ring is
-       * page aligned, but copy defensively.
-       */
-      if (off + sizeof(hdr) <= perf_meta->data_size) {
-         memcpy(&hdr, data + off, sizeof(hdr));
-      } else {
-         const uint64_t first = perf_meta->data_size - off;
-         memcpy(tmp, data + off, first);
-         memcpy(tmp + first, data, sizeof(hdr) - first);
-         memcpy(&hdr, tmp, sizeof(hdr));
-      }
+      ring_read(meta, data, tail, &hdr, sizeof(hdr));
 
       if (hdr.size < sizeof(hdr) || tail + hdr.size > head)
          break;
@@ -240,21 +243,10 @@ drain_perf_locked(void)
          uint32_t pid_tid[2];
          uint64_t ip;
 
-#define READ_RING(dst, bytes)                                                                                          \
-   do {                                                                                                               \
-      const uint64_t o = pos & mask;                                                                                   \
-      if (o + (bytes) <= perf_meta->data_size) {                                                                       \
-         memcpy((dst), data + o, (bytes));                                                                             \
-      } else {                                                                                                        \
-         const uint64_t first = perf_meta->data_size - o;                                                              \
-         memcpy((dst), data + o, first);                                                                               \
-         memcpy((char *)(dst) + first, data, (bytes)-first);                                                           \
-      }                                                                                                               \
-      pos += (bytes);                                                                                                 \
-   } while (0)
-
-         READ_RING(pid_tid, sizeof(pid_tid));
-         READ_RING(&ip, sizeof(ip));
+         ring_read(meta, data, pos, pid_tid, sizeof(pid_tid));
+         pos += sizeof(pid_tid);
+         ring_read(meta, data, pos, &ip, sizeof(ip));
+         pos += sizeof(ip);
 
          const uint32_t tid = pid_tid[1];
          add_comm(tid);
@@ -262,11 +254,13 @@ drain_perf_locked(void)
 
          if (capture_stacks) {
             uint64_t nr;
-            READ_RING(&nr, sizeof(nr));
+            ring_read(meta, data, pos, &nr, sizeof(nr));
+            pos += sizeof(nr);
             nr = MIN2(nr, 128);
             for (uint64_t i = 0; i < nr; i++) {
                uint64_t frame;
-               READ_RING(&frame, sizeof(frame));
+               ring_read(meta, data, pos, &frame, sizeof(frame));
+               pos += sizeof(frame);
                /* The first entry is the sampled IP itself. */
                if (i == 0 && frame == ip)
                   continue;
@@ -275,25 +269,25 @@ drain_perf_locked(void)
             }
          }
 
-#undef READ_RING
-
          samples_written++;
       } else if (hdr.type == PERF_RECORD_LOST) {
          /* struct perf_event_lost: header, u64 id, u64 lost */
-         uint64_t lost;
-         const uint64_t o = (tail + sizeof(hdr)) & mask;
-         const uint64_t o2 = (o + sizeof(uint64_t)) & mask;
-         if (o2 + sizeof(lost) <= perf_meta->data_size)
-            memcpy(&lost, data + o2, sizeof(lost));
-         else
-            lost = 1;
+         uint64_t lost = 1;
+         ring_read(meta, data, tail + sizeof(hdr) + sizeof(uint64_t), &lost, sizeof(lost));
          samples_lost += lost;
       }
 
       tail += hdr.size;
    }
 
-   perf_meta->data_tail = tail;
+   __atomic_store_n(&meta->data_tail, tail, __ATOMIC_RELEASE);
+}
+
+static void
+drain_all_locked(void)
+{
+   for (unsigned i = 0; i < num_thread_events; i++)
+      drain_event_locked(&thread_events[i]);
 }
 
 static int
@@ -302,9 +296,14 @@ perf_event_open(struct perf_event_attr *attr, pid_t pid, int cpu, int group_fd, 
    return (int)syscall(__NR_perf_event_open, attr, pid, cpu, group_fd, flags);
 }
 
+static void close_thread_event(struct thread_event *ev);
+
 static bool
-perf_setup(void)
+open_thread_event(uint32_t tid)
 {
+   if (num_thread_events >= MAX_EVENTS)
+      return false;
+
    struct perf_event_attr attr = {
       .type = PERF_TYPE_SOFTWARE,
       .size = sizeof(attr),
@@ -312,97 +311,122 @@ perf_setup(void)
       .sample_period = (uint64_t)interval_us * 1000,
       .sample_type = PERF_SAMPLE_TID | PERF_SAMPLE_IP | (capture_stacks ? PERF_SAMPLE_CALLCHAIN : 0),
       .disabled = 1,
-      .inherit = 1,
+      .inherit = 0,
       .exclude_kernel = 1,
       .exclude_hv = 1,
       .wakeup_events = 1,
-      .sample_id_all = 1,
-      .sample_max_stack = MAX_DEPTH,
+      .sample_id_all = 0,
+      .sample_max_stack = capture_stacks ? MAX_DEPTH : 0,
    };
 
-   perf_fd = perf_event_open(&attr, 0, -1, -1, 0);
-   if (perf_fd < 0) {
-      fprintf(stderr, "vkprofile: perf_event_open failed: %s (check kernel.perf_event_paranoid)\n",
-              strerror(errno));
+   int fd = perf_event_open(&attr, (pid_t)tid, -1, -1, 0);
+   if (fd < 0) {
+      if (errno == EPERM || errno == EACCES) {
+         static bool complained;
+         if (!complained) {
+            fprintf(stderr, "vkprofile: perf_event_open failed: %s (check kernel.perf_event_paranoid)\n",
+                    strerror(errno));
+            complained = true;
+         }
+      }
       return false;
    }
 
-   perf_mmap_size = (1 + PERF_DATA_PAGES) * (size_t)sysconf(_SC_PAGESIZE);
-   void *map = mmap(NULL, perf_mmap_size, PROT_READ | PROT_WRITE, MAP_SHARED, perf_fd, 0);
+   const size_t mmap_size = (1 + PERF_DATA_PAGES) * (size_t)sysconf(_SC_PAGESIZE);
+   void *map = mmap(NULL, mmap_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
    if (map == MAP_FAILED) {
-      fprintf(stderr, "vkprofile: perf mmap failed: %s\n", strerror(errno));
-      close(perf_fd);
-      perf_fd = -1;
-      return false;
-   }
-   perf_meta = map;
-
-   if (ioctl(perf_fd, PERF_EVENT_IOC_ENABLE, 0) != 0) {
-      fprintf(stderr, "vkprofile: cannot enable perf event: %s\n", strerror(errno));
-      munmap(perf_meta, perf_mmap_size);
-      perf_meta = NULL;
-      close(perf_fd);
-      perf_fd = -1;
+      static bool complained;
+      if (!complained) {
+         fprintf(stderr, "vkprofile: perf mmap failed: %s\n", strerror(errno));
+         complained = true;
+      }
+      close(fd);
       return false;
    }
 
+   struct thread_event *ev = &thread_events[num_thread_events++];
+   ev->fd = fd;
+   ev->meta = map;
+   ev->mmap_size = mmap_size;
+   ev->tid = tid;
+
+   ioctl(fd, PERF_EVENT_IOC_ENABLE, 0);
    return true;
+}
+
+static void
+close_thread_event(struct thread_event *ev)
+{
+   if (ev->fd < 0)
+      return;
+
+   ioctl(ev->fd, PERF_EVENT_IOC_DISABLE, 0);
+   drain_event_locked(ev);
+   munmap(ev->meta, ev->mmap_size);
+   close(ev->fd);
+   ev->fd = -1;
+   ev->meta = NULL;
+}
+
+/* Open an event for every thread that doesn't have one and close events for
+ * threads that are gone. Called from the reader thread only.
+ */
+static void
+scan_threads(void)
+{
+   uint32_t tids[MAX_EVENTS * 2];
+   unsigned num_tids = 0;
+   DIR *dir = opendir("/proc/self/task");
+
+   if (!dir)
+      return;
+
+   struct dirent *de;
+   while ((de = readdir(dir)) && num_tids < sizeof(tids) / sizeof(tids[0])) {
+      char *end;
+      const long tid = strtol(de->d_name, &end, 10);
+      if (*end || tid <= 0)
+         continue;
+      tids[num_tids++] = (uint32_t)tid;
+   }
+   closedir(dir);
+
+   for (unsigned t = 0; t < num_tids; t++) {
+      bool found = false;
+      for (unsigned i = 0; i < num_thread_events; i++) {
+         if (thread_events[i].fd >= 0 && thread_events[i].tid == tids[t]) {
+            found = true;
+            break;
+         }
+      }
+      if (!found)
+         open_thread_event(tids[t]);
+   }
+
+   /* Close events for exited threads and compact the array. */
+   unsigned dst = 0;
+   for (unsigned i = 0; i < num_thread_events; i++) {
+      bool alive = false;
+      for (unsigned t = 0; t < num_tids; t++) {
+         if (tids[t] == thread_events[i].tid) {
+            alive = true;
+            break;
+         }
+      }
+      if (!alive)
+         close_thread_event(&thread_events[i]);
+      if (thread_events[i].fd >= 0)
+         thread_events[dst++] = thread_events[i];
+   }
+   num_thread_events = dst;
 }
 
 static void
 perf_teardown(void)
 {
-   if (perf_fd < 0)
-      return;
-
-   ioctl(perf_fd, PERF_EVENT_IOC_DISABLE, 0);
-   drain_perf_locked();
-   munmap(perf_meta, perf_mmap_size);
-   close(perf_fd);
-   perf_meta = NULL;
-   perf_fd = -1;
-}
-
-static void *
-reader_main(void *arg)
-{
-   (void)arg;
-   const bool wait_vulkan = !getenv("VKPROFILE_WAIT_VULKAN") || atoi(getenv("VKPROFILE_WAIT_VULKAN")) != 0;
-   bool started = false;
-   unsigned ticks = 0;
-
-   while (!atomic_load_explicit(&stopping, memory_order_acquire)) {
-      struct pollfd pfd = {.fd = perf_fd, .events = POLLIN};
-
-      /* Wait for samples, but wake up regularly to check the module list and
-       * the stopping flag. When the perf event isn't open yet, just sleep.
-       */
-      if (perf_fd >= 0) {
-         poll(&pfd, 1, 100);
-      } else {
-         struct timespec ts = {.tv_sec = 0, .tv_nsec = 10 * 1000 * 1000};
-         nanosleep(&ts, NULL);
-      }
-
-      if (!started) {
-         if (wait_vulkan && !vulkan_is_mapped())
-            continue;
-         if (!perf_setup())
-            break;
-         started = true;
-         fprintf(stderr, "vkprofile: libvulkan mapped, sampling pid %d\n", (int)getpid());
-      }
-
-      pthread_mutex_lock(&drain_mtx);
-      if (out_file) {
-         if (++ticks % 16 == 0)
-            snapshot_modules_locked();
-         drain_perf_locked();
-      }
-      pthread_mutex_unlock(&drain_mtx);
-   }
-
-   return NULL;
+   for (unsigned i = 0; i < num_thread_events; i++)
+      close_thread_event(&thread_events[i]);
+   num_thread_events = 0;
 }
 
 static void
@@ -456,6 +480,7 @@ fini(void)
 
    if (out_file) {
       snapshot_modules_locked();
+      drain_all_locked();
       perf_teardown();
       write_footer_locked();
       fflush(out_file);
@@ -468,6 +493,41 @@ fini(void)
    }
 
    pthread_mutex_unlock(&drain_mtx);
+}
+
+static void *
+reader_main(void *arg)
+{
+   (void)arg;
+   const bool wait_vulkan = !getenv("VKPROFILE_WAIT_VULKAN") || atoi(getenv("VKPROFILE_WAIT_VULKAN")) != 0;
+   bool started = false;
+   unsigned ticks = 0;
+   const struct timespec ts = {.tv_sec = 0, .tv_nsec = 10 * 1000 * 1000};
+
+   while (!atomic_load_explicit(&stopping, memory_order_acquire)) {
+      nanosleep(&ts, NULL);
+
+      if (atomic_load_explicit(&stopping, memory_order_acquire))
+         break;
+
+      if (!started) {
+         if (wait_vulkan && !vulkan_is_mapped())
+            continue;
+         fprintf(stderr, "vkprofile: libvulkan mapped, sampling pid %d\n", (int)getpid());
+         started = true;
+      }
+
+      pthread_mutex_lock(&drain_mtx);
+      if (out_file) {
+         scan_threads();
+         if (++ticks % 64 == 0)
+            snapshot_modules_locked();
+         drain_all_locked();
+      }
+      pthread_mutex_unlock(&drain_mtx);
+   }
+
+   return NULL;
 }
 
 __attribute__((constructor)) static void
@@ -498,6 +558,9 @@ init(void)
       capture_stacks = atoi(getenv("VKPROFILE_STACKS")) != 0;
 
    atomic_init(&stopping, false);
+
+   for (unsigned i = 0; i < MAX_EVENTS; i++)
+      thread_events[i].fd = -1;
 
    out_file = fopen(out, "wb");
    if (!out_file)
