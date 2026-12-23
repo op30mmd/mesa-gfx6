@@ -235,19 +235,19 @@ drain_event_locked(struct thread_event *ev)
          break;
 
       if (hdr.type == PERF_RECORD_SAMPLE) {
-         /* Fields in sample_type order:
-          *   PERF_SAMPLE_TID: pid, tid
+         /* Fields are emitted in PERF_SAMPLE_* bit order:
           *   PERF_SAMPLE_IP:  ip
+          *   PERF_SAMPLE_TID: pid, tid
           *   PERF_SAMPLE_CALLCHAIN (optional): nr, ips[]
           */
          uint64_t pos = tail + sizeof(hdr);
          uint32_t pid_tid[2];
          uint64_t ip;
 
-         ring_read(meta, data, pos, pid_tid, sizeof(pid_tid));
-         pos += sizeof(pid_tid);
          ring_read(meta, data, pos, &ip, sizeof(ip));
          pos += sizeof(ip);
+         ring_read(meta, data, pos, pid_tid, sizeof(pid_tid));
+         pos += sizeof(pid_tid);
 
          const uint32_t tid = pid_tid[1];
          add_comm(tid);
