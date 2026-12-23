@@ -474,7 +474,6 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
    if (result != VK_SUCCESS) {
       radv_amdgpu_cs_set_error(cs, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
-      return;
    }
 
    cs->ib_mapped = radv_buffer_map(&cs->ws->base, cs->ib_buffer);
