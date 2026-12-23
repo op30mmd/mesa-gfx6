@@ -1042,7 +1042,8 @@ radv_image_can_fast_clear(const struct radv_device *device, const struct radv_im
       if (!radv_image_has_htile(image))
          return false;
 
-      if (pdev->info.gfx_level == GFX6 && pdev->info.num_cu <= 6) {
+      if (pdev->info.gfx_level == GFX6 && pdev->info.num_cu <= 6 &&
+          !pdev->drirc.performance.gfx6_sampled_depth_compression) {
          if (image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR |
                                 VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR))
             return false;
@@ -1669,6 +1670,7 @@ radv_layout_is_htile_compressed(const struct radv_device *device, const struct r
       return false;
 
    if (pdev->info.gfx_level == GFX6 && pdev->info.num_cu <= 6 && image->vk.samples == 1 &&
+       !pdev->drirc.performance.gfx6_sampled_depth_compression &&
        (image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR |
                            VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR)))
       return false;
