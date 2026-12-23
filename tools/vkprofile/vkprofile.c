@@ -94,6 +94,7 @@ static unsigned long samples_lost;
 static pthread_mutex_t drain_mtx = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool stopping;
 static bool profiling_enabled;
+static atomic_bool sampling_started;
 static long interval_us = 1000;
 static bool capture_stacks;
 
@@ -487,9 +488,15 @@ fini(void)
       fclose(out_file);
       out_file = NULL;
 
-      fprintf(stderr, "vkprofile: wrote %lu samples to %s\n", samples_written, capture_path);
-      if (samples_lost)
-         fprintf(stderr, "vkprofile: %lu samples lost (ring full)\n", samples_lost);
+      if (!atomic_load(&sampling_started)) {
+         /* This process never mapped libvulkan (launcher, service, ...): don't
+          * leave an empty capture behind or spam the log. */
+         unlink(capture_path);
+      } else {
+         fprintf(stderr, "vkprofile: wrote %lu samples to %s\n", samples_written, capture_path);
+         if (samples_lost)
+            fprintf(stderr, "vkprofile: %lu samples lost (ring full)\n", samples_lost);
+      }
    }
 
    pthread_mutex_unlock(&drain_mtx);
@@ -515,6 +522,7 @@ reader_main(void *arg)
             continue;
          fprintf(stderr, "vkprofile: libvulkan mapped, sampling pid %d\n", (int)getpid());
          started = true;
+         atomic_store(&sampling_started, true);
       }
 
       pthread_mutex_lock(&drain_mtx);
