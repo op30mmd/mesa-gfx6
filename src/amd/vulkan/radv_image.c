@@ -873,13 +873,14 @@ radv_image_alloc_single_sample_cmask(const struct radv_device *device, const str
        (image->vk.usage & VK_IMAGE_USAGE_2_HOST_TRANSFER_BIT_KHR))
       return;
 
-   /* On 6-CU GFX6 (no TC-compat CMASK), skip CMASK for sampled, input-attachment,
-    * or transfer-source single-sample color RTs so layout transitions never emit
+   /* On 6-CU GFX6 (no TC-compat CMASK), skip CMASK for sampled or input-attachment
+    * single-sample color RTs so layout transitions never emit
     * FAST_CLEAR_ELIMINATE meta draws, WAIT_MEM_64 predication, or CB_META stalls.
+    * TRANSFER_SRC is handled by the layout transition (CMASK is decompressed
+    * before the image is used as a transfer source), so don't disable it for that.
     */
    if (pdev->info.gfx_level == GFX6 && pdev->info.num_cu <= 6 &&
-       (image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR | VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR |
-                           VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR)))
+       (image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR | VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR)))
       return;
 
    assert(image->vk.samples == 1);
@@ -1043,8 +1044,7 @@ radv_image_can_fast_clear(const struct radv_device *device, const struct radv_im
 
       if (pdev->info.gfx_level == GFX6 && pdev->info.num_cu <= 6) {
          if (image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR |
-                                VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR |
-                                VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR))
+                                VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR))
             return false;
       }
 
@@ -1670,8 +1670,7 @@ radv_layout_is_htile_compressed(const struct radv_device *device, const struct r
 
    if (pdev->info.gfx_level == GFX6 && pdev->info.num_cu <= 6 && image->vk.samples == 1 &&
        (image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR |
-                           VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR |
-                           VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR)))
+                           VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR)))
       return false;
 
    switch (layout) {
