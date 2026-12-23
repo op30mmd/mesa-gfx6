@@ -20,6 +20,7 @@
 #include "vk_debug_utils.h"
 #include "vk_log.h"
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <fcntl.h>
@@ -63,11 +64,25 @@ oland_dbg_domain_str(uint32_t domain)
 }
 
 /* Emitted only on allocation failure, so it stays cheap during normal play. */
+static inline bool
+oland_dbg_oom_enabled(void)
+{
+   static int enabled = -1;
+
+   if (unlikely(enabled < 0))
+      enabled = debug_get_bool_option("RADV_OLAND_DBG_OOM", false) ? 1 : 0;
+
+   return unlikely(enabled > 0);
+}
+
 static void
 oland_dbg_oom(const struct radv_physical_device *pdev, uint64_t alloc_size, uint32_t heap_index,
               uint32_t domain, VkResult result)
 {
    static uint64_t count;
+
+   if (!oland_dbg_oom_enabled())
+      return;
 
    uint64_t cur_count = p_atomic_inc_return(&count);
    uint64_t vram = oland_dbg_read_meminfo(pdev, "mem_info_vram_used");
