@@ -197,6 +197,7 @@ struct tid_cache_entry {
    pid_t tid;
    uint64_t expires_ns;
    bool blocked;
+   char comm[17];
 };
 
 static struct tid_cache_entry tid_cache[TID_CACHE_SIZE];
@@ -209,12 +210,17 @@ now_ns(void)
    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 
+#define MAX_FILTER_TOKENS 16
+
+static char filter_tokens[MAX_FILTER_TOKENS][32];
+static unsigned num_filter_tokens;
+
 /* A thread that blocks our signal would just accumulate pending signals, and
  * Wine blocks many real-time signals on purpose. Check /proc once per second
- * and skip such threads.
+ * and skip such threads (and threads excluded by VKPROFILE_THREADS).
  */
-static bool
-thread_blocks_sample_signal(pid_t tid)
+static struct tid_cache_entry *
+get_tid_cache(pid_t tid)
 {
    const uint64_t now = now_ns();
    struct tid_cache_entry *entry = NULL, *oldest = &tid_cache[0];
@@ -233,24 +239,45 @@ thread_blocks_sample_signal(pid_t tid)
       entry = oldest;
 
    if (entry->tid == tid && entry->expires_ns > now)
-      return entry->blocked;
+      return entry;
 
    char path[64], line[256];
    unsigned long long sigblk = 0;
+   char comm[17] = "?";
    snprintf(path, sizeof(path), "/proc/self/task/%d/status", tid);
    FILE *f = fopen(path, "r");
-   if (!f)
-      return true;
-   while (fgets(line, sizeof(line), f)) {
-      if (sscanf(line, "SigBlk: %llx", &sigblk) == 1)
-         break;
+   if (f) {
+      while (fgets(line, sizeof(line), f)) {
+         if (sscanf(line, "SigBlk: %llx", &sigblk) == 1)
+            continue;
+         sscanf(line, "Name: %16s", comm);
+      }
+      fclose(f);
    }
-   fclose(f);
 
    entry->tid = tid;
    entry->blocked = sigblk & (1ull << (sample_signal - 1));
    entry->expires_ns = now + 1000000000ull;
-   return entry->blocked;
+   snprintf(entry->comm, sizeof(entry->comm), "%s", comm);
+   return entry;
+}
+
+static bool
+thread_should_sample(pid_t tid)
+{
+   const struct tid_cache_entry *entry = get_tid_cache(tid);
+
+   if (entry->blocked)
+      return false;
+
+   if (!num_filter_tokens)
+      return true;
+
+   for (unsigned i = 0; i < num_filter_tokens; i++) {
+      if (strstr(entry->comm, filter_tokens[i]))
+         return true;
+   }
+   return false;
 }
 
 static void
@@ -504,7 +531,7 @@ sampler_main(void *arg)
             long tid = strtol(de->d_name, &end, 10);
             if (*end || tid <= 0 || tid == self)
                continue;
-            if (thread_blocks_sample_signal((pid_t)tid))
+            if (!thread_should_sample((pid_t)tid))
                continue;
             tgkill(pid, (pid_t)tid, sample_signal);
          }
@@ -522,6 +549,15 @@ sampler_main(void *arg)
    }
 
    return NULL;
+}
+
+static void
+atfork_child(void)
+{
+   /* Only the forking thread survives: stop sampling and never let the
+    * destructor touch the parent's capture.
+    */
+   profiling_enabled = false;
 }
 
 __attribute__((constructor)) static void
@@ -558,6 +594,17 @@ init(void)
       capture_stacks = atoi(getenv("VKPROFILE_STACKS")) != 0;
 
    sample_signal = pick_sample_signal();
+
+   const char *threads = getenv("VKPROFILE_THREADS");
+   if (threads) {
+      char *copy = strdup(threads);
+      char *save = NULL;
+      for (char *tok = strtok_r(copy, ",", &save); tok && num_filter_tokens < MAX_FILTER_TOKENS;
+           tok = strtok_r(NULL, ",", &save)) {
+         snprintf(filter_tokens[num_filter_tokens++], sizeof(filter_tokens[0]), "%s", tok);
+      }
+      free(copy);
+   }
 
    rings = mmap(NULL, sizeof(struct ring) * MAX_RINGS, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -599,6 +646,8 @@ init(void)
    if (pthread_create(&thread, NULL, sampler_main, NULL) != 0)
       return;
    pthread_detach(thread);
+
+   pthread_atfork(NULL, NULL, atfork_child);
 
    profiling_enabled = true;
    fprintf(stderr, "vkprofile: sampling every %ld us into %s\n", interval_us, capture_path);
