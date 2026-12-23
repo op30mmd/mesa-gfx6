@@ -88,6 +88,9 @@ static pid_t initial_pid;
 static struct comm_entry comms[MAX_COMMS];
 static unsigned num_comms;
 
+static char capture_path[4096];
+static unsigned long samples_written;
+
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "ring atomics must be lock-free");
 
 #if defined(__x86_64__)
@@ -216,6 +219,7 @@ drain_rings_locked(void)
       while (tail != head) {
          struct sample *s = &r->slots[tail % RING_SLOTS];
          fwrite(s, sizeof(*s), 1, out_file);
+         samples_written++;
 
          bool known = false;
          for (unsigned c = 0; c < num_comms; c++) {
@@ -358,6 +362,7 @@ fini(void)
       fclose(out_file);
       out_file = NULL;
 
+      fprintf(stderr, "vkprofile: wrote %lu samples to %s\n", samples_written, capture_path);
       if (atomic_load(&samples_dropped))
          fprintf(stderr, "vkprofile: %lu samples dropped (ring full)\n", atomic_load(&samples_dropped));
    }
@@ -439,6 +444,7 @@ init(void)
       snprintf(out_path, sizeof(out_path), "%.*s%d%s", prefix, out, (int)getpid(), pid_pos + 2);
       out = out_path;
    }
+   snprintf(capture_path, sizeof(capture_path), "%s", out);
 
    if (getenv("VKPROFILE_INTERVAL_US"))
       interval_us = strtol(getenv("VKPROFILE_INTERVAL_US"), NULL, 0);
@@ -492,4 +498,5 @@ init(void)
    pthread_detach(thread);
 
    profiling_enabled = true;
+   fprintf(stderr, "vkprofile: sampling every %ld us into %s\n", interval_us, capture_path);
 }
