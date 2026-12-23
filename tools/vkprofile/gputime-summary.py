@@ -18,8 +18,9 @@ import re
 import statistics
 import sys
 
+# The depth field was added later; accept both formats.
 RP_RE = re.compile(
-    r"radv: gputime:\s+RP (\d+) (\d+)x(\d+) (\d+)c (\d+)d: (\d+\.\d+) ms"
+    r"radv: gputime:\s+RP (\d+) (\d+)x(\d+) (\d+)c(?: (\d+)d)?: (\d+\.\d+) ms"
 )
 IB_RE = re.compile(r"radv: gputime:\s+(\S+) IB (\d+\.\d+) ms")
 
@@ -45,7 +46,7 @@ def main():
             m = RP_RE.search(line)
             if m:
                 _idx, w, h, colors, depth, ms = m.groups()
-                w, h, colors, depth, ms = int(w), int(h), int(colors), int(depth), float(ms)
+                w, h, colors, depth, ms = int(w), int(h), int(colors), int(depth or 0), float(ms)
                 num_rp += 1
                 if ms < args.min_ms:
                     continue
