@@ -1169,7 +1169,19 @@ radv_create_shader_arena(struct radv_device *device, struct radv_shader_free_lis
    arena->size = arena_size;
 
    enum radeon_bo_flag flags = RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT;
-   if (device->shader_use_invisible_vram)
+   bool use_bar = !device->shader_use_invisible_vram;
+
+   if (device->shader_use_invisible_vram) {
+      /* Prefer a direct CPU write over an SDMA submit per shader while the visible BAR
+       * has room. The limit leaves most of the BAR for staging and dynamic buffers.
+       */
+      const uint64_t bar_limit =
+         MIN2((uint64_t)pdev->info.vram_vis_size_kb << 10, UINT64_C(256) << 20) / 8;
+
+      use_bar = device->shader_arenas.visible_size + arena_size <= bar_limit;
+   }
+
+   if (!use_bar)
       flags |= RADEON_FLAG_NO_CPU_ACCESS;
    else
       flags |= (pdev->info.cpdma_prefetch_writes_memory ? 0 : RADEON_FLAG_READ_ONLY);
@@ -1180,6 +1192,14 @@ radv_create_shader_arena(struct radv_device *device, struct radv_shader_free_lis
    VkResult result;
    result = radv_bo_create(device, NULL, arena_size, RADV_SHADER_ALLOC_ALIGNMENT, RADEON_DOMAIN_VRAM, flags,
                            RADV_BO_PRIORITY_SHADER, replay_va, true, &arena->bo);
+   if (result != VK_SUCCESS && use_bar) {
+      /* The visible BAR is full: fall back to invisible VRAM and an SDMA upload. */
+      flags |= RADEON_FLAG_NO_CPU_ACCESS;
+      flags &= ~RADEON_FLAG_READ_ONLY;
+      use_bar = false;
+      result = radv_bo_create(device, NULL, arena_size, RADV_SHADER_ALLOC_ALIGNMENT, RADEON_DOMAIN_VRAM, flags,
+                              RADV_BO_PRIORITY_SHADER, replay_va, true, &arena->bo);
+   }
    if (result != VK_SUCCESS)
       goto fail;
 
@@ -1200,6 +1220,7 @@ radv_create_shader_arena(struct radv_device *device, struct radv_shader_free_lis
       arena->ptr = (char *)radv_buffer_map(device->ws, arena->bo);
       if (!arena->ptr)
          goto fail;
+      device->shader_arenas.visible_size += arena_size;
    }
 
    if (replay_va)
@@ -1441,6 +1462,8 @@ radv_free_shader_memory(struct radv_device *device, union radv_shader_arena_bloc
       struct radv_shader_arena *arena = hole->arena;
       free_block_obj(device, hole);
 
+      if (arena->ptr)
+         device->shader_arenas.visible_size -= arena->size;
       radv_bo_destroy(device, NULL, arena->bo);
       list_del(&arena->list);
 
@@ -2490,7 +2513,7 @@ radv_shader_dma_submit(struct radv_device *device, struct radv_shader_dma_submis
 bool
 radv_shader_upload(struct radv_device *device, struct radv_shader *shader)
 {
-   if (device->shader_use_invisible_vram) {
+   if (!shader->alloc->arena->ptr) {
       struct radv_shader_dma_submission *submission =
          radv_shader_dma_get_submission(device, shader->bo, shader->va, shader->code_size);
       if (!submission)
@@ -2718,8 +2741,9 @@ radv_shader_part_binary_upload(struct radv_device *device, const struct radv_sha
 {
    struct radv_shader_dma_submission *submission = NULL;
    void *dest_ptr;
+   const bool use_dma = !shader_part->alloc->arena->ptr;
 
-   if (device->shader_use_invisible_vram) {
+   if (use_dma) {
       uint64_t va = radv_buffer_get_va(shader_part->alloc->arena->bo) + shader_part->alloc->offset;
       submission = radv_shader_dma_get_submission(device, shader_part->alloc->arena->bo, va, bin->code_size);
       if (!submission)
@@ -2732,7 +2756,7 @@ radv_shader_part_binary_upload(struct radv_device *device, const struct radv_sha
 
    memcpy(dest_ptr, bin->data, bin->code_size);
 
-   if (device->shader_use_invisible_vram) {
+   if (use_dma) {
       if (!radv_shader_dma_submit(device, submission, &shader_part->upload_seq))
          return false;
    }

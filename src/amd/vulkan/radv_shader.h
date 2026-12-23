@@ -676,6 +676,8 @@ struct radv_shader_arenas {
    struct radv_shader_free_list capture_replay_free_list;
    struct list_head block_obj_pool;
    mtx_t mutex;
+   /* Bytes of shader arena memory currently mapped through the visible BAR. */
+   uint64_t visible_size;
 };
 
 struct radv_shader_upload {
