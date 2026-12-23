@@ -93,6 +93,7 @@ static unsigned long samples_lost;
 
 static pthread_mutex_t drain_mtx = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool stopping;
+static uint32_t reader_tid;
 static bool profiling_enabled;
 static atomic_bool sampling_started;
 static long interval_us = 1000;
@@ -393,6 +394,10 @@ scan_threads(void)
    closedir(dir);
 
    for (unsigned t = 0; t < num_tids; t++) {
+      /* Don't profile the profiler. */
+      if (tids[t] == reader_tid)
+         continue;
+
       bool found = false;
       for (unsigned i = 0; i < num_thread_events; i++) {
          if (thread_events[i].fd >= 0 && thread_events[i].tid == tids[t]) {
@@ -506,6 +511,7 @@ static void *
 reader_main(void *arg)
 {
    (void)arg;
+   reader_tid = (uint32_t)syscall(SYS_gettid);
    const bool wait_vulkan = !getenv("VKPROFILE_WAIT_VULKAN") || atoi(getenv("VKPROFILE_WAIT_VULKAN")) != 0;
    bool started = false;
    unsigned ticks = 0;
