@@ -90,12 +90,14 @@ the durations to stderr when the command buffer is reset or destroyed:
 
 ```
 radv: gputime: 0x... IB 12.345 ms
-radv: gputime:   RP 0 2048x2048 0c 1d: 6.345 ms
-radv: gputime:   RP 1 1600x900 1c 1d: 8.012 ms
+radv: gputime:   RP 0 2048x2048 0c 1d 81/81: 6.345 ms
+radv: gputime:   RP 1 1600x900 1c 1d 2c/81: 8.012 ms
 ```
 
 The fields after the resolution are the number of color and depth/stencil
-attachments, so depth-only shadow passes can be told apart from the main pass.
+attachments and the first color/depth VkFormat values (hex), so depth-only
+shadow passes can be told apart from the main pass. The summary script decodes
+the common format values.
 
 The log gets large quickly, so summarize it:
 
