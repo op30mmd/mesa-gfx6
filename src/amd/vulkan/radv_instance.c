@@ -107,6 +107,7 @@ static const struct debug_control_bitset radv_debug_options[] = {
    OPT1("noflushpostamble", RADV_DEBUG_NO_FLUSH_POSTAMBLE),
    OPT1("noflushperip", RADV_DEBUG_NO_FLUSH_PERIP),
    OPT1("noflushl2", RADV_DEBUG_NO_FLUSH_L2),
+   OPT1("nol2shaderopt", RADV_DEBUG_NO_L2_SHADER_OPT),
    {
       NULL,
    }

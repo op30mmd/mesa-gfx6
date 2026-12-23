@@ -17169,7 +17169,8 @@ radv_get_buffer_barrier_flush_bits(struct radv_cmd_buffer *cmd_buffer, VkPipelin
       VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
       VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 
-   if (!cmd_buffer->state.memory_written_outside_l2 && !cmd_buffer->state.rb_noncoherent_dirty &&
+   if (!RADV_DEBUG(radv_physical_device_instance(pdev), NO_L2_SHADER_OPT) &&
+       !cmd_buffer->state.memory_written_outside_l2 && !cmd_buffer->state.rb_noncoherent_dirty &&
        src_flags && !(src_flags & ~shader_writes) && dst_flags && !(dst_flags & ~shader_reads)) {
       *src_flush_bits &= ~AC_BARRIER_INV_L2;
       *dst_flush_bits &= ~AC_BARRIER_INV_L2;

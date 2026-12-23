@@ -1174,9 +1174,15 @@ radv_create_shader_arena(struct radv_device *device, struct radv_shader_free_lis
    if (device->shader_use_invisible_vram) {
       /* Prefer a direct CPU write over an SDMA submit per shader while the visible BAR
        * has room. The limit leaves most of the BAR for staging and dynamic buffers.
+       * RADV_SHADER_BAR_LIMIT_KB overrides it (0 disables the direct path).
        */
+      static int bar_limit_kb = -2;
+      if (unlikely(bar_limit_kb == -2))
+         bar_limit_kb = debug_get_num_option("RADV_SHADER_BAR_LIMIT_KB", -1);
+
       const uint64_t bar_limit =
-         MIN2((uint64_t)pdev->info.vram_vis_size_kb << 10, UINT64_C(256) << 20) / 8;
+         bar_limit_kb >= 0 ? (uint64_t)bar_limit_kb << 10
+                           : MIN2((uint64_t)pdev->info.vram_vis_size_kb << 10, UINT64_C(256) << 20) / 8;
 
       use_bar = device->shader_arenas.visible_size + arena_size <= bar_limit;
    }
