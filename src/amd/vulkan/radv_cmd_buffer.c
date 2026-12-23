@@ -1508,6 +1508,9 @@ radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, UNUSED VkCommandB
    cmd_buffer->gang.sem.va = 0;
    memset(&cmd_buffer->queue_state, 0, sizeof(cmd_buffer->queue_state));
    memset(&cmd_buffer->state, 0, sizeof(cmd_buffer->state));
+   /* Be conservative at command buffer boundaries: a previous IB in the same submission
+    * may have left memory written by a non-L2 client. */
+   cmd_buffer->state.memory_written_outside_l2 = true;
 
    for (unsigned i = 0; i < ARRAY_SIZE(cmd_buffer->linear_suballocators); i++) {
       if (cmd_buffer->linear_suballocators[i].bo)
@@ -10780,6 +10783,7 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
     * in the secondary command buffer.
     */
    memset(&cmd_buffer->state, 0, sizeof(cmd_buffer->state));
+   cmd_buffer->state.memory_written_outside_l2 = true;
 
    cmd_buffer->state.render = render_save;
    cmd_buffer->state.active_pipeline_queries = active_pipeline_queries_save;
@@ -17079,8 +17083,10 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
    if (radv_device_fault_detection_enabled(device))
       radv_cmd_buffer_trace_emit(cmd_buffer);
 
-   if (cmd_buffer->state.flush_bits & AC_BARRIER_INV_L2)
+   if (cmd_buffer->state.flush_bits & AC_BARRIER_INV_L2) {
       cmd_buffer->state.rb_noncoherent_dirty = false;
+      cmd_buffer->state.memory_written_outside_l2 = false;
+   }
 
    /* Clear the caches that have been flushed to avoid syncing too much
     * when there is some pending active queries.
@@ -17121,6 +17127,48 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
    return radv_dst_access_flush(cmd_buffer, dst_stage_mask, dst_access_mask, dst3_flags, image, range);
 }
 
+/* Compute the flush bits for a buffer or memory barrier, dropping the L2 invalidate when
+ * the barrier only orders shader writes before shader reads.
+ *
+ * Shader reads and writes both go through L2, so L2 is already coherent for that pair and
+ * only the L1/scalar caches need invalidation (done by the destination side). On GFX6
+ * AC_BARRIER_INV_L2 is a full writeback+invalidate with no writeback-only alternative, so
+ * every one of these barriers throws away the whole L2.
+ *
+ * If a later barrier has a non-shader consumer (CB/DB, CP, CP DMA, host), its source side
+ * still asks for the L2 flush because the destination is no longer a shader read.
+ */
+static void
+radv_get_buffer_barrier_flush_bits(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 src_stage_mask,
+                                   VkAccessFlags2 src_access_mask, VkPipelineStageFlags2 dst_stage_mask,
+                                   VkAccessFlags2 dst_access_mask, const void *pNext,
+                                   enum ac_barrier_flags *src_flush_bits, enum ac_barrier_flags *dst_flush_bits)
+{
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   *src_flush_bits = radv_get_src_access_flush(cmd_buffer, src_stage_mask, src_access_mask, NULL, NULL, pNext);
+   *dst_flush_bits = radv_get_dst_access_flush(cmd_buffer, dst_stage_mask, dst_access_mask, NULL, NULL, pNext);
+
+   if (pdev->info.gfx_level != GFX6)
+      return;
+
+   const VkAccessFlags2 src_flags = vk_filter_src_access_flags2(src_stage_mask, src_access_mask);
+   const VkAccessFlags2 dst_flags = vk_filter_dst_access_flags2(dst_stage_mask, dst_access_mask);
+   const VkAccessFlags2 shader_writes = VK_ACCESS_2_SHADER_WRITE_BIT |
+                                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                        VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+   const VkAccessFlags2 shader_reads =
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+
+   if (!cmd_buffer->state.memory_written_outside_l2 && !cmd_buffer->state.rb_noncoherent_dirty &&
+       src_flags && !(src_flags & ~shader_writes) && dst_flags && !(dst_flags & ~shader_reads)) {
+      *src_flush_bits &= ~AC_BARRIER_INV_L2;
+      *dst_flush_bits &= ~AC_BARRIER_INV_L2;
+   }
+}
+
 struct radv_barrier_info
 radv_get_barrier_info(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDependencyInfo *dep_infos)
 {
@@ -17131,22 +17179,26 @@ radv_get_barrier_info(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, co
 
       for (uint32_t i = 0; i < dep_info->memoryBarrierCount; i++) {
          const VkMemoryBarrier2 *barrier = &dep_info->pMemoryBarriers[i];
+         enum ac_barrier_flags src_flush, dst_flush;
+         radv_get_buffer_barrier_flush_bits(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask,
+                                            barrier->dstStageMask, barrier->dstAccessMask, barrier->pNext,
+                                            &src_flush, &dst_flush);
          info.src_stage_mask |= barrier->srcStageMask;
-         info.src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask,
-                                                          NULL, NULL, barrier->pNext);
+         info.src_flush_bits |= src_flush;
          info.dst_stage_mask |= barrier->dstStageMask;
-         info.dst_flush_bits |= radv_get_dst_access_flush(cmd_buffer, barrier->dstStageMask, barrier->dstAccessMask,
-                                                          NULL, NULL, barrier->pNext);
+         info.dst_flush_bits |= dst_flush;
       }
 
       for (uint32_t i = 0; i < dep_info->bufferMemoryBarrierCount; i++) {
          const VkBufferMemoryBarrier2 *barrier = &dep_info->pBufferMemoryBarriers[i];
+         enum ac_barrier_flags src_flush, dst_flush;
+         radv_get_buffer_barrier_flush_bits(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask,
+                                            barrier->dstStageMask, barrier->dstAccessMask, barrier->pNext,
+                                            &src_flush, &dst_flush);
          info.src_stage_mask |= barrier->srcStageMask;
-         info.src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask,
-                                                          NULL, NULL, barrier->pNext);
+         info.src_flush_bits |= src_flush;
          info.dst_stage_mask |= barrier->dstStageMask;
-         info.dst_flush_bits |= radv_get_dst_access_flush(cmd_buffer, barrier->dstStageMask, barrier->dstAccessMask,
-                                                          NULL, NULL, barrier->pNext);
+         info.dst_flush_bits |= dst_flush;
       }
 
       for (uint32_t i = 0; i < dep_info->imageMemoryBarrierCount; i++) {
@@ -17168,13 +17220,15 @@ radv_get_barrier_info(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, co
       if (mem_barriers_info) {
          for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
             const VkMemoryRangeBarrierKHR *barrier = &mem_barriers_info->pMemoryRangeBarriers[i];
+            enum ac_barrier_flags src_flush, dst_flush;
+            radv_get_buffer_barrier_flush_bits(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask,
+                                               barrier->dstStageMask, barrier->dstAccessMask, barrier->pNext,
+                                               &src_flush, &dst_flush);
 
             info.src_stage_mask |= barrier->srcStageMask;
-            info.src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask,
-                                                             NULL, NULL, barrier->pNext);
+            info.src_flush_bits |= src_flush;
             info.dst_stage_mask |= barrier->dstStageMask;
-            info.dst_flush_bits |= radv_get_dst_access_flush(cmd_buffer, barrier->dstStageMask, barrier->dstAccessMask,
-                                                             NULL, NULL, barrier->pNext);
+            info.dst_flush_bits |= dst_flush;
          }
       }
    }

@@ -259,6 +259,8 @@ radv_cp_dma_copy_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uin
 
    radv_utrace_end_cp_dma_copy_memory(cmd_buffer);
    cmd_buffer->state.dma_is_busy = !cmd_buffer->is_mec;
+   if (!pdev->info.cp_dma_use_L2)
+      cmd_buffer->state.memory_written_outside_l2 = true;
 }
 
 void
@@ -298,6 +300,8 @@ radv_cp_dma_fill_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t va, uint64_
    }
 
    cmd_buffer->state.dma_is_busy = !cmd_buffer->is_mec;
+   if (!pdev->info.cp_dma_use_L2)
+      cmd_buffer->state.memory_written_outside_l2 = true;
 }
 
 void

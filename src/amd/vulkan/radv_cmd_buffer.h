@@ -376,6 +376,11 @@ struct radv_cmd_state {
 
    /* Whether any images that are not L2 coherent are dirty from the CB. */
    bool rb_noncoherent_dirty;
+   /* A non-L2 client (CB/DB, CP DMA, ...) may have written memory since the last L2
+    * invalidate. Starts true because a previous command buffer in the same submission
+    * may have deferred its flush to the postamble.
+    */
+   bool memory_written_outside_l2;
 
    /* Inheritance info. */
    VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
