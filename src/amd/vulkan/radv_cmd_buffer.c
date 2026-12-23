@@ -1332,6 +1332,121 @@ radv_cmd_buffer_init_shader_part_cache(struct radv_device *device, struct radv_c
 
 static void radv_destroy_msrtss_transients(struct radv_cmd_buffer *cmd_buffer);
 
+/* RADV_GPU_TIME: write GPU timestamps around each render pass and each IB into
+ * a small GTT buffer, then print the durations when the command buffer is reset
+ * or destroyed (the only points where the GPU is guaranteed to be done with it).
+ */
+#define RADV_GPU_TIME_MAX_RPS 4095
+#define RADV_GPU_TIME_SIZE    (16 + RADV_GPU_TIME_MAX_RPS * 16)
+
+static bool
+radv_gpu_time_enabled(void)
+{
+   static int enabled = -1;
+
+   if (unlikely(enabled < 0))
+      enabled = debug_get_bool_option("RADV_GPU_TIME", false) ? 1 : 0;
+
+   return enabled > 0;
+}
+
+static bool
+radv_gpu_time_init(struct radv_cmd_buffer *cmd_buffer)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+
+   if (!radv_gpu_time_enabled() ||
+       (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE))
+      return false;
+
+   if (cmd_buffer->gpu_time.bo)
+      return true;
+
+   VkResult result = radv_bo_create(device, &cmd_buffer->vk.base, RADV_GPU_TIME_SIZE, 4096, RADEON_DOMAIN_GTT,
+                                    RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT,
+                                    RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &cmd_buffer->gpu_time.bo);
+   if (result != VK_SUCCESS)
+      return false;
+
+   cmd_buffer->gpu_time.va = radv_buffer_get_va(cmd_buffer->gpu_time.bo);
+   cmd_buffer->gpu_time.ptr = radv_buffer_map(device->ws, cmd_buffer->gpu_time.bo);
+   cmd_buffer->gpu_time.rp = calloc(RADV_GPU_TIME_MAX_RPS, sizeof(*cmd_buffer->gpu_time.rp));
+   if (!cmd_buffer->gpu_time.ptr || !cmd_buffer->gpu_time.rp) {
+      free(cmd_buffer->gpu_time.rp);
+      cmd_buffer->gpu_time.rp = NULL;
+      radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->gpu_time.bo);
+      cmd_buffer->gpu_time.bo = NULL;
+      return false;
+   }
+
+   cmd_buffer->gpu_time.current_rp = -1;
+   return true;
+}
+
+static void
+radv_gpu_time_mark(struct radv_cmd_buffer *cmd_buffer, unsigned slot)
+{
+   radeon_check_space(radv_cmd_buffer_device(cmd_buffer)->ws, cmd_buffer->cs->b, 6);
+   ac_emit_cp_copy_data(cmd_buffer->cs->b, COPY_DATA_TIMESTAMP, COPY_DATA_DST_MEM, 0,
+                        cmd_buffer->gpu_time.va + (uint64_t)slot * sizeof(uint64_t),
+                        AC_CP_COPY_DATA_WR_CONFIRM | AC_CP_COPY_DATA_COUNT_SEL, false);
+}
+
+static void
+radv_gpu_time_begin_rp(struct radv_cmd_buffer *cmd_buffer, uint32_t width, uint32_t height, uint32_t color_count)
+{
+   if (!cmd_buffer->gpu_time.bo || cmd_buffer->gpu_time.num_rps >= RADV_GPU_TIME_MAX_RPS)
+      return;
+
+   const unsigned rp = cmd_buffer->gpu_time.num_rps++;
+   cmd_buffer->gpu_time.rp[rp].width = width;
+   cmd_buffer->gpu_time.rp[rp].height = height;
+   cmd_buffer->gpu_time.rp[rp].color_count = color_count;
+   cmd_buffer->gpu_time.current_rp = rp;
+   radv_gpu_time_mark(cmd_buffer, 2 + rp * 2);
+}
+
+static void
+radv_gpu_time_end_rp(struct radv_cmd_buffer *cmd_buffer)
+{
+   const int rp = cmd_buffer->gpu_time.current_rp;
+
+   if (!cmd_buffer->gpu_time.bo || rp < 0)
+      return;
+
+   radv_gpu_time_mark(cmd_buffer, 3 + rp * 2);
+   cmd_buffer->gpu_time.current_rp = -1;
+}
+
+static void
+radv_gpu_time_dump(struct radv_cmd_buffer *cmd_buffer)
+{
+   if (!cmd_buffer->gpu_time.bo)
+      return;
+
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const double ns_per_tick = pdev->vk.properties.timestampPeriod;
+   const uint64_t *ts = cmd_buffer->gpu_time.ptr;
+
+   if (ts[0] && ts[1])
+      fprintf(stderr, "radv: gputime: %p IB %.3f ms\n", (void *)cmd_buffer,
+              (double)(ts[1] - ts[0]) * ns_per_tick / 1e6);
+
+   for (unsigned i = 0; i < cmd_buffer->gpu_time.num_rps; i++) {
+      const uint64_t begin = ts[2 + i * 2], end = ts[3 + i * 2];
+      if (!begin || !end)
+         continue;
+      fprintf(stderr, "radv: gputime:   RP %u %ux%u %uc: %.3f ms\n", i, cmd_buffer->gpu_time.rp[i].width,
+              cmd_buffer->gpu_time.rp[i].height, cmd_buffer->gpu_time.rp[i].color_count,
+              (double)(end - begin) * ns_per_tick / 1e6);
+   }
+
+   memset(cmd_buffer->gpu_time.ptr, 0, RADV_GPU_TIME_SIZE);
+   cmd_buffer->gpu_time.num_rps = 0;
+   cmd_buffer->gpu_time.current_rp = -1;
+}
+
 static void
 radv_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
 {
@@ -1389,6 +1504,11 @@ radv_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
          vk_object_base_finish(&set->base);
       }
    }
+
+   radv_gpu_time_dump(cmd_buffer);
+   free(cmd_buffer->gpu_time.rp);
+   if (cmd_buffer->gpu_time.bo)
+      radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->gpu_time.bo);
 
    vk_command_buffer_finish(&cmd_buffer->vk);
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
@@ -1465,6 +1585,11 @@ radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, UNUSED VkCommandB
    struct radv_cmd_buffer *cmd_buffer = container_of(vk_cmd_buffer, struct radv_cmd_buffer, vk);
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+   /* The GPU is done with this command buffer at this point, so the
+    * RADV_GPU_TIME timestamps can be read and the buffer reused.
+    */
+   radv_gpu_time_dump(cmd_buffer);
 
    vk_command_buffer_reset(&cmd_buffer->vk);
 
@@ -8545,6 +8670,11 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
 
    cmd_buffer->usage_flags = pBeginInfo->flags;
 
+   if (radv_gpu_time_init(cmd_buffer)) {
+      radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, cmd_buffer->gpu_time.bo);
+      radv_gpu_time_mark(cmd_buffer, 0);
+   }
+
    radv_init_default_state(cmd_buffer);
 
    if (cmd_buffer->qf == RADV_QUEUE_COMPUTE || device->vk.enabled_features.taskShader) {
@@ -9194,6 +9324,9 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
 
       /* Execute cache flushes at the end of command buffers. */
       radv_emit_cache_flush(cmd_buffer, false);
+
+      if (cmd_buffer->gpu_time.bo)
+         radv_gpu_time_mark(cmd_buffer, 1);
    }
 
    radv_describe_end_cmd_buffer(cmd_buffer);
@@ -11353,6 +11486,9 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
 
    assert(!cmd_buffer->state.render.active);
 
+   radv_gpu_time_begin_rp(cmd_buffer, pRenderingInfo->renderArea.extent.width,
+                          pRenderingInfo->renderArea.extent.height, pRenderingInfo->colorAttachmentCount);
+
    const struct VkSampleLocationsInfoEXT *sample_locs_info =
       vk_find_struct_const(pRenderingInfo->pNext, SAMPLE_LOCATIONS_INFO_EXT);
 
@@ -11881,6 +12017,8 @@ radv_cmd_buffer_end_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRender
 
    if (need_resolve)
       radv_cmd_buffer_resolve_rendering(cmd_buffer, &rendering_info);
+
+   radv_gpu_time_end_rp(cmd_buffer);
 }
 
 VKAPI_ATTR void VKAPI_CALL

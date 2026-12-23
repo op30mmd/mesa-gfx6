@@ -81,6 +81,22 @@ tools/vkprofile/vkprofile-symbolize.py capture.bin \
 Symbolizer options: `--top N`, `--module SUBSTR`, `--exclude SUBSTR`,
 `--threads`, `--folded`, `--symbols [SUBSTR=]FILE`.
 
+## GPU-side timing
+
+CPU sampling can't see GPU-bound time. RADV has an env-gated timestamp trace
+for that: with `RADV_GPU_TIME=1` the driver writes GPU timestamps around every
+render pass and every command buffer IB into a small GTT buffer, and prints
+the durations to stderr when the command buffer is reset or destroyed:
+
+```
+radv: gputime: 0x... IB 12.345 ms
+radv: gputime:   RP 0 1600x900 1c: 2.345 ms
+radv: gputime:   RP 1 1024x1024 1c: 1.012 ms
+```
+
+This needs a RADV build containing the change. It works without SQTT or
+performance counters, which GFX6 doesn't have.
+
 ## Caveats
 
 - In a Proton launch the preload is inherited by launcher and service

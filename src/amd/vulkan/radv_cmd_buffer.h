@@ -599,6 +599,19 @@ struct radv_cmd_buffer {
       struct radeon_winsys_bo *copy_temp;
    } transfer;
 
+   /* GPU timestamp trace for RADV_GPU_TIME. */
+   struct {
+      struct radeon_winsys_bo *bo;
+      uint64_t va;
+      uint64_t *ptr;
+      struct {
+         uint32_t width, height;
+         uint32_t color_count;
+      } *rp;
+      uint32_t num_rps;
+      int current_rp;
+   } gpu_time;
+
    uint32_t sqtt_cb_id;
    uint64_t sqtt_gfx_api_hash; /* API PSO hash of bound graphics shader objects */
 
