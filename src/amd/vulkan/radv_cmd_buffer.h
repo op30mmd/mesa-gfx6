@@ -607,6 +607,7 @@ struct radv_cmd_buffer {
       struct {
          uint32_t width, height;
          uint32_t color_count;
+         uint32_t depth_count;
       } *rp;
       uint32_t num_rps;
       int current_rp;

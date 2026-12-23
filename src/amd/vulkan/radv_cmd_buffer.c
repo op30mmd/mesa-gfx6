@@ -1393,7 +1393,8 @@ radv_gpu_time_mark(struct radv_cmd_buffer *cmd_buffer, unsigned slot)
 }
 
 static void
-radv_gpu_time_begin_rp(struct radv_cmd_buffer *cmd_buffer, uint32_t width, uint32_t height, uint32_t color_count)
+radv_gpu_time_begin_rp(struct radv_cmd_buffer *cmd_buffer, uint32_t width, uint32_t height, uint32_t color_count,
+                       uint32_t depth_count)
 {
    if (!cmd_buffer->gpu_time.bo || cmd_buffer->gpu_time.num_rps >= RADV_GPU_TIME_MAX_RPS)
       return;
@@ -1402,6 +1403,7 @@ radv_gpu_time_begin_rp(struct radv_cmd_buffer *cmd_buffer, uint32_t width, uint3
    cmd_buffer->gpu_time.rp[rp].width = width;
    cmd_buffer->gpu_time.rp[rp].height = height;
    cmd_buffer->gpu_time.rp[rp].color_count = color_count;
+   cmd_buffer->gpu_time.rp[rp].depth_count = depth_count;
    cmd_buffer->gpu_time.current_rp = rp;
    radv_gpu_time_mark(cmd_buffer, 2 + rp * 2);
 }
@@ -1437,9 +1439,9 @@ radv_gpu_time_dump(struct radv_cmd_buffer *cmd_buffer)
       const uint64_t begin = ts[2 + i * 2], end = ts[3 + i * 2];
       if (!begin || !end)
          continue;
-      fprintf(stderr, "radv: gputime:   RP %u %ux%u %uc: %.3f ms\n", i, cmd_buffer->gpu_time.rp[i].width,
+      fprintf(stderr, "radv: gputime:   RP %u %ux%u %uc %ud: %.3f ms\n", i, cmd_buffer->gpu_time.rp[i].width,
               cmd_buffer->gpu_time.rp[i].height, cmd_buffer->gpu_time.rp[i].color_count,
-              (double)(end - begin) * ns_per_tick / 1e6);
+              cmd_buffer->gpu_time.rp[i].depth_count, (double)(end - begin) * ns_per_tick / 1e6);
    }
 
    memset(cmd_buffer->gpu_time.ptr, 0, RADV_GPU_TIME_SIZE);
@@ -11487,7 +11489,8 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
    assert(!cmd_buffer->state.render.active);
 
    radv_gpu_time_begin_rp(cmd_buffer, pRenderingInfo->renderArea.extent.width,
-                          pRenderingInfo->renderArea.extent.height, pRenderingInfo->colorAttachmentCount);
+                          pRenderingInfo->renderArea.extent.height, pRenderingInfo->colorAttachmentCount,
+                          (pRenderingInfo->pDepthAttachment ? 1 : 0) + (pRenderingInfo->pStencilAttachment ? 1 : 0));
 
    const struct VkSampleLocationsInfoEXT *sample_locs_info =
       vk_find_struct_const(pRenderingInfo->pNext, SAMPLE_LOCATIONS_INFO_EXT);

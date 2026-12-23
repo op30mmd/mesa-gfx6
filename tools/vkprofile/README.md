@@ -90,9 +90,22 @@ the durations to stderr when the command buffer is reset or destroyed:
 
 ```
 radv: gputime: 0x... IB 12.345 ms
-radv: gputime:   RP 0 1600x900 1c: 2.345 ms
-radv: gputime:   RP 1 1024x1024 1c: 1.012 ms
+radv: gputime:   RP 0 2048x2048 0c 1d: 6.345 ms
+radv: gputime:   RP 1 1600x900 1c 1d: 8.012 ms
 ```
+
+The fields after the resolution are the number of color and depth/stencil
+attachments, so depth-only shadow passes can be told apart from the main pass.
+
+The log gets large quickly, so summarize it:
+
+```sh
+tools/vkprofile/gputime-summary.py launch.log
+```
+
+It aggregates pass durations by signature (resolution, color/depth attachment
+counts) and prints total/mean/max time per signature - a few lines instead of
+27 MB.
 
 This needs a RADV build containing the change. It works without SQTT or
 performance counters, which GFX6 doesn't have.
