@@ -177,6 +177,14 @@ def main():
     ap.add_argument("--exclude", action="append", default=[], help="ignore modules matching this substring")
     ap.add_argument("--threads", action="store_true", help="print a per-thread breakdown")
     ap.add_argument("--folded", action="store_true", help="print folded stacks (requires VKPROFILE_STACKS=1)")
+    ap.add_argument(
+        "--symbols",
+        action="append",
+        default=[],
+        metavar="[SUBSTR=]FILE",
+        help="use FILE to resolve symbols for modules whose path contains SUBSTR "
+        "(defaults to the module's own path); useful when the installed driver is stripped",
+    )
     args = ap.parse_args()
 
     cap = read_capture(args.capture)
@@ -184,13 +192,26 @@ def main():
     samples = cap["samples"]
     comms = cap["comms"]
 
-    # Group the module list by unique path, merging ranges.
+    # Optional replacement symbol files, matched by substring against the module path.
+    symbol_overrides = []
+    for spec in args.symbols:
+        if "=" in spec:
+            sub, path = spec.split("=", 1)
+        else:
+            path = spec
+            sub = os.path.basename(path)
+        symbol_overrides.append((sub, path))
+
     elf_cache = {}
 
     def get_elf(name):
         if name in elf_cache:
             return elf_cache[name]
         real = name.replace(" (deleted)", "")
+        for sub, path in symbol_overrides:
+            if sub in name:
+                real = path
+                break
         try:
             elf = ELFSymbols(real) if os.path.exists(real) else None
         except (ValueError, OSError) as exc:
