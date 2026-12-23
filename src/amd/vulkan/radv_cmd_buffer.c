@@ -9081,6 +9081,28 @@ radv_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo 
    cmd_buffer->push_constant_stages |= pPushConstantsInfo->stageFlags;
 }
 
+/* Whether the flush postamble (radv_create_flush_postamble) will invalidate L2 and the CB/DB
+ * caches right after this command buffer, making the matching end-of-IB flush redundant.
+ */
+static bool
+radv_end_flush_covered_by_postamble(const struct radv_cmd_buffer *cmd_buffer)
+{
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radv_instance *instance = radv_physical_device_instance(pdev);
+
+   /* The postamble is only created for GFX6/7 queues and this is GFX6-specific. */
+   if (pdev->info.gfx_level != GFX6)
+      return false;
+
+   if (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE)
+      return false;
+
+   /* Only claim the bits when the postamble really emits all of them. */
+   return !RADV_DEBUG(instance, NO_FLUSH_POSTAMBLE) && !RADV_DEBUG(instance, NO_FLUSH_L2) &&
+          !RADV_DEBUG(instance, NO_FLUSH_PERIP);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -9143,6 +9165,22 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
        * doesn't wait for it.
        */
       cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
+
+      if (radv_end_flush_covered_by_postamble(cmd_buffer)) {
+         /* The flush postamble invalidates L2 and the CB/DB caches again after the
+          * submission, so don't drain the pipeline between command buffers of a
+          * multi-IB submit. Keep everything it doesn't cover (CP DMA, pending
+          * queries, streamout, ...).
+          */
+         const enum ac_barrier_flags covered =
+            AC_BARRIER_SYNC_CS | AC_BARRIER_INV_L2 | AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS |
+            AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META | AC_BARRIER_SYNC_AND_INV_DB |
+            AC_BARRIER_SYNC_AND_INV_DB_META;
+
+         /* Pending query/timestamp writes need their flush before the postamble runs. */
+         cmd_buffer->state.flush_bits &=
+            ~(covered & ~cmd_buffer->state.pending_query_flush_bits & ~cmd_buffer->state.pending_timestamp_flush_bits);
+      }
 
       /* Execute cache flushes at the end of command buffers. */
       radv_emit_cache_flush(cmd_buffer, false);
