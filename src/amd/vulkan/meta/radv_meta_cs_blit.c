@@ -1560,6 +1560,14 @@ use_dst_non_temporal(const struct radv_physical_device *pdev, const struct radv_
 
       if (is_copy)
          return perf_info->real_mem_footprint >= perf_info->last_level_cache_size / 2;
+   } else if (pdev->info.gfx_level == GFX6) {
+      /* On GFX6 SLC marks GL2 stores as "stream" (no L2 pollution). Large copies
+       * and clears write data that won't be read soon, so bypassing normal L2
+       * caching keeps more of the 256 KB L2 for the source reads.
+       * Override with AC_CS_BLIT_DST_NON_TEMPORAL=false to A/B it.
+       */
+      if (is_copy || !info->src_image)
+         return perf_info->real_mem_footprint >= perf_info->last_level_cache_size / 4;
    } else {
       /* TODO: add dst_non_temporal heuristics */
    }
