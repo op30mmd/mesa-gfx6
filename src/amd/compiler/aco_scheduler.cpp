@@ -1469,19 +1469,17 @@ schedule_program(Program* program)
    const int wave_factor = program->gfx_level >= GFX10 ? 2 : 1;
    const bool is_small_gfx6 = program->gfx_level == GFX6 && !program->dev.has_gfx6_mrt_export_bug;
 
-   /* Upstream chooses 4 waves/SIMD and 12 VGPRs of scheduling headroom. The
-    * fork changed this to 5 waves / 8 VGPRs for Oland/Hainan, but ACO's own
-    * latency model rated the upstream setting better on memory-heavy shaders
-    * (particle/skinning VS: 1616 vs 1980), which matters more on shader-bound
-    * passes. Restore the upstream defaults, with ACO_GFX6_WAVE_MIN and
-    * ACO_GFX6_VGPR_HEADROOM for A/B testing.
+   /* On 6-CU GFX6 (Oland/Hainan), occupancy beats extra VGPR scheduling
+    * headroom: hardware testing on GTA IV showed 4 waves / 12 VGPRs made the
+    * shader-bound 4-MRT and 2-MRT passes ~15% slower than 5 waves / 8 VGPRs.
+    * ACO_GFX6_WAVE_MIN and ACO_GFX6_VGPR_HEADROOM allow A/B testing.
     */
    static int wave_min_env = -1, headroom_env = -1;
    if (wave_min_env == -1) {
       const char *str = getenv("ACO_GFX6_WAVE_MIN");
-      wave_min_env = str ? atoi(str) : 4;
+      wave_min_env = str ? atoi(str) : 5;
       str = getenv("ACO_GFX6_VGPR_HEADROOM");
-      headroom_env = str ? atoi(str) : 12;
+      headroom_env = str ? atoi(str) : 8;
    }
 
    const int wave_minimum =
