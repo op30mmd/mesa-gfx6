@@ -124,7 +124,9 @@ radv_clear_copy_buffer_info(const struct radv_cmd_buffer *const cmd_buffer, cons
       .dst_offset = dst_va,
       .src_offset = src_va,
       .size = size,
-      .dwords_per_thread = radv_buffer_meta_path_get_dwords_per_thread(pdev->drirc.performance.buffer_meta_path),
+      .dwords_per_thread = pdev->drirc.performance.gfx6_copy_dwords_per_thread ?
+                              pdev->drirc.performance.gfx6_copy_dwords_per_thread :
+                              radv_buffer_meta_path_get_dwords_per_thread(pdev->drirc.performance.buffer_meta_path),
       .dst_is_vram = dst_copy_flags & VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR,
       .src_is_vram = src_copy_flags & VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR,
       .dst_is_sparse = dst_copy_flags & VK_ADDRESS_COPY_SPARSE_BIT_KHR,

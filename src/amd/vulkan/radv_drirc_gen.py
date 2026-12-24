@@ -132,6 +132,11 @@ def declare_options():
           ("Override the codepath for buffer clears and copies. " +
            "(0 = default; -1 = CP DMA; 1,2,4 = compute shader with this number of dwords stored per invocation)"),
           c_name="buffer_meta_path"),
+        I("radv_gfx6_copy_dwords_per_thread", 0, 0, 4,
+          ("Override the number of dwords stored per thread in buffer copy/fill shaders on " +
+           "6-CU GFX6 (0 = driver default, 2 or 4). Oland/Hainan have 256 KB of L2, not 64 KB, " +
+           "so 4 dwords/thread is worth testing on bandwidth-bound workloads."),
+          c_name="gfx6_copy_dwords_per_thread"),
         B("radv_gfx6_sampled_color_compression", False,
           ("Enable CMASK and fast clears for sampled or input-attachment color images on 6-CU GFX6. " +
            "Like the depth option, this trades a decompress pass before each read for cheaper clears " +
