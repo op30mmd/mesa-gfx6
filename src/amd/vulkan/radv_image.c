@@ -880,6 +880,7 @@ radv_image_alloc_single_sample_cmask(const struct radv_device *device, const str
     * before the image is used as a transfer source), so don't disable it for that.
     */
    if (pdev->info.gfx_level == GFX6 && pdev->info.num_cu <= 6 &&
+       !pdev->drirc.performance.gfx6_sampled_color_compression &&
        (image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR | VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR)))
       return;
 

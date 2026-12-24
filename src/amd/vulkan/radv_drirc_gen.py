@@ -132,6 +132,11 @@ def declare_options():
           ("Override the codepath for buffer clears and copies. " +
            "(0 = default; -1 = CP DMA; 1,2,4 = compute shader with this number of dwords stored per invocation)"),
           c_name="buffer_meta_path"),
+        B("radv_gfx6_sampled_color_compression", False,
+          ("Enable CMASK and fast clears for sampled or input-attachment color images on 6-CU GFX6. " +
+           "Like the depth option, this trades a decompress pass before each read for cheaper clears " +
+           "and color traffic."),
+          c_name="gfx6_sampled_color_compression"),
         B("radv_gfx6_sampled_depth_compression", False,
           ("Enable depth compression and fast clears for sampled or input-attachment depth images on " +
            "6-CU GFX6. GFX6 can't sample compressed depth, so this trades a decompress pass before each " +
