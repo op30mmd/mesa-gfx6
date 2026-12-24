@@ -12,6 +12,8 @@
 #include "util/memstream.h"
 
 #include "ac_gpu_info.h"
+#include <cstdlib>
+#include <cstdio>
 #include <vector>
 #include <string>
 
@@ -267,6 +269,15 @@ aco_compile_shader(const struct aco_compiler_options* options, const struct aco_
     */
    bool append_endpgm = !(options->is_opengl && info->ps.has_epilog);
    finish_program(program.get(), append_endpgm, llvm_ir, options, build_binary, binary);
+
+   if (getenv("ACO_SHADER_STATS")) {
+      const ac_shader_config *cfg = program->config;
+      fprintf(stderr,
+              "aco: stage=%s waves=%u vgpr=%u sgpr=%u spilled_vgpr=%u spilled_sgpr=%u lds=%u scratch=%u\n",
+              mesa_shader_stage_name((mesa_shader_stage)info->hw_stage), program->num_waves, cfg->num_vgprs,
+              cfg->num_sgprs, cfg->spilled_vgprs, cfg->spilled_sgprs, cfg->lds_size,
+              cfg->scratch_bytes_per_wave);
+   }
 }
 
 void

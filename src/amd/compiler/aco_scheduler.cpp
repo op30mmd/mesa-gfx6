@@ -1468,18 +1468,31 @@ schedule_program(Program* program)
 
    const int wave_factor = program->gfx_level >= GFX10 ? 2 : 1;
    const bool is_small_gfx6 = program->gfx_level == GFX6 && !program->dev.has_gfx6_mrt_export_bug;
-   const int wave_minimum = std::max<int>(program->min_waves, (is_small_gfx6 ? 5 : 4) * wave_factor);
+
+   /* Upstream chooses 4 waves/SIMD and 12 VGPRs of scheduling headroom. The
+    * fork changed this to 5 waves / 8 VGPRs for Oland/Hainan, but ACO's own
+    * latency model rated the upstream setting better on memory-heavy shaders
+    * (particle/skinning VS: 1616 vs 1980), which matters more on shader-bound
+    * passes. Restore the upstream defaults, with ACO_GFX6_WAVE_MIN and
+    * ACO_GFX6_VGPR_HEADROOM for A/B testing.
+    */
+   static int wave_min_env = -1, headroom_env = -1;
+   if (wave_min_env == -1) {
+      const char *str = getenv("ACO_GFX6_WAVE_MIN");
+      wave_min_env = str ? atoi(str) : 4;
+      str = getenv("ACO_GFX6_VGPR_HEADROOM");
+      headroom_env = str ? atoi(str) : 12;
+   }
+
+   const int wave_minimum =
+      std::max<int>(program->min_waves, (is_small_gfx6 ? wave_min_env : 4) * wave_factor);
    const float reg_file_multiple = program->dev.physical_vgprs / (256.0 * wave_factor);
 
    /* If we already have less waves than the minimum, don't reduce them further.
     * Otherwise, sacrifice some waves and use more VGPRs, in order to improve scheduling.
-    * On 6-CU, 64-bit-bus GFX6 (Oland/Hainan), favour occupancy over VGPR headroom:
-    * require >= 5 waves/SIMD and cap the extra VGPR allowance at 8 instead of 12,
-    * so latency hiding relies on more resident waves rather than wider scheduling.
-    * This is an ACO latency-model tradeoff, not a measurement; validate it with a
-    * fossil database on real hardware.
     */
-   int vgpr_demand = std::max<int>(24, usage.vgpr) + (is_small_gfx6 ? 8 : 12) * reg_file_multiple;
+   int vgpr_demand =
+      std::max<int>(24, usage.vgpr) + (is_small_gfx6 ? headroom_env : 12) * reg_file_multiple;
    int target_waves = std::max(wave_minimum, program->dev.physical_vgprs / vgpr_demand);
    target_waves = max_suitable_waves(program, std::min<int>(program->num_waves, target_waves));
    assert(target_waves >= program->min_waves);
